@@ -1,0 +1,26 @@
+{
+  "name": "@meridian/web",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Meridian DataOps Next.js 15 App Router Control Plane (Phase 1B scaffold)",
+  "scripts": {
+    "dev": "node scripts/dev-launcher.mjs dev",
+    "build": "NODE_ENV=production next build",
+    "start": "node scripts/dev-launcher.mjs start",
+    "lint": "tsc --noEmit"
+  },
+  "dependencies": {
+    "lucide-react": "0.546.0",
+    "next": "15.5.31",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/postcss": "4.3.3",
+    "@types/node": "22.14.0",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "tailwindcss": "4.3.3",
+    "typescript": "5.8.3"
+  }
+}

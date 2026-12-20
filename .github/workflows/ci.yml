@@ -1,0 +1,87 @@
+name: Meridian DataOps CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  web-control-plane:
+    name: Next.js Control Plane & Legacy Fallback Checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --legacy-peer-deps
+
+      - name: Type-check Next.js workspace (TS 5.8)
+        run: npm run web:lint
+
+      - name: Type-check legacy Vite + Express fallback
+        run: npm run lint
+
+      - name: Run Next.js Phase 1C–1F & Phase 7 unit tests
+        run: npx tsx --tsconfig apps/web/tsconfig.json --test apps/web/src/server/__tests__/*.test.ts
+
+      - name: Run legacy TypeScript unit tests
+        run: node --import tsx --test src/server/domain/etl-logic.test.ts src/shared/lib/validation.test.ts src/shared/lib/pipeline-phase3.test.ts src/shared/lib/phase4-ops.test.ts src/shared/lib/phase5-governance.test.ts src/shared/lib/phase6-release.test.ts
+
+      - name: Build Next.js production app
+        env:
+          NODE_ENV: production
+        run: npm run web:build
+
+      - name: Build legacy Vite fallback
+        run: npm run build
+
+  python-etl-engine:
+    name: Python ETL Data Plane Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run Python ETL unit tests
+        env:
+          PYTHONPATH: etl_engine
+        run: python3 -m unittest discover -s etl_engine/tests -v
+
+  compose-and-otel-validation:
+    name: Validate Docker Compose, OTel Collector & Image Builds
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate root docker-compose.yml
+        env:
+          SQL_PASSWORD: ci-placeholder-password
+          ETL_WORKER_API_TOKEN: ci-placeholder-token
+          SECRET_ENCRYPTION_KEY: ci-placeholder-encryption-key
+        run: docker compose -f docker-compose.yml config --quiet
+
+      - name: Validate OpenTelemetry Collector config
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}/infra/otel/otel-collector-config.yaml:/etc/otelcol-contrib/config.yaml:ro" \
+            otel/opentelemetry-collector-contrib:0.114.0 validate --config=/etc/otelcol-contrib/config.yaml
+
+      - name: Build Next.js Control Plane Docker image
+        run: docker build -f apps/web/Dockerfile -t meridian-web:ci .

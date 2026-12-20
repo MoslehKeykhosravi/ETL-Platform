@@ -1,0 +1,14 @@
+node_modules
+apps/web/node_modules
+apps/web/.next
+dist
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+.playwright-cli
+.aistudio
+*.log
+etl_engine/**/__pycache__
+etl_engine/.venv

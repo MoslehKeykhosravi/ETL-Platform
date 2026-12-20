@@ -18,6 +18,7 @@ from .contracts import (
     ReconciliationSummary,
 )
 from .execution.engine import ExecutionEngine, ExecutionSpec, ExecutionState
+from .observability import verify_worker_bearer
 from .transformation.polars_runner import TransformStep
 
 settings = EngineSettings.from_env()
@@ -52,14 +53,13 @@ app = FastAPI(
 
 
 def _verify_worker_token(authorization: Optional[str] = Header(default=None)) -> None:
-    expected = settings.worker_api_token
-    if not expected:
-        return
-    if not authorization or not authorization.startswith("Bearer "):
-        raise HTTPException(status_code=401, detail="Missing worker bearer token.")
-    provided = authorization[len("Bearer ") :].strip()
-    if not hmac.compare_digest(provided, expected):
-        raise HTTPException(status_code=403, detail="Invalid worker bearer token.")
+    allowed, status_code, detail = verify_worker_bearer(
+        settings.worker_api_token,
+        authorization,
+        env=settings.env,
+    )
+    if not allowed:
+        raise HTTPException(status_code=status_code, detail=detail)
 
 
 def _to_spec(req: ExecutionSubmitRequest) -> ExecutionSpec:
@@ -141,13 +141,17 @@ def _to_status_response(state: ExecutionState) -> ExecutionStatusResponse:
 
 @app.get("/health")
 def health():
+    import os
+
     return {
         "service": "meridian-etl-engine",
         "version": "0.2.0",
         "status": "ok",
+        "env": settings.env,
         "worker_id": settings.worker_id,
         "engine": "polars+pyarrow+adbc+clickhouse",
-        "auth_required": bool(settings.worker_api_token),
+        "auth_required": bool(settings.worker_api_token) or settings.env == "production",
+        "otel_configured": bool(os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT")),
         "parquet_storage_root": settings.parquet_storage_root,
     }
 
