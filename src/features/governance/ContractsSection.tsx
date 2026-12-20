@@ -1,0 +1,462 @@
+import { useCallback, useEffect, useState } from 'react';
+import { CheckCircle2, Plus, RefreshCw, Trash2, XCircle, AlertTriangle } from 'lucide-react';
+import { apiRequest } from '../../shared/api/client';
+import { DEMO_ASSETS, DEMO_DATA_CONTRACTS, DEMO_EXECUTIONS, DEMO_SCHEMA_CHANGES } from '../../shared/api/demo-seed';
+import { useApp } from '../../shared/lib/app-context';
+import { formatDateTime } from '../../shared/lib/format';
+import {
+  evaluateDataContract,
+  type ContractEnforcementMode,
+  type DataContractDTO,
+} from '../../shared/lib/phase5-governance';
+import { Button } from '../../shared/ui/Button';
+import { Dialog } from '../../shared/ui/Dialog';
+import { Field, inputClass } from '../../shared/ui/FormPrimitives';
+import { Panel } from '../../shared/ui/Panel';
+import { StatusLabel } from '../../shared/ui/StatusLabel';
+
+export function ContractsSection() {
+  const { isLiveMode, locale, notify, t } = useApp();
+  const [contracts, setContracts] = useState<DataContractDTO[]>(DEMO_DATA_CONTRACTS);
+  const [selectedId, setSelectedId] = useState<string | null>(DEMO_DATA_CONTRACTS[2]?.id ?? DEMO_DATA_CONTRACTS[0]?.id ?? null);
+  const [dialogOpen, setDialogOpen] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [evaluatingId, setEvaluatingId] = useState<string | null>(null);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [form, setForm] = useState({
+    name: '',
+    owner: 'Data Governance',
+    producerTeam: '',
+    consumerTeam: '',
+    targetTable: 'ERP_PROD.dbo.EmployeeMaster',
+    enforcementMode: 'block_pipeline' as ContractEnforcementMode,
+    maxFreshnessMinutes: 120,
+    minRowCount: 1000,
+    requiredColumnsText: 'EmployeeID:BIGINT:pk\nFullName:NVARCHAR(120)\nModifiedAt:DATETIME2',
+  });
+
+  const load = useCallback(async () => {
+    if (!isLiveMode) {
+      setContracts(DEMO_DATA_CONTRACTS);
+      return;
+    }
+    try {
+      const res = await apiRequest<{ contracts: DataContractDTO[] }>('/contracts');
+      setContracts(res.contracts);
+      setSelectedId((prev) => prev ?? res.contracts[0]?.id ?? null);
+    } catch {
+      setContracts([]);
+    }
+  }, [isLiveMode]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const parseColumnLines = (text: string) =>
+    text
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .map((line) => {
+        const [name, dataType, flag] = line.split(':').map((s) => s?.trim() ?? '');
+        return {
+          name,
+          dataType: dataType || undefined,
+          primaryKey: flag?.toLowerCase() === 'pk' ? true : undefined,
+          nullable: flag?.toLowerCase() === 'pk' || flag?.toLowerCase() === 'not_null' ? false : undefined,
+        };
+      })
+      .filter((c) => Boolean(c.name));
+
+  const handleCreate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setFormError(null);
+    if (form.name.trim().length < 2 || form.producerTeam.trim().length < 2 || form.consumerTeam.trim().length < 2) {
+      setFormError('Enter contract name, producer team, and consumer team.');
+      return;
+    }
+    const payload = {
+      name: form.name.trim(),
+      owner: form.owner.trim() || 'Data Governance',
+      producerTeam: form.producerTeam.trim(),
+      consumerTeam: form.consumerTeam.trim(),
+      targetTable: form.targetTable.trim(),
+      enforcementMode: form.enforcementMode,
+      maxFreshnessMinutes: Number(form.maxFreshnessMinutes) || 60,
+      minRowCount: Number(form.minRowCount) || 0,
+      blockOnBreakingDrift: true,
+      requiredColumns: parseColumnLines(form.requiredColumnsText),
+    };
+
+    if (!isLiveMode) {
+      const draft: DataContractDTO = {
+        id: `ctr_preview_${Date.now()}`,
+        ...payload,
+        enabled: true,
+        lastEvaluation: null,
+        createdAt: new Date().toISOString(),
+      };
+      draft.lastEvaluation = evaluateDataContract(draft, DEMO_ASSETS, DEMO_EXECUTIONS, DEMO_SCHEMA_CHANGES);
+      setContracts((prev) => [draft, ...prev]);
+      setSelectedId(draft.id);
+      setDialogOpen(false);
+      notify('Contract evaluated in preview mode. Sign in with Google to persist in PostgreSQL.', 'warning');
+      return;
+    }
+
+    setSaving(true);
+    try {
+      const res = await apiRequest<{ contract: DataContractDTO }>('/contracts', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      setContracts((prev) => [res.contract, ...prev]);
+      setSelectedId(res.contract.id);
+      setDialogOpen(false);
+      notify(`Created and evaluated contract "${res.contract.name}".`, 'success');
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Failed to save contract.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleEvaluate = async (contract: DataContractDTO) => {
+    if (!isLiveMode) {
+      const ev = evaluateDataContract(contract, DEMO_ASSETS, DEMO_EXECUTIONS, DEMO_SCHEMA_CHANGES);
+      setContracts((prev) => prev.map((c) => (c.id === contract.id ? { ...c, lastEvaluation: ev } : c)));
+      setSelectedId(contract.id);
+      notify(`Re-evaluated "${contract.name}": ${ev.status} (${ev.score}/100).`, ev.status === 'passing' ? 'success' : 'warning');
+      return;
+    }
+    setEvaluatingId(contract.id);
+    try {
+      const res = await apiRequest<{ contract: DataContractDTO | null }>(
+        `/contracts/${encodeURIComponent(contract.id)}/evaluate`,
+        { method: 'POST' },
+      );
+      if (res.contract) {
+        setContracts((prev) => prev.map((c) => (c.id === contract.id ? res.contract! : c)));
+        setSelectedId(res.contract.id);
+        notify(
+          `Evaluated "${res.contract.name}": ${res.contract.lastEvaluation?.status ?? 'pending'}.`,
+          res.contract.lastEvaluation?.status === 'passing' ? 'success' : 'warning',
+        );
+      }
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Evaluation failed.', 'error');
+    } finally {
+      setEvaluatingId(null);
+    }
+  };
+
+  const handleDelete = async (contract: DataContractDTO) => {
+    if (!isLiveMode) {
+      setContracts((prev) => prev.filter((c) => c.id !== contract.id));
+      notify(`Removed "${contract.name}" from preview.`, 'info');
+      return;
+    }
+    try {
+      await apiRequest(`/contracts/${encodeURIComponent(contract.id)}`, { method: 'DELETE' });
+      setContracts((prev) => prev.filter((c) => c.id !== contract.id));
+      notify(`Deleted data contract "${contract.name}".`, 'success');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Failed to delete contract.', 'error');
+    }
+  };
+
+  const selected = contracts.find((c) => c.id === selectedId) ?? contracts[0] ?? null;
+  const passingCount = contracts.filter((c) => c.lastEvaluation?.status === 'passing').length;
+  const warningCount = contracts.filter((c) => c.lastEvaluation?.status === 'warning').length;
+  const violatedCount = contracts.filter((c) => c.lastEvaluation?.status === 'violated').length;
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div>
+          <h1 className="text-xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">
+            {t.nav.contracts}
+          </h1>
+          <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
+            Producer/consumer schema expectations, freshness SLAs, row-volume floors, and pipeline enforcement policies.
+          </p>
+        </div>
+        <Button variant="primary" onClick={() => setDialogOpen(true)}>
+          <Plus className="w-3.5 h-3.5" />
+          New Contract
+        </Button>
+      </div>
+
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-3">
+          <p className="text-[11px] text-slate-500 dark:text-slate-400">Total Contracts</p>
+          <p className="text-lg font-semibold text-slate-900 dark:text-slate-100 tabular-nums mt-0.5">
+            {contracts.length}
+          </p>
+        </div>
+        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-3">
+          <p className="text-[11px] text-slate-500 dark:text-slate-400">Passing</p>
+          <p className="text-lg font-semibold text-emerald-700 dark:text-emerald-400 tabular-nums mt-0.5">
+            {passingCount}
+          </p>
+        </div>
+        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-3">
+          <p className="text-[11px] text-slate-500 dark:text-slate-400">Warning</p>
+          <p className="text-lg font-semibold text-amber-700 dark:text-amber-400 tabular-nums mt-0.5">
+            {warningCount}
+          </p>
+        </div>
+        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-3">
+          <p className="text-[11px] text-slate-500 dark:text-slate-400">Violated</p>
+          <p className="text-lg font-semibold text-red-700 dark:text-red-400 tabular-nums mt-0.5">
+            {violatedCount}
+          </p>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 xl:grid-cols-3 gap-6">
+        <Panel title="Data Contracts Registry" className="xl:col-span-2">
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="border-b border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
+                  <th className="text-start font-medium px-5 py-3">Contract / Table</th>
+                  <th className="text-start font-medium px-3 py-3">Enforcement</th>
+                  <th className="text-start font-medium px-3 py-3">Freshness SLA</th>
+                  <th className="text-start font-medium px-3 py-3">Status / Score</th>
+                  <th className="text-end font-medium px-5 py-3">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {contracts.length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="px-5 py-10 text-center text-xs text-slate-500">
+                      No data contracts registered yet.
+                    </td>
+                  </tr>
+                ) : (
+                  contracts.map((c) => {
+                    const active = selected?.id === c.id;
+                    return (
+                      <tr
+                        key={c.id}
+                        onClick={() => setSelectedId(c.id)}
+                        className={`cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/40 ${
+                          active ? 'bg-violet-50/40 dark:bg-violet-950/20' : ''
+                        }`}
+                      >
+                        <td className="px-5 py-3.5">
+                          <p className="text-xs font-medium text-slate-900 dark:text-slate-100">{c.name}</p>
+                          <p className="text-[11px] font-mono text-slate-500">{c.targetTable}</p>
+                        </td>
+                        <td className="px-3 py-3.5 text-xs capitalize text-slate-600 dark:text-slate-400 whitespace-nowrap">
+                          {c.enforcementMode.replace(/_/g, ' ')}
+                        </td>
+                        <td className="px-3 py-3.5 font-mono text-xs tabular-nums text-slate-700 dark:text-slate-300">
+                          {c.maxFreshnessMinutes}m
+                        </td>
+                        <td className="px-3 py-3.5 whitespace-nowrap">
+                          <StatusLabel status={c.lastEvaluation?.status ?? 'pending'} />
+                          {c.lastEvaluation && (
+                            <p className="text-[11px] tabular-nums text-slate-500 mt-0.5 whitespace-nowrap">
+                              Score {c.lastEvaluation.score}/100
+                            </p>
+                          )}
+                        </td>
+                        <td
+                          className="px-5 py-3.5"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <div className="flex items-center justify-end gap-2">
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              disabled={evaluatingId === c.id}
+                              onClick={() => handleEvaluate(c)}
+                            >
+                              <RefreshCw className={`w-3 h-3 ${evaluatingId === c.id ? 'animate-spin' : ''}`} />
+                              Evaluate
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              aria-label={`Delete ${c.name}`}
+                              onClick={() => handleDelete(c)}
+                            >
+                              <Trash2 className="w-3.5 h-3.5 text-red-600 dark:text-red-400" />
+                            </Button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+        </Panel>
+
+        <Panel
+          title={selected ? selected.name : 'Evaluation Details'}
+          subtitle={
+            selected
+              ? `${selected.producerTeam} → ${selected.consumerTeam}`
+              : 'Select a contract to view checks.'
+          }
+          action={selected?.lastEvaluation ? <StatusLabel status={selected.lastEvaluation.status} /> : undefined}
+        >
+          <div className="p-5 space-y-3 text-xs">
+            {!selected || !selected.lastEvaluation ? (
+              <p className="text-slate-500">Click Evaluate to inspect schema, freshness, and drift checks.</p>
+            ) : (
+              <>
+                <p className="text-[11px] text-slate-500 tabular-nums">
+                  Evaluated {formatDateTime(selected.lastEvaluation.evaluatedAt, locale)}
+                </p>
+                <ul className="space-y-2.5">
+                  {selected.lastEvaluation.checks.map((chk) => {
+                    const Icon =
+                      chk.status === 'passed'
+                        ? CheckCircle2
+                        : chk.status === 'warning'
+                          ? AlertTriangle
+                          : XCircle;
+                    const color =
+                      chk.status === 'passed'
+                        ? 'text-emerald-700 dark:text-emerald-400'
+                        : chk.status === 'warning'
+                          ? 'text-amber-700 dark:text-amber-400'
+                          : 'text-red-700 dark:text-red-400';
+                    return (
+                      <li
+                        key={chk.check}
+                        className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3 space-y-1"
+                      >
+                        <div className={`flex items-center gap-1.5 font-mono text-[11px] font-medium ${color}`}>
+                          <Icon className="w-3.5 h-3.5 shrink-0" />
+                          <span>{chk.check}</span>
+                        </div>
+                        <p className="text-slate-600 dark:text-slate-300 leading-relaxed">{chk.detail}</p>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </>
+            )}
+          </div>
+        </Panel>
+      </div>
+
+      <Dialog
+        open={dialogOpen}
+        title="New Data Contract"
+        description="Define schema expectations, freshness SLA, and automatic enforcement behavior."
+        onClose={() => setDialogOpen(false)}
+      >
+        <form onSubmit={handleCreate} className="space-y-4">
+          {formError && (
+            <div className="rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 px-3 py-2 text-xs text-red-700 dark:text-red-300">
+              {formError}
+            </div>
+          )}
+          <Field label="Contract Name" htmlFor="ctr-name">
+            <input
+              id="ctr-name"
+              className={inputClass}
+              placeholder="e.g. Orders Revenue SLA"
+              value={form.name}
+              onChange={(e) => setForm({ ...form, name: e.target.value })}
+            />
+          </Field>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <Field label="Producer Team" htmlFor="ctr-producer">
+              <input
+                id="ctr-producer"
+                className={inputClass}
+                placeholder="ERP Systems"
+                value={form.producerTeam}
+                onChange={(e) => setForm({ ...form, producerTeam: e.target.value })}
+              />
+            </Field>
+            <Field label="Consumer Team" htmlFor="ctr-consumer">
+              <input
+                id="ctr-consumer"
+                className={inputClass}
+                placeholder="Commercial BI"
+                value={form.consumerTeam}
+                onChange={(e) => setForm({ ...form, consumerTeam: e.target.value })}
+              />
+            </Field>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <Field label="Target Table" htmlFor="ctr-table">
+              <input
+                id="ctr-table"
+                dir="ltr"
+                className={`${inputClass} font-mono text-xs`}
+                value={form.targetTable}
+                onChange={(e) => setForm({ ...form, targetTable: e.target.value })}
+              />
+            </Field>
+            <Field label="Enforcement Mode" htmlFor="ctr-mode">
+              <select
+                id="ctr-mode"
+                className={inputClass}
+                value={form.enforcementMode}
+                onChange={(e) => setForm({ ...form, enforcementMode: e.target.value as ContractEnforcementMode })}
+              >
+                <option value="block_pipeline">Block Pipeline</option>
+                <option value="quarantine">Quarantine Rows</option>
+                <option value="warn_only">Warn Only</option>
+              </select>
+            </Field>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <Field label="Max Freshness (minutes)" htmlFor="ctr-sla">
+              <input
+                id="ctr-sla"
+                type="number"
+                min={1}
+                className={inputClass}
+                value={form.maxFreshnessMinutes}
+                onChange={(e) => setForm({ ...form, maxFreshnessMinutes: Number(e.target.value) })}
+              />
+            </Field>
+            <Field label="Minimum Row Count" htmlFor="ctr-rows">
+              <input
+                id="ctr-rows"
+                type="number"
+                min={0}
+                className={inputClass}
+                value={form.minRowCount}
+                onChange={(e) => setForm({ ...form, minRowCount: Number(e.target.value) })}
+              />
+            </Field>
+          </div>
+          <Field
+            label="Required Columns (one per line: name:TYPE[:pk])"
+            htmlFor="ctr-cols"
+          >
+            <textarea
+              id="ctr-cols"
+              rows={4}
+              dir="ltr"
+              className={`${inputClass} font-mono text-xs`}
+              value={form.requiredColumnsText}
+              onChange={(e) => setForm({ ...form, requiredColumnsText: e.target.value })}
+            />
+          </Field>
+          <div className="flex justify-end gap-2 pt-2">
+            <Button variant="secondary" type="button" onClick={() => setDialogOpen(false)}>
+              Cancel
+            </Button>
+            <Button variant="primary" type="submit" disabled={saving}>
+              {saving ? 'Saving...' : 'Create & Evaluate'}
+            </Button>
+          </div>
+        </form>
+      </Dialog>
+    </div>
+  );
+}

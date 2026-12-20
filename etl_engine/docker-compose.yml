@@ -1,0 +1,48 @@
+services:
+  etl-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: meridian-etl-engine:0.2.0
+    ports:
+      - "8080:8080"
+    environment:
+      ETL_WORKER_ID: python-worker-01
+      ETL_WORKER_API_TOKEN: ${ETL_WORKER_API_TOKEN:-}
+      PARQUET_STORAGE_ROOT: /data
+      ETL_CHECKPOINT_DIR: /data/checkpoints
+      PARQUET_COMPRESSION: zstd
+      PARQUET_MAX_FILE_MB: "256"
+      ETL_DEFAULT_BATCH_SIZE: "50000"
+      ETL_MIN_BATCH_SIZE: "2000"
+      ETL_MAX_BATCH_SIZE: "250000"
+      ETL_MEMORY_BUDGET_MB: "1024"
+      ETL_MAX_RETRIES: "3"
+      ETL_WATERMARK_OVERLAP_MINUTES: "15"
+      SOURCE_SQLSERVER_ADBC_URI: ${SOURCE_SQLSERVER_ADBC_URI:-}
+      CLICKHOUSE_HOST: ${CLICKHOUSE_HOST:-clickhouse}
+      CLICKHOUSE_PORT: ${CLICKHOUSE_PORT:-8123}
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-default}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-}
+      CLICKHOUSE_DATABASE: ${CLICKHOUSE_DATABASE:-default}
+      CLICKHOUSE_SECURE: ${CLICKHOUSE_SECURE:-false}
+    volumes:
+      - etl_data:/data
+    depends_on:
+      - clickhouse
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.8-alpine
+    ports:
+      - "8123:8123"
+      - "9000:9000"
+    environment:
+      CLICKHOUSE_DB: ${CLICKHOUSE_DATABASE:-default}
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-default}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-}
+    volumes:
+      - clickhouse_data:/var/lib/clickhouse
+
+volumes:
+  etl_data:
+  clickhouse_data:

@@ -1,0 +1,6 @@
+{
+  "name": "Meridian DataOps",
+  "description": "Enterprise multi-tenant ETL and data integration control plane with metadata-driven pipelines, PostgreSQL operational persistence, and decoupled Python data plane contracts.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

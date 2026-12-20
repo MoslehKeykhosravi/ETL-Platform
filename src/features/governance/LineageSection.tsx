@@ -1,0 +1,311 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { ArrowRight, GitFork, Play } from 'lucide-react';
+import { apiRequest } from '../../shared/api/client';
+import { DEMO_COLUMN_LINEAGE } from '../../shared/api/demo-seed';
+import { useApp } from '../../shared/lib/app-context';
+import {
+  parseSqlColumnLineage,
+  traceColumnImpact,
+  type ColumnLineageEdge,
+} from '../../shared/lib/phase5-governance';
+import { Button } from '../../shared/ui/Button';
+import { Field, inputClass } from '../../shared/ui/FormPrimitives';
+import { Panel } from '../../shared/ui/Panel';
+
+const SAMPLE_SQL = `SELECT
+  e.EmployeeID,
+  UPPER(TRIM(e.FullName)) AS full_name_clean,
+  CAST(s.NetAmountEUR AS DECIMAL(18,2)) AS net_amount_eur,
+  COALESCE(s.DiscountEUR, 0) + s.NetAmountEUR AS gross_amount_eur
+FROM ERP_PROD.dbo.EmployeeMaster e
+INNER JOIN ERP_PROD.dbo.FactBatchSales s ON e.EmployeeID = s.EmployeeID`;
+
+export function LineageSection() {
+  const { isLiveMode, notify, t } = useApp();
+  const [edges, setEdges] = useState<ColumnLineageEdge[]>(DEMO_COLUMN_LINEAGE);
+  const [selectedEdge, setSelectedEdge] = useState<ColumnLineageEdge | null>(DEMO_COLUMN_LINEAGE[1] ?? null);
+  const [sqlInput, setSqlInput] = useState(SAMPLE_SQL);
+  const [targetTable, setTargetTable] = useState('analytics_dw.fact_sales_enriched');
+  const [parsedEdges, setParsedEdges] = useState<ColumnLineageEdge[]>([]);
+  const [parseError, setParseError] = useState<string | null>(null);
+  const [parsing, setParsing] = useState(false);
+
+  const loadGraph = useCallback(async () => {
+    if (!isLiveMode) {
+      setEdges(DEMO_COLUMN_LINEAGE);
+      setSelectedEdge(DEMO_COLUMN_LINEAGE[1] ?? null);
+      return;
+    }
+    try {
+      const res = await apiRequest<{ edges: ColumnLineageEdge[] }>('/lineage/graph');
+      setEdges(res.edges);
+      setSelectedEdge(res.edges[0] ?? null);
+    } catch {
+      setEdges([]);
+      setSelectedEdge(null);
+    }
+  }, [isLiveMode]);
+
+  useEffect(() => {
+    void loadGraph();
+  }, [loadGraph]);
+
+  const flows = [
+    {
+      name: 'ERP Employee Master Flow',
+      hops: ['SQL Server · EmployeeMaster', 'Parquet Landing', 'Polars Transform', 'ClickHouse · dim_employee', 'HR Analytics'],
+    },
+    {
+      name: 'Pharmaceutical Batch Sales Flow',
+      hops: ['SQL Server · FactBatchSales', 'Parquet Landing', 'Partition Validation', 'ClickHouse · fact_batch_sales', 'Commercial BI'],
+    },
+    {
+      name: 'Clinical Samples CDC Flow',
+      hops: ['PostgreSQL · lab_samples', 'CDC LSN Stream', 'Schema Drift Gate', 'ClickHouse · fact_lab_samples', 'R&D Compliance'],
+    },
+  ];
+
+  const impact = useMemo(() => {
+    if (!selectedEdge) return null;
+    const pool = parsedEdges.length > 0 ? [...edges, ...parsedEdges] : edges;
+    return traceColumnImpact(pool, selectedEdge.sourceTable, selectedEdge.sourceColumn);
+  }, [edges, parsedEdges, selectedEdge]);
+
+  const handleParseSql = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setParseError(null);
+    setParsing(true);
+    try {
+      if (!isLiveMode) {
+        const res = parseSqlColumnLineage(sqlInput, targetTable);
+        if (res.error) {
+          setParseError(res.error);
+          setParsedEdges([]);
+        } else {
+          setParsedEdges(res.edges);
+          setSelectedEdge(res.edges[0] ?? null);
+          notify(`Extracted ${res.edges.length} column-level lineage edge(s).`, 'success');
+        }
+        return;
+      }
+      const res = await apiRequest<{ edges: ColumnLineageEdge[] }>('/lineage/parse', {
+        method: 'POST',
+        body: JSON.stringify({ sql: sqlInput, targetTable }),
+      });
+      setParsedEdges(res.edges);
+      setSelectedEdge(res.edges[0] ?? null);
+      notify(`Parsed ${res.edges.length} column-level lineage edge(s).`, 'success');
+    } catch (err) {
+      setParseError(err instanceof Error ? err.message : 'Unable to parse SQL statement.');
+      setParsedEdges([]);
+    } finally {
+      setParsing(false);
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <h1 className="text-xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">
+          {t.nav.lineage}
+        </h1>
+        <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
+          Table-level pipelines, column-level SQL lineage parser, and downstream impact tracing.
+        </p>
+      </div>
+
+      <div className="grid grid-cols-1 xl:grid-cols-3 gap-6">
+        <Panel title="Column-Level Lineage Edges" className="xl:col-span-2">
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="border-b border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
+                  <th className="text-start font-medium px-5 py-3">Source Column</th>
+                  <th className="text-start font-medium px-3 py-3">Transform</th>
+                  <th className="text-start font-medium px-5 py-3">Target Column &amp; Expression</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {edges.length === 0 ? (
+                  <tr>
+                    <td colSpan={3} className="px-5 py-10 text-center text-xs text-slate-500">
+                      No column lineage edges derived yet. Register metadata assets or parse a SQL SELECT below.
+                    </td>
+                  </tr>
+                ) : (
+                  edges.map((edge) => {
+                    const active = selectedEdge?.id === edge.id;
+                    return (
+                      <tr
+                        key={edge.id}
+                        onClick={() => setSelectedEdge(edge)}
+                        className={`cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/40 ${
+                          active ? 'bg-violet-50/50 dark:bg-violet-950/25' : ''
+                        }`}
+                      >
+                        <td className="px-5 py-3 font-mono text-xs text-slate-900 dark:text-slate-100">
+                          <div>{edge.sourceColumn}</div>
+                          <div className="text-[11px] text-slate-500 break-words">{edge.sourceTable}</div>
+                        </td>
+                        <td className="px-3 py-3 text-xs capitalize text-violet-700 dark:text-violet-400 font-medium whitespace-nowrap align-top">
+                          {edge.transformType.replace(/_/g, ' ')}
+                        </td>
+                        <td className="px-5 py-3 font-mono text-xs text-slate-900 dark:text-slate-100">
+                          <div>{edge.targetColumn}</div>
+                          <div className="text-[11px] text-slate-500 break-words">{edge.targetTable}</div>
+                          {edge.expression !== edge.targetColumn && (
+                            <div className="text-[11px] text-slate-400 dark:text-slate-500 mt-0.5 break-words">
+                              expr: {edge.expression}
+                            </div>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+        </Panel>
+
+        <Panel
+          title="Impact & Blast Radius"
+          subtitle={
+            selectedEdge
+              ? `${selectedEdge.sourceTable}.${selectedEdge.sourceColumn}`
+              : 'Select any column edge to trace dependencies.'
+          }
+        >
+          <div className="p-5 space-y-4 text-xs">
+            {!selectedEdge || !impact ? (
+              <p className="text-slate-500">Click a row in the lineage table to inspect downstream impact.</p>
+            ) : (
+              <>
+                <div className="flex items-center gap-2 text-slate-700 dark:text-slate-300 font-medium">
+                  <GitFork className="w-4 h-4 text-violet-600 dark:text-violet-400" />
+                  <span>{impact.downstream.length} downstream column(s) affected</span>
+                </div>
+                <div className="space-y-2">
+                  <p className="text-[11px] uppercase tracking-wide text-slate-500 font-medium">
+                    Downstream Targets
+                  </p>
+                  {impact.downstream.length === 0 ? (
+                    <p className="text-slate-500">Terminal leaf column — no downstream targets mapped.</p>
+                  ) : (
+                    impact.downstream.map((d) => (
+                      <div
+                        key={d.id}
+                        className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 px-3 py-2 font-mono text-[11px] text-slate-800 dark:text-slate-200 break-all"
+                      >
+                        {d.targetTable}.{d.targetColumn}
+                      </div>
+                    ))
+                  )}
+                </div>
+                {impact.affectedTables.length > 0 && (
+                  <div className="space-y-1.5 pt-2 border-t border-slate-100 dark:border-slate-800">
+                    <p className="text-[11px] uppercase tracking-wide text-slate-500 font-medium">
+                      Affected Tables
+                    </p>
+                    <p className="font-mono text-[11px] text-slate-600 dark:text-slate-400 break-words">
+                      {impact.affectedTables.join(', ')}
+                    </p>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        </Panel>
+      </div>
+
+      <Panel
+        title="SQL Column-Level Lineage Parser"
+        subtitle="Read-only SELECT AST extraction — mutating SQL statements are rejected automatically."
+      >
+        <form onSubmit={handleParseSql} className="p-5 space-y-4">
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+            <div className="lg:col-span-2">
+              <Field label="Transformation SQL (SELECT only)" htmlFor="lineage-sql">
+                <textarea
+                  id="lineage-sql"
+                  rows={5}
+                  dir="ltr"
+                  className={`${inputClass} font-mono text-xs leading-relaxed`}
+                  value={sqlInput}
+                  onChange={(e) => setSqlInput(e.target.value)}
+                />
+              </Field>
+            </div>
+            <div className="space-y-4">
+              <Field label="Target Table" htmlFor="lineage-target">
+                <input
+                  id="lineage-target"
+                  dir="ltr"
+                  className={`${inputClass} font-mono text-xs`}
+                  value={targetTable}
+                  onChange={(e) => setTargetTable(e.target.value)}
+                />
+              </Field>
+              <Button variant="primary" type="submit" disabled={parsing} className="w-full">
+                <Play className="w-3.5 h-3.5" />
+                {parsing ? 'Parsing...' : 'Parse Column Lineage'}
+              </Button>
+            </div>
+          </div>
+
+          {parseError && (
+            <div className="rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 px-3 py-2 text-xs text-red-700 dark:text-red-300">
+              {parseError}
+            </div>
+          )}
+
+          {parsedEdges.length > 0 && (
+            <div className="border border-slate-200 dark:border-slate-800 rounded-lg overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead>
+                  <tr className="bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 text-slate-500">
+                    <th className="text-start font-medium px-4 py-2.5">Source Table</th>
+                    <th className="text-start font-medium px-3 py-2.5">Source Column</th>
+                    <th className="text-start font-medium px-3 py-2.5">Transform</th>
+                    <th className="text-start font-medium px-3 py-2.5">Target Column</th>
+                    <th className="text-end font-medium px-4 py-2.5">Expression</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800 font-mono">
+                  {parsedEdges.map((edge) => (
+                    <tr key={edge.id}>
+                      <td className="px-4 py-2.5 text-slate-600 dark:text-slate-400">{edge.sourceTable}</td>
+                      <td className="px-3 py-2.5 text-slate-900 dark:text-slate-100">{edge.sourceColumn}</td>
+                      <td className="px-3 py-2.5 font-sans capitalize text-violet-700 dark:text-violet-400 font-medium">
+                        {edge.transformType.replace(/_/g, ' ')}
+                      </td>
+                      <td className="px-3 py-2.5 text-slate-900 dark:text-slate-100">{edge.targetColumn}</td>
+                      <td className="px-4 py-2.5 text-end text-slate-500">{edge.expression}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </form>
+      </Panel>
+
+      <div className="space-y-4">
+        {flows.map((flow) => (
+          <Panel key={flow.name} title={flow.name}>
+            <div className="p-5 flex flex-wrap items-center gap-3" dir="ltr">
+              {flow.hops.map((hop, idx) => (
+                <div key={hop} className="flex items-center gap-3">
+                  <span className="px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 font-mono text-xs text-slate-800 dark:text-slate-200">
+                    {hop}
+                  </span>
+                  {idx < flow.hops.length - 1 && <ArrowRight className="w-4 h-4 text-slate-400 shrink-0" />}
+                </div>
+              ))}
+            </div>
+          </Panel>
+        ))}
+      </div>
+    </div>
+  );
+}
