@@ -46,6 +46,7 @@ export type ConnectionType =
   | 'oracle'
   | 'mariadb'
   | 'clickhouse'
+  | 'duckdb'
   | 'rest_api'
   | 's3'
   | 'parquet'
@@ -65,6 +66,8 @@ export interface ConnectionDTO {
   port: number;
   databaseName: string;
   defaultSchema: string;
+  description?: string;
+  extraParams?: Record<string, string>;
   authType: string;
   username: string;
   hasSecret: boolean;
@@ -74,6 +77,8 @@ export interface ConnectionDTO {
   poolSize: number;
   environment: string;
   owner: string;
+  updatedBy?: string | null;
+  dependentPipelineCount?: number;
   status: 'healthy' | 'warning' | 'error' | 'untested' | 'disabled';
   lastTestedAt: string | null;
   lastTestMessage: string | null;

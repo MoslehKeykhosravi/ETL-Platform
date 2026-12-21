@@ -21,10 +21,12 @@ export interface Translations {
     connections: string;
     catalog: string;
     pipelines: string;
+    designer: string;
     transformations: string;
     schedules: string;
     executions: string;
     quality: string;
+    quarantine: string;
     monitoring: string;
     notifications: string;
     lineage: string;
@@ -33,6 +35,7 @@ export interface Translations {
     iam: string;
     security: string;
     infrastructure: string;
+    runtime: string;
     settings: string;
   };
   common: {
@@ -104,11 +107,13 @@ const en: Translations = {
     connections: 'Connections',
     catalog: 'Data Sources & Catalog',
     pipelines: 'Pipelines',
+    designer: 'Pipeline Designer',
     transformations: 'Transformations',
     schedules: 'Schedules',
     executions: 'Executions',
     quality: 'Data Quality',
-    monitoring: 'Monitoring',
+    quarantine: 'Quarantined Records',
+    monitoring: 'Monitoring & Logs',
     notifications: 'Notifications',
     lineage: 'Data Lineage',
     contracts: 'Data Contracts',
@@ -116,6 +121,7 @@ const en: Translations = {
     iam: 'Users & Roles',
     security: 'Security & Audit',
     infrastructure: 'Infrastructure',
+    runtime: 'Runtime & Components',
     settings: 'Settings',
   },
   common: {
@@ -187,10 +193,12 @@ const fa: Translations = {
     connections: 'اتصالات',
     catalog: 'منابع و کاتالوگ داده',
     pipelines: 'پایپ‌لاین‌ها',
+    designer: 'طراح بصری پایپ‌لاین',
     transformations: 'تبدیل‌های داده',
     schedules: 'زمان‌بندی‌ها',
     executions: 'اجراها',
     quality: 'کیفیت داده',
+    quarantine: 'رکوردهای قرنطینه',
     monitoring: 'پایش و لاگ‌ها',
     notifications: 'اعلان‌ها',
     lineage: 'نسب داده',
@@ -199,6 +207,7 @@ const fa: Translations = {
     iam: 'کاربران و نقش‌ها',
     security: 'امنیت و ممیزی',
     infrastructure: 'زیرساخت',
+    runtime: 'موتورها و کامپوننت‌ها',
     settings: 'تنظیمات',
   },
   common: {

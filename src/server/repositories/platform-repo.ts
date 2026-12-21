@@ -181,6 +181,22 @@ export async function listConnections(tenantId?: number) {
     const tenantRows = await db.select({ id: tenants.id, name: tenants.name }).from(tenants);
     const tenantMap = new Map(tenantRows.map((t) => [t.id, t.name]));
 
+    const pipeRows = await db
+      .select({
+        sourceConnectionId: pipelines.sourceConnectionId,
+        destinationConnectionId: pipelines.destinationConnectionId,
+      })
+      .from(pipelines);
+    const depCountMap = new Map<number, number>();
+    for (const p of pipeRows) {
+      if (p.sourceConnectionId) {
+        depCountMap.set(p.sourceConnectionId, (depCountMap.get(p.sourceConnectionId) ?? 0) + 1);
+      }
+      if (p.destinationConnectionId && p.destinationConnectionId !== p.sourceConnectionId) {
+        depCountMap.set(p.destinationConnectionId, (depCountMap.get(p.destinationConnectionId) ?? 0) + 1);
+      }
+    }
+
     const rows = tenantId
       ? await db
           .select()
@@ -202,6 +218,8 @@ export async function listConnections(tenantId?: number) {
       port: row.port,
       databaseName: row.databaseName,
       defaultSchema: row.defaultSchema,
+      description: row.description ?? '',
+      extraParams: row.extraParams ?? {},
       authType: row.authType,
       username: row.username,
       hasSecret: Boolean(row.secretRefKey),
@@ -211,6 +229,8 @@ export async function listConnections(tenantId?: number) {
       poolSize: row.poolSize,
       environment: row.environment,
       owner: row.owner,
+      updatedBy: row.updatedBy ?? null,
+      dependentPipelineCount: depCountMap.get(row.id) ?? 0,
       status: row.status,
       lastTestedAt: row.lastTestedAt ? row.lastTestedAt.toISOString() : null,
       lastTestMessage: row.lastTestMessage,
@@ -231,8 +251,10 @@ export async function createConnection(input: {
   role: string;
   host: string;
   port: number;
-  databaseName: string;
-  defaultSchema: string;
+  databaseName?: string;
+  defaultSchema?: string;
+  description?: string;
+  extraParams?: Record<string, string>;
   authType: string;
   username: string;
   password?: string;
@@ -241,6 +263,7 @@ export async function createConnection(input: {
   poolSize: number;
   environment: string;
   owner: string;
+  updatedBy?: string;
 }) {
   try {
     const [tenantRow] = await db
@@ -274,10 +297,12 @@ export async function createConnection(input: {
         name: input.name,
         type: input.type,
         role: input.role,
-        host: input.host,
-        port: input.port,
-        databaseName: input.databaseName,
-        defaultSchema: input.defaultSchema,
+        host: input.host ?? '',
+        port: input.port ?? 0,
+        databaseName: input.databaseName ?? '',
+        defaultSchema: input.defaultSchema ?? '',
+        description: input.description ?? '',
+        extraParams: input.extraParams ?? {},
         authType: input.authType,
         username: input.username,
         secretRefKey,
@@ -286,6 +311,7 @@ export async function createConnection(input: {
         poolSize: input.poolSize,
         environment: input.environment,
         owner: input.owner,
+        updatedBy: input.updatedBy ?? null,
         status: 'untested',
       })
       .returning();
@@ -293,6 +319,7 @@ export async function createConnection(input: {
     return {
       ...created,
       hasSecret: Boolean(created.secretRefKey),
+      dependentPipelineCount: 0,
       lastTestedAt: created.lastTestedAt ? created.lastTestedAt.toISOString() : null,
       createdAt: created.createdAt.toISOString(),
       updatedAt: created.updatedAt.toISOString(),

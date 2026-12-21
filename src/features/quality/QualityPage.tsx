@@ -9,9 +9,12 @@ import { Dialog } from '../../shared/ui/Dialog';
 import { Field, inputClass } from '../../shared/ui/FormPrimitives';
 import { Panel } from '../../shared/ui/Panel';
 import { StatusLabel } from '../../shared/ui/StatusLabel';
+import { QuarantinePage } from './QuarantinePage';
+import { QualityReportsSection } from './QualityReportsSection';
 
 export function QualityPage() {
   const { isLiveMode, notify, t } = useApp();
+  const [activeTab, setActiveTab] = useState<'rules' | 'quarantine' | 'reports'>('rules');
   const [rules, setRules] = useState<QualityRuleDTO[]>(DEMO_QUALITY_RULES);
   const [tenants, setTenants] = useState<TenantDTO[]>(DEMO_TENANTS);
   const [open, setOpen] = useState(false);
@@ -80,12 +83,40 @@ export function QualityPage() {
             Completeness, uniqueness, validity, freshness checks, and quarantine failure actions.
           </p>
         </div>
-        <Button variant="primary" onClick={() => setOpen(true)}>
-          <Plus className="w-4 h-4" />
-          New Rule
-        </Button>
+        {activeTab === 'rules' && (
+          <Button variant="primary" onClick={() => setOpen(true)}>
+            <Plus className="w-4 h-4" />
+            New Rule
+          </Button>
+        )}
       </div>
 
+      <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg w-fit">
+        {[
+          { id: 'rules', label: 'Validation Rules' },
+          { id: 'quarantine', label: 'Quarantined Records' },
+          { id: 'reports', label: 'Quality Reports' },
+        ].map((tab) => (
+          <button
+            key={tab.id}
+            type="button"
+            onClick={() => setActiveTab(tab.id as 'rules' | 'quarantine' | 'reports')}
+            className={`px-3 py-1.5 text-xs font-medium rounded-md cursor-pointer whitespace-nowrap ${
+              activeTab === tab.id
+                ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
+                : 'text-slate-600 dark:text-slate-400'
+            }`}
+          >
+            {tab.label}
+          </button>
+        ))}
+      </div>
+
+      {activeTab === 'quarantine' ? (
+        <QuarantinePage embedded />
+      ) : activeTab === 'reports' ? (
+        <QualityReportsSection />
+      ) : (
       <Panel>
         <div className="overflow-x-auto">
           <table className="w-full text-sm">
@@ -132,6 +163,7 @@ export function QualityPage() {
           </table>
         </div>
       </Panel>
+      )}
 
       <Dialog open={open} title="Create Data Quality Rule" onClose={() => setOpen(false)}>
         <form onSubmit={handleCreate} className="space-y-4">

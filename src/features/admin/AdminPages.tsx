@@ -10,6 +10,7 @@ import { Button } from '../../shared/ui/Button';
 import { Field, inputClass } from '../../shared/ui/FormPrimitives';
 import { Panel } from '../../shared/ui/Panel';
 import { StatusLabel } from '../../shared/ui/StatusLabel';
+import { QuotasBenchmarksSection } from './QuotasBenchmarksSection';
 
 const ROLES: UserRole[] = [
   'platform_admin',
@@ -326,6 +327,7 @@ export function InfrastructurePage() {
           </table>
         </div>
       </Panel>
+      <QuotasBenchmarksSection />
     </div>
   );
 }

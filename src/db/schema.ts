@@ -83,9 +83,11 @@ export const connections = pgTable(
     role: text('role').notNull().default('source'), // source | destination | both
     host: text('host').notNull(),
     port: integer('port').notNull().default(5432),
-    databaseName: text('database_name').notNull(),
-    defaultSchema: text('default_schema').notNull().default('dbo'),
-    authType: text('auth_type').notNull().default('sql_auth'), // sql_auth | read_only | oauth2 | api_key | iam
+    databaseName: text('database_name').notNull().default(''),
+    defaultSchema: text('default_schema').notNull().default(''),
+    description: text('description').notNull().default(''),
+    extraParams: jsonb('extra_params').$type<Record<string, string>>().notNull().default({}),
+    authType: text('auth_type').notNull().default('sql_auth'), // sql_auth | read_only | oauth2 | api_key | iam | none
     username: text('username').notNull().default(''),
     secretRefKey: text('secret_ref_key'),
     sslEnabled: boolean('ssl_enabled').notNull().default(true),
@@ -93,6 +95,7 @@ export const connections = pgTable(
     poolSize: integer('pool_size').notNull().default(5),
     environment: text('environment').notNull().default('production'),
     owner: text('owner').notNull().default('Data Engineering'),
+    updatedBy: text('updated_by'),
     status: text('status').notNull().default('untested'), // healthy | warning | error | untested | disabled
     lastTestedAt: timestamp('last_tested_at', { withTimezone: true }),
     lastTestMessage: text('last_test_message'),
@@ -372,3 +375,456 @@ export const platformSettings = pgTable('platform_settings', {
   updatedBy: text('updated_by').notNull().default('system'),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });
+
+// 8. Component Registry & Runtime Version Management
+export const etlComponents = pgTable('etl_components', {
+  id: text('id').primaryKey(),
+  category: text('category').notNull(),
+  displayName: text('display_name').notNull(),
+  shortDescription: text('short_description').notNull(),
+  engineType: text('engine_type').notNull().default('declarative'),
+  supportedDrivers: jsonb('supported_drivers').$type<string[]>().notNull().default([]),
+  configSchemaJson: jsonb('config_schema_json').$type<Record<string, unknown>>().notNull().default({}),
+  enabled: boolean('enabled').notNull().default(true),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+export const runtimeUpdateChecks = pgTable(
+  'runtime_update_checks',
+  {
+    id: serial('id').primaryKey(),
+    componentId: text('component_id').notNull(),
+    packageName: text('package_name').notNull(),
+    installedVersion: text('installed_version'),
+    latestVersion: text('latest_version'),
+    availableVersions: jsonb('available_versions').$type<string[]>().notNull().default([]),
+    releaseDate: text('release_date'),
+    releaseSummary: text('release_summary'),
+    updateAvailable: boolean('update_available').notNull().default(false),
+    checkError: text('check_error'),
+    checkedAt: timestamp('checked_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [index('runtime_checks_comp_idx').on(table.componentId, table.checkedAt)],
+);
+
+export const runtimeUpdateHistory = pgTable(
+  'runtime_update_history',
+  {
+    id: serial('id').primaryKey(),
+    componentId: text('component_id').notNull(),
+    packageName: text('package_name').notNull(),
+    action: text('action').notNull(), // check | stage_upgrade | approve_upgrade | rollback | failed
+    fromVersion: text('from_version'),
+    toVersion: text('to_version'),
+    status: text('status').notNull().default('pending_approval'), // succeeded | pending_approval | failed | rolled_back
+    message: text('message').notNull().default(''),
+    actorEmail: text('actor_email').notNull().default('system'),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [index('runtime_history_comp_idx').on(table.componentId, table.createdAt)],
+);
+
+export const runtimeNotifications = pgTable(
+  'runtime_notifications',
+  {
+    id: serial('id').primaryKey(),
+    componentId: text('component_id').notNull(),
+    packageName: text('package_name').notNull(),
+    installedVersion: text('installed_version'),
+    latestVersion: text('latest_version').notNull(),
+    releaseDate: text('release_date'),
+    releaseNotes: text('release_notes').notNull().default(''),
+    isSecurityUpdate: boolean('is_security_update').notNull().default(false),
+    status: text('status').notNull().default('unread'), // unread | reviewed | approved | dismissed
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [index('runtime_notif_status_idx').on(table.status, table.createdAt)],
+);
+
+// 9. Visual Pipeline DAG Graphs, Schedules & Node Executions
+export const pipelineGraphs = pgTable(
+  'pipeline_graphs',
+  {
+    id: serial('id').primaryKey(),
+    pipelineId: integer('pipeline_id')
+      .notNull()
+      .unique()
+      .references(() => pipelines.id, { onDelete: 'cascade' }),
+    tenantId: integer('tenant_id')
+      .notNull()
+      .references(() => tenants.id, { onDelete: 'cascade' }),
+    nodesJson: jsonb('nodes_json').$type<Array<Record<string, unknown>>>().notNull().default([]),
+    edgesJson: jsonb('edges_json').$type<Array<Record<string, unknown>>>().notNull().default([]),
+    viewportJson: jsonb('viewport_json').$type<Record<string, unknown>>().notNull().default({ x: 0, y: 0, zoom: 1 }),
+    executionPlanJson: jsonb('execution_plan_json').$type<Record<string, unknown>>().notNull().default({}),
+    validationJson: jsonb('validation_json').$type<Record<string, unknown>>().notNull().default({}),
+    versionNumber: integer('version_number').notNull().default(1),
+    updatedBy: text('updated_by').notNull().default('system'),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [index('pipeline_graphs_tenant_idx').on(table.tenantId)],
+);
+
+export const pipelineSchedules = pgTable(
+  'pipeline_schedules',
+  {
+    id: serial('id').primaryKey(),
+    tenantId: integer('tenant_id')
+      .notNull()
+      .references(() => tenants.id, { onDelete: 'cascade' }),
+    pipelineId: integer('pipeline_id')
+      .notNull()
+      .unique()
+      .references(() => pipelines.id, { onDelete: 'cascade' }),
+    mode: text('mode').notNull().default('manual'), // manual | one_time | interval | cron | daily | weekly | monthly
+    enabled: boolean('enabled').notNull().default(false),
+    cronExpression: text('cron_expression'),
+    intervalMinutes: integer('interval_minutes'),
+    runAtTime: text('run_at_time'),
+    dayOfWeek: integer('day_of_week'),
+    dayOfMonth: integer('day_of_month'),
+    oneTimeAt: text('one_time_at'),
+    timezone: text('timezone').notNull().default('UTC'),
+    startDate: text('start_date'),
+    endDate: text('end_date'),
+    retryCount: integer('retry_count').notNull().default(2),
+    retryDelaySeconds: integer('retry_delay_seconds').notNull().default(60),
+    maxConcurrentRuns: integer('max_concurrent_runs').notNull().default(1),
+    timeoutSeconds: integer('timeout_seconds').notNull().default(3600),
+    catchup: boolean('catchup').notNull().default(false),
+    backfillEnabled: boolean('backfill_enabled').notNull().default(false),
+    airflowDagId: text('airflow_dag_id'),
+    lastSyncedAt: timestamp('last_synced_at', { withTimezone: true }),
+    updatedBy: text('updated_by').notNull().default('system'),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [index('pipeline_schedules_tenant_idx').on(table.tenantId, table.enabled)],
+);
+
+export const nodeExecutions = pgTable(
+  'node_executions',
+  {
+    id: serial('id').primaryKey(),
+    executionId: integer('execution_id')
+      .notNull()
+      .references(() => pipelineExecutions.id, { onDelete: 'cascade' }),
+    tenantId: integer('tenant_id')
+      .notNull()
+      .references(() => tenants.id, { onDelete: 'cascade' }),
+    nodeId: text('node_id').notNull(),
+    componentId: text('component_id').notNull(),
+    nodeLabel: text('node_label').notNull(),
+    category: text('category').notNull(),
+    status: text('status').notNull().default('configured'),
+    startedAt: timestamp('started_at', { withTimezone: true }).defaultNow().notNull(),
+    finishedAt: timestamp('finished_at', { withTimezone: true }),
+    durationMs: integer('duration_ms'),
+    inputRows: bigint('input_rows', { mode: 'number' }).notNull().default(0),
+    outputRows: bigint('output_rows', { mode: 'number' }).notNull().default(0),
+    rejectedRows: bigint('rejected_rows', { mode: 'number' }).notNull().default(0),
+    throughputRowsPerSec: integer('throughput_rows_per_sec'),
+    memoryMb: integer('memory_mb'),
+    cpuPercent: integer('cpu_percent'),
+    retryAttempt: integer('retry_attempt').notNull().default(0),
+    warningMessage: text('warning_message'),
+    errorMessage: text('error_message'),
+  },
+  (table) => [index('node_execs_exec_idx').on(table.executionId, table.startedAt)],
+);
+
+// 10. Row-Level Data Quality, Quarantine & Reprocessing
+export const dataQualityResults = pgTable(
+  'data_quality_results',
+  {
+    id: serial('id').primaryKey(),
+    tenantId: integer('tenant_id')
+      .notNull()
+      .references(() => tenants.id, { onDelete: 'cascade' }),
+    executionId: integer('execution_id').references(() => pipelineExecutions.id, { onDelete: 'cascade' }),
+    pipelineId: integer('pipeline_id')
+      .notNull()
+      .references(() => pipelines.id, { onDelete: 'cascade' }),
+    ruleId: integer('rule_id').references(() => qualityRules.id, { onDelete: 'set null' }),
+    ruleName: text('rule_name').notNull(),
+    severity: text('severity').notNull().default('error'), // error | warning | info
+    rowsChecked: bigint('rows_checked', { mode: 'number' }).notNull().default(0),
+    rowsPassed: bigint('rows_passed', { mode: 'number' }).notNull().default(0),
+    rowsFailed: bigint('rows_failed', { mode: 'number' }).notNull().default(0),
+    status: text('status').notNull().default('passed'), // passed | warning | failed
+    checkedAt: timestamp('checked_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [index('dq_results_tenant_idx').on(table.tenantId, table.checkedAt)],
+);
+
+export const quarantinedRecords = pgTable(
+  'quarantined_records',
+  {
+    id: serial('id').primaryKey(),
+    tenantId: integer('tenant_id')
+      .notNull()
+      .references(() => tenants.id, { onDelete: 'cascade' }),
+    pipelineId: integer('pipeline_id')
+      .notNull()
+      .references(() => pipelines.id, { onDelete: 'cascade' }),
+    pipelineVersion: integer('pipeline_version').notNull().default(1),
+    executionId: integer('execution_id').references(() => pipelineExecutions.id, { onDelete: 'set null' }),
+    sourceComponentId: text('source_component_id').notNull().default('src_sqlserver'),
+    sourceConnectionId: integer('source_connection_id').references(() => connections.id, { onDelete: 'set null' }),
+    sourceTable: text('source_table').notNull(),
+    destinationTable: text('destination_table').notNull(),
+    businessKey: text('business_key').notNull(),
+    originalPayload: jsonb('original_payload').$type<Record<string, unknown>>().notNull(),
+    correctedPayload: jsonb('corrected_payload').$type<Record<string, unknown>>(),
+    originalDataTypes: jsonb('original_data_types').$type<Record<string, string>>().notNull().default({}),
+    expectedDataTypes: jsonb('expected_data_types').$type<Record<string, string>>().notNull().default({}),
+    errorsJson: jsonb('errors_json').$type<Array<Record<string, unknown>>>().notNull().default([]),
+    errorCode: text('error_code').notNull(),
+    errorMessage: text('error_message').notNull(),
+    failedRule: text('failed_rule').notNull(),
+    status: text('status').notNull().default('quarantined'), // quarantined | investigating | corrected | ready_for_reprocessing | reprocessing | resolved | failed_again | ignored
+    detectedAt: timestamp('detected_at', { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    index('quarantine_tenant_status_idx').on(table.tenantId, table.status, table.detectedAt),
+    index('quarantine_pipeline_idx').on(table.pipelineId, table.businessKey),
+  ],
+);
+
+export const quarantinedRecordCorrections = pgTable(
+  'quarantined_record_corrections',
+  {
+    id: serial('id').primaryKey(),
+    quarantinedRecordId: integer('quarantined_record_id')
+      .notNull()
+      .references(() => quarantinedRecords.id, { onDelete: 'cascade' }),
+    tenantId: integer('tenant_id')
+      .notNull()
+      .references(() => tenants.id, { onDelete: 'cascade' }),
+    correctedPayload: jsonb('corrected_payload').$type<Record<string, unknown>>().notNull(),
+    changedFieldsJson: jsonb('changed_fields_json').$type<Array<{ field: string; before: unknown; after: unknown }>>().notNull().default([]),
+    note: text('note').notNull().default(''),
+    actorEmail: text('actor_email').notNull().default('system'),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [index('quarantine_corr_rec_idx').on(table.quarantinedRecordId, table.createdAt)],
+);
+
+export const recordReprocessingHistory = pgTable(
+  'record_reprocessing_history',
+  {
+    id: serial('id').primaryKey(),
+    quarantinedRecordId: integer('quarantined_record_id')
+      .notNull()
+      .references(() => quarantinedRecords.id, { onDelete: 'cascade' }),
+    tenantId: integer('tenant_id')
+      .notNull()
+      .references(() => tenants.id, { onDelete: 'cascade' }),
+    strategy: text('strategy').notNull().default('upsert_merge'), // insert | upsert_merge | blocked
+    idempotencyKey: text('idempotency_key').notNull(),
+    status: text('status').notNull().default('succeeded'), // succeeded | failed
+    rowsAffected: integer('rows_affected').notNull().default(0),
+    message: text('message').notNull().default(''),
+    actorEmail: text('actor_email').notNull().default('system'),
+    processedAt: timestamp('processed_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex('quarantine_reproc_idemp_idx').on(table.quarantinedRecordId, table.idempotencyKey),
+  ],
+);
+
+// =========================================================================
+// PHASE 11 — Incremental Processing, Schema Evolution & Production Reliability
+// =========================================================================
+
+export const extractionCheckpoints = pgTable(
+  'extraction_checkpoints',
+  {
+    id: serial('id').primaryKey(),
+    tenantId: integer('tenant_id')
+      .notNull()
+      .references(() => tenants.id, { onDelete: 'cascade' }),
+    pipelineId: integer('pipeline_id')
+      .notNull()
+      .references(() => pipelines.id, { onDelete: 'cascade' }),
+    pipelineVersion: integer('pipeline_version').notNull().default(1),
+    executionId: integer('execution_id').references(() => pipelineExecutions.id, { onDelete: 'set null' }),
+    nodeId: text('node_id').notNull(),
+    batchId: text('batch_id').notNull().default('batch-0'),
+    strategy: text('strategy').notNull().default('watermark'),
+    inputRef: text('input_ref').notNull().default(''),
+    outputRef: text('output_ref').notNull().default(''),
+    watermarkBefore: text('watermark_before'),
+    watermarkCurrent: text('watermark_current'),
+    watermarkCommitted: boolean('watermark_committed').notNull().default(false),
+    keysetCursor: text('keyset_cursor'),
+    overlapMinutes: integer('overlap_minutes').notNull().default(15),
+    rowsProcessed: integer('rows_processed').notNull().default(0),
+    rowsDeduplicated: integer('rows_deduplicated').notNull().default(0),
+    idempotencyKey: text('idempotency_key').notNull(),
+    status: text('status').notNull().default('pending'), // pending | staged | verified | committed | failed
+    checkpointAt: timestamp('checkpoint_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex('ext_cp_idemp_idx').on(table.tenantId, table.pipelineId, table.nodeId, table.idempotencyKey),
+    index('ext_cp_exec_idx').on(table.executionId, table.checkpointAt),
+  ],
+);
+
+export const schemaEvolutionVersions = pgTable(
+  'schema_evolution_versions',
+  {
+    id: serial('id').primaryKey(),
+    tenantId: integer('tenant_id')
+      .notNull()
+      .references(() => tenants.id, { onDelete: 'cascade' }),
+    connectionId: integer('connection_id').references(() => connections.id, { onDelete: 'set null' }),
+    datasetName: text('dataset_name').notNull(),
+    layer: text('layer').notNull().default('source'), // source | intermediate | transform | destination
+    schemaVersion: integer('schema_version').notNull().default(1),
+    columnsJson: jsonb('columns_json').$type<Array<Record<string, unknown>>>().notNull().default([]),
+    diffSummaryJson: jsonb('diff_summary_json').$type<Array<Record<string, unknown>>>().notNull().default([]),
+    mappingsJson: jsonb('mappings_json').$type<Record<string, string>>().notNull().default({}),
+    classification: text('classification').notNull().default('compatible'), // compatible | requires_mapping | requires_approval | potentially_destructive | incompatible
+    status: text('status').notNull().default('pending_review'), // pending_review | approved | rejected | applied
+    approvedBy: text('approved_by'),
+    approvedAt: timestamp('approved_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [index('schema_evo_dataset_idx').on(table.tenantId, table.datasetName, table.schemaVersion)],
+);
+
+export const tenantResourceQuotas = pgTable(
+  'tenant_resource_quotas',
+  {
+    id: serial('id').primaryKey(),
+    tenantId: integer('tenant_id')
+      .notNull()
+      .references(() => tenants.id, { onDelete: 'cascade' }),
+    maxConcurrentPipelines: integer('max_concurrent_pipelines').notNull().default(4),
+    maxConcurrentNodes: integer('max_concurrent_nodes').notNull().default(8),
+    workerCount: integer('worker_count').notNull().default(4),
+    memoryLimitMb: integer('memory_limit_mb').notNull().default(4096),
+    cpuLimitCores: integer('cpu_limit_cores').notNull().default(4),
+    tempDiskLimitGb: integer('temp_disk_limit_gb').notNull().default(20),
+    maxBatchSize: integer('max_batch_size').notNull().default(100000),
+    maxRetries: integer('max_retries').notNull().default(3),
+    executionTimeoutSeconds: integer('execution_timeout_seconds').notNull().default(3600),
+    backpressureQueueMax: integer('backpressure_queue_max').notNull().default(16),
+    updatedBy: text('updated_by').notNull().default('system'),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [uniqueIndex('tenant_quota_tenant_idx').on(table.tenantId)],
+);
+
+export const observabilityMetrics = pgTable(
+  'observability_metrics',
+  {
+    id: serial('id').primaryKey(),
+    tenantId: integer('tenant_id')
+      .notNull()
+      .references(() => tenants.id, { onDelete: 'cascade' }),
+    pipelineId: integer('pipeline_id').references(() => pipelines.id, { onDelete: 'cascade' }),
+    executionId: integer('execution_id').references(() => pipelineExecutions.id, { onDelete: 'set null' }),
+    datasetName: text('dataset_name').notNull(),
+    rowCount: integer('row_count').notNull().default(0),
+    baselineRowCount: integer('baseline_row_count'),
+    nullPct: integer('null_pct_bp').notNull().default(0), // basis points (e.g. 250 = 2.50%)
+    duplicatePct: integer('duplicate_pct_bp').notNull().default(0),
+    rejectionRateBp: integer('rejection_rate_bp').notNull().default(0),
+    freshnessMinutes: integer('freshness_minutes').notNull().default(0),
+    durationMs: integer('duration_ms').notNull().default(0),
+    throughputRowsPerSec: integer('throughput_rows_per_sec').notNull().default(0),
+    schemaChangeCount: integer('schema_change_count').notNull().default(0),
+    minValue: text('min_value'),
+    maxValue: text('max_value'),
+    anomalyFlag: boolean('anomaly_flag').notNull().default(false),
+    severity: text('severity').notNull().default('info'), // info | warning | critical
+    anomalyReason: text('anomaly_reason').notNull().default(''),
+    recordedAt: timestamp('recorded_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [index('obs_metrics_tenant_ds_idx').on(table.tenantId, table.datasetName, table.recordedAt)],
+);
+
+export const benchmarkRuns = pgTable(
+  'benchmark_runs',
+  {
+    id: serial('id').primaryKey(),
+    tenantId: integer('tenant_id')
+      .notNull()
+      .references(() => tenants.id, { onDelete: 'cascade' }),
+    suiteName: text('suite_name').notNull(),
+    engineLabel: text('engine_label').notNull(),
+    driver: text('driver').notNull().default('stdlib'),
+    batchSize: integer('batch_size').notNull().default(10000),
+    concurrency: integer('concurrency').notNull().default(1),
+    compression: text('compression').notNull().default('zstd'),
+    rowsCount: integer('rows_count').notNull().default(0),
+    extractMs: integer('extract_ms').notNull().default(0),
+    transformMs: integer('transform_ms').notNull().default(0),
+    loadMs: integer('load_ms').notNull().default(0),
+    totalMs: integer('total_ms').notNull().default(0),
+    rowsPerSec: integer('rows_per_sec').notNull().default(0),
+    mbPerSecBp: integer('mb_per_sec_bp').notNull().default(0), // x100
+    peakMemoryMb: integer('peak_memory_mb').notNull().default(0),
+    cpuPctBp: integer('cpu_pct_bp').notNull().default(0), // x100
+    fileSizeKb: integer('file_size_kb').notNull().default(0),
+    rejectedRows: integer('rejected_rows').notNull().default(0),
+    notes: text('notes').notNull().default(''),
+    createdBy: text('created_by').notNull().default('system'),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [index('benchmark_tenant_suite_idx').on(table.tenantId, table.suiteName, table.createdAt)],
+);
+
+export const lineageRecords = pgTable(
+  'lineage_records',
+  {
+    id: serial('id').primaryKey(),
+    tenantId: integer('tenant_id')
+      .notNull()
+      .references(() => tenants.id, { onDelete: 'cascade' }),
+    pipelineId: integer('pipeline_id')
+      .notNull()
+      .references(() => pipelines.id, { onDelete: 'cascade' }),
+    pipelineVersion: integer('pipeline_version').notNull().default(1),
+    executionId: integer('execution_id').references(() => pipelineExecutions.id, { onDelete: 'set null' }),
+    sourceConnectionName: text('source_connection_name').notNull(),
+    sourceDatabase: text('source_database').notNull().default(''),
+    sourceTable: text('source_table').notNull(),
+    extractionConfig: jsonb('extraction_config').$type<Record<string, unknown>>().notNull().default({}),
+    transformNodes: jsonb('transform_nodes').$type<string[]>().notNull().default([]),
+    intermediateDatasets: jsonb('intermediate_datasets').$type<string[]>().notNull().default([]),
+    destinationConnectionName: text('destination_connection_name').notNull(),
+    destinationTable: text('destination_table').notNull(),
+    qualityStatus: text('quality_status').notNull().default('passed'),
+    rowLineagePrefix: text('row_lineage_prefix').notNull().default(''),
+    recordedAt: timestamp('recorded_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [index('lineage_rec_tenant_pipe_idx').on(table.tenantId, table.pipelineId, table.recordedAt)],
+);
+
+export const pluginRegistry = pgTable(
+  'plugin_registry',
+  {
+    id: serial('id').primaryKey(),
+    componentId: text('component_id').notNull(),
+    version: text('version').notNull().default('1.0.0'),
+    category: text('category').notNull(), // sources | transformations | data_quality | destinations | utilities
+    displayName: text('display_name').notNull(),
+    description: text('description').notNull().default(''),
+    inputSchemaJson: jsonb('input_schema_json').$type<Record<string, unknown>>().notNull().default({}),
+    outputSchemaJson: jsonb('output_schema_json').$type<Record<string, unknown>>().notNull().default({}),
+    configSchemaJson: jsonb('config_schema_json').$type<Record<string, unknown>>().notNull().default({}),
+    dependenciesJson: jsonb('dependencies_json').$type<string[]>().notNull().default([]),
+    executionModesJson: jsonb('execution_modes_json').$type<string[]>().notNull().default(['batch']),
+    resourceHintsJson: jsonb('resource_hints_json').$type<Record<string, unknown>>().notNull().default({}),
+    minEngineVersion: text('min_engine_version').notNull().default('1.0.0'),
+    deprecated: boolean('deprecated').notNull().default(false),
+    deprecationMessage: text('deprecation_message').notNull().default(''),
+    sourceType: text('source_type').notNull().default('example_plugin'), // builtin | example_plugin | custom
+    registeredAt: timestamp('registered_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [uniqueIndex('plugin_comp_ver_idx').on(table.componentId, table.version)],
+);
+

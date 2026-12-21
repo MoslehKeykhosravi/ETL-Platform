@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ArrowRight, CalendarRange, GitBranch, Layers, Play, Plus } from 'lucide-react';
+import { ArrowRight, CalendarClock, CalendarRange, GitBranch, Layers, Play, Plus, Workflow } from 'lucide-react';
 import { apiRequest } from '../../shared/api/client';
 import { DEMO_CONNECTIONS, DEMO_PIPELINES, DEMO_TENANTS, DEMO_VERSIONS } from '../../shared/api/demo-seed';
 import { EXTRACTION_STRATEGIES } from '../../server/domain/etl-logic';
@@ -22,9 +22,10 @@ import { StatusLabel } from '../../shared/ui/StatusLabel';
 import { BackfillModal } from './BackfillModal';
 import { PipelineTemplatesDialog } from './PipelineTemplatesDialog';
 import { VersionDiffViewer } from './VersionDiffViewer';
+import { ScheduleModal } from '../designer/ScheduleModal';
 
 export function PipelinesPage() {
-  const { isLiveMode, locale, globalSearch, notify, t } = useApp();
+  const { isLiveMode, locale, globalSearch, notify, navigate, t } = useApp();
   const [pipelines, setPipelines] = useState<PipelineDTO[]>([]);
   const [tenants, setTenants] = useState<TenantDTO[]>([]);
   const [connections, setConnections] = useState<ConnectionDTO[]>([]);
@@ -33,6 +34,7 @@ export function PipelinesPage() {
   const [createOpen, setCreateOpen] = useState(false);
   const [templatesOpen, setTemplatesOpen] = useState(false);
   const [backfillTarget, setBackfillTarget] = useState<PipelineDTO | null>(null);
+  const [scheduleTarget, setScheduleTarget] = useState<PipelineDTO | null>(null);
   const [showDiff, setShowDiff] = useState(false);
   const [restoring, setRestoring] = useState(false);
   const [statusFilter, setStatusFilter] = useState('all');
@@ -235,7 +237,11 @@ export function PipelinesPage() {
             Metadata-driven extraction, transformation, loading, and immutable versioning.
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <Button variant="secondary" onClick={() => navigate('designer')}>
+            <Workflow className="w-4 h-4" />
+            Open Designer
+          </Button>
           <Button variant="secondary" onClick={() => setTemplatesOpen(true)}>
             <Layers className="w-4 h-4" />
             {t.phase3.templates}
@@ -318,7 +324,13 @@ export function PipelinesPage() {
                       v{p.currentVersion}
                     </td>
                     <td className="px-5 py-3.5 text-end" onClick={(e) => e.stopPropagation()}>
-                      <div className="inline-flex items-center gap-1.5">
+                      <div className="inline-flex items-center gap-1">
+                        <Button size="sm" variant="ghost" onClick={() => navigate('designer')} title="Open in visual designer">
+                          <Workflow className="w-3.5 h-3.5" />
+                        </Button>
+                        <Button size="sm" variant="ghost" onClick={() => setScheduleTarget(p)} title="Configure schedule">
+                          <CalendarClock className="w-3.5 h-3.5" />
+                        </Button>
                         <Button size="sm" variant="ghost" onClick={() => setBackfillTarget(p)}>
                           <CalendarRange className="w-3.5 h-3.5" />
                           {t.phase3.backfill}
@@ -640,6 +652,14 @@ export function PipelinesPage() {
         pipeline={backfillTarget}
         onClose={() => setBackfillTarget(null)}
         onQueued={() => void load()}
+      />
+
+      <ScheduleModal
+        open={Boolean(scheduleTarget)}
+        pipelineId={scheduleTarget?.id ?? null}
+        pipelineName={scheduleTarget?.name ?? ''}
+        onClose={() => setScheduleTarget(null)}
+        onSaved={() => void load()}
       />
     </div>
   );

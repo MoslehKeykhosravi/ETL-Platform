@@ -11,6 +11,9 @@ import {
 import { Button } from '../../shared/ui/Button';
 import { Field, inputClass } from '../../shared/ui/FormPrimitives';
 import { Panel } from '../../shared/ui/Panel';
+import { StatusLabel } from '../../shared/ui/StatusLabel';
+import { DEMO_LINEAGE_RECORDS } from '../../shared/api/demo-seed-phase11';
+import type { LineageRecordDTO } from '../../shared/types/phase11';
 
 const SAMPLE_SQL = `SELECT
   e.EmployeeID,
@@ -29,6 +32,8 @@ export function LineageSection() {
   const [parsedEdges, setParsedEdges] = useState<ColumnLineageEdge[]>([]);
   const [parseError, setParseError] = useState<string | null>(null);
   const [parsing, setParsing] = useState(false);
+  const [lineageRecords, setLineageRecords] = useState<LineageRecordDTO[]>(DEMO_LINEAGE_RECORDS);
+  const [reverseFilter, setReverseFilter] = useState('');
 
   const loadGraph = useCallback(async () => {
     if (!isLiveMode) {
@@ -48,7 +53,14 @@ export function LineageSection() {
 
   useEffect(() => {
     void loadGraph();
-  }, [loadGraph]);
+    if (!isLiveMode) {
+      setLineageRecords(DEMO_LINEAGE_RECORDS);
+      return;
+    }
+    apiRequest<{ lineage: LineageRecordDTO[] }>('/phase11/lineage')
+      .then((res) => setLineageRecords(res.lineage))
+      .catch(() => setLineageRecords([]));
+  }, [loadGraph, isLiveMode]);
 
   const flows = [
     {
@@ -110,9 +122,71 @@ export function LineageSection() {
           {t.nav.lineage}
         </h1>
         <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
-          Table-level pipelines, column-level SQL lineage parser, and downstream impact tracing.
+          End-to-end dataset lineage, column-level SQL lineage parser, and downstream impact tracing.
         </p>
       </div>
+
+      <Panel
+        title="End-to-End Dataset Lineage Explorer"
+        subtitle="Trace any destination table back to its source connection, extraction strategy, pipeline version, transforms, and DQ status."
+        action={
+          <input
+            type="text"
+            placeholder="Filter destination table..."
+            value={reverseFilter}
+            onChange={(e) => setReverseFilter(e.target.value)}
+            className={`${inputClass} py-1.5 text-xs w-64`}
+          />
+        }
+      >
+        <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
+          {lineageRecords
+            .filter((r) => {
+              const q = reverseFilter.trim().toLowerCase();
+              if (!q) return true;
+              return (
+                r.destinationTable.toLowerCase().includes(q) ||
+                r.sourceTable.toLowerCase().includes(q) ||
+                r.sourceConnectionName.toLowerCase().includes(q)
+              );
+            })
+            .map((rec) => (
+              <div key={rec.id} className="p-4 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-xs font-medium text-slate-900 dark:text-slate-100">
+                    {rec.pipelineName ?? `Pipeline #${rec.pipelineId}`}{' '}
+                    <span className="font-mono text-[11px] text-slate-500">
+                      v{rec.pipelineVersion} · exec #{rec.executionId ?? '—'} · {rec.rowLineagePrefix || 'dataset-level'}
+                    </span>
+                  </div>
+                  <StatusLabel status={rec.qualityStatus} />
+                </div>
+                <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono" dir="ltr">
+                  <span className="rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5">
+                    {rec.sourceConnectionName} · {rec.sourceDatabase}.{rec.sourceTable}
+                  </span>
+                  {rec.transformNodes.map((tNode) => (
+                    <span key={tNode} className="inline-flex items-center gap-2">
+                      <ArrowRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                      <span className="rounded border border-violet-200 dark:border-violet-800 bg-violet-50/70 dark:bg-violet-950/30 px-2.5 py-1.5 text-violet-800 dark:text-violet-300">
+                        {tNode}
+                      </span>
+                    </span>
+                  ))}
+                  <span className="inline-flex items-center gap-2">
+                    <ArrowRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                    <span className="rounded border border-emerald-200 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/30 px-2.5 py-1.5 text-emerald-800 dark:text-emerald-300 font-semibold">
+                      {rec.destinationConnectionName} · {rec.destinationTable}
+                    </span>
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-500 font-mono">
+                  Extraction: {JSON.stringify(rec.extractionConfig)}
+                </p>
+              </div>
+            ))}
+        </div>
+      </Panel>
 
       <div className="grid grid-cols-1 xl:grid-cols-3 gap-6">
         <Panel title="Column-Level Lineage Edges" className="xl:col-span-2">

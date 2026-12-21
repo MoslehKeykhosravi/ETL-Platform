@@ -1,14 +1,17 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Pause, Play, RefreshCw } from 'lucide-react';
+import { CalendarClock, Pause, Play, RefreshCw } from 'lucide-react';
 import { apiRequest } from '../../shared/api/client';
 import { DEMO_AIRFLOW_DAGS, DEMO_PIPELINES } from '../../shared/api/demo-seed';
+import { DEMO_SCHEDULES } from '../../shared/api/demo-seed-enterprise';
 import { useApp } from '../../shared/lib/app-context';
 import { formatDateTime } from '../../shared/lib/format';
 import type { AirflowDagSyncRow } from '../../shared/lib/phase4-ops';
+import type { PipelineScheduleDTO } from '../../shared/types/enterprise';
 import type { PipelineDTO } from '../../shared/types/platform';
 import { Button } from '../../shared/ui/Button';
 import { Panel } from '../../shared/ui/Panel';
 import { StatusLabel } from '../../shared/ui/StatusLabel';
+import { ScheduleModal } from '../designer/ScheduleModal';
 
 interface AirflowSyncState {
   lastSyncedAt: string | null;
@@ -37,6 +40,12 @@ export function SchedulesPage() {
   const [airflowConfigured, setAirflowConfigured] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [busyDagId, setBusyDagId] = useState<string | null>(null);
+  const [schedules, setSchedules] = useState<PipelineScheduleDTO[]>(DEMO_SCHEDULES);
+  const [editScheduleTarget, setEditScheduleTarget] = useState<{
+    pipelineId: number;
+    pipelineName: string;
+    schedule: PipelineScheduleDTO | null;
+  } | null>(null);
 
   const airflow = infrastructure.find((i) => i.id === 'airflow');
 
@@ -44,17 +53,20 @@ export function SchedulesPage() {
     if (!isLiveMode) {
       setPipelines(DEMO_PIPELINES);
       setDags(DEMO_AIRFLOW_DAGS);
+      setSchedules(DEMO_SCHEDULES);
       setSyncState(null);
       setAirflowConfigured(false);
       return;
     }
     try {
-      const [pipeRes, dagRes] = await Promise.all([
+      const [pipeRes, dagRes, schRes] = await Promise.all([
         apiRequest<{ pipelines: PipelineDTO[] }>('/pipelines'),
         apiRequest<AirflowDagsResponse>('/airflow/dags'),
+        apiRequest<{ schedules: PipelineScheduleDTO[] }>('/schedules').catch(() => ({ schedules: [] })),
       ]);
       setPipelines(pipeRes.pipelines);
       setDags(dagRes.dags);
+      setSchedules(schRes.schedules);
       setSyncState(dagRes.syncState);
       setAirflowConfigured(dagRes.configured);
     } catch {
@@ -277,6 +289,86 @@ export function SchedulesPage() {
           </table>
         </div>
       </Panel>
+
+      <Panel title="Pipeline Schedule Policies">
+        <div className="overflow-x-auto">
+          <table className="w-full text-sm">
+            <thead>
+              <tr className="border-b border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
+                <th className="text-start font-medium px-5 py-3">Pipeline</th>
+                <th className="text-start font-medium px-3 py-3">Mode / Cron</th>
+                <th className="text-start font-medium px-3 py-3">Timezone</th>
+                <th className="text-start font-medium px-3 py-3">Retries / Concurrency</th>
+                <th className="text-start font-medium px-3 py-3">Status</th>
+                <th className="text-end font-medium px-5 py-3">Configure</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+              {pipelines.map((p) => {
+                const sch = schedules.find((s) => s.pipelineId === p.id) ?? null;
+                return (
+                  <tr key={p.id}>
+                    <td className="px-5 py-3">
+                      <p className="text-xs font-medium text-slate-900 dark:text-slate-100">{p.name}</p>
+                      <p className="text-[11px] font-mono text-slate-500">{p.code}</p>
+                    </td>
+                    <td className="px-3 py-3 text-xs">
+                      <span className="capitalize font-medium">{sch?.mode.replace(/_/g, ' ') ?? 'manual'}</span>
+                      <span className="ms-2 font-mono text-slate-500" dir="ltr">
+                        {sch?.cronExpression ?? p.scheduleCron ?? '—'}
+                      </span>
+                    </td>
+                    <td className="px-3 py-3 font-mono text-xs text-slate-600 dark:text-slate-400">
+                      {sch?.timezone ?? 'UTC'}
+                    </td>
+                    <td className="px-3 py-3 font-mono text-xs tabular-nums text-slate-600 dark:text-slate-400">
+                      {sch ? `${sch.retryCount} retries · max ${sch.maxConcurrentRuns}` : '—'}
+                    </td>
+                    <td className="px-3 py-3">
+                      <StatusLabel status={sch?.enabled ? 'active' : 'disabled'} />
+                    </td>
+                    <td className="px-5 py-3 text-end">
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        onClick={() =>
+                          setEditScheduleTarget({
+                            pipelineId: p.id,
+                            pipelineName: p.name,
+                            schedule: sch,
+                          })
+                        }
+                      >
+                        <CalendarClock className="w-3.5 h-3.5" />
+                        {sch ? 'Edit' : 'Set Schedule'}
+                      </Button>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </Panel>
+
+      <ScheduleModal
+        open={Boolean(editScheduleTarget)}
+        pipelineId={editScheduleTarget?.pipelineId ?? null}
+        pipelineName={editScheduleTarget?.pipelineName ?? ''}
+        initialSchedule={editScheduleTarget?.schedule ?? null}
+        onClose={() => setEditScheduleTarget(null)}
+        onSaved={(saved) => {
+          setSchedules((prev) => {
+            const idx = prev.findIndex((s) => s.pipelineId === saved.pipelineId);
+            if (idx >= 0) {
+              const next = [...prev];
+              next[idx] = saved;
+              return next;
+            }
+            return [saved, ...prev];
+          });
+        }}
+      />
     </div>
   );
 }

@@ -16,7 +16,11 @@ SUPPORTED_STRATEGIES = {
     "watermark",
     "composite_watermark",
     "key_range",
+    "keyset_pagination",
     "time_window",
+    "date_range",
+    "historical_reload",
+    "custom_sql",
     "cdc",
     "snapshot",
 }
@@ -249,15 +253,45 @@ def build_extraction_plan(
             notes=["Bounded numeric primary-key range partition extraction."],
         )
 
-    if strategy == "time_window":
+    if strategy == "keyset_pagination":
+        if not primary_key_column:
+            raise PermanentConfigurationError(
+                "Strategy 'keyset_pagination' requires primary_key_column."
+            )
+        pk_q = quote_sqlserver_column(primary_key_column)
+        conditions = []
+        params = []
+        if key_range_start is not None:
+            conditions.append(f"{pk_q} > ?")
+            params.append(key_range_start)
+        if key_range_end is not None:
+            conditions.append(f"{pk_q} <= ?")
+            params.append(key_range_end)
+        where_sql = " AND ".join(conditions)
+        where_clause = f" WHERE {where_sql}" if where_sql else ""
+        query = f"SELECT {select_list} FROM {table_q}{where_clause} ORDER BY {pk_q} ASC"
+        return ExtractionPlan(
+            strategy=strategy,
+            source_table=source_table,
+            query=query,
+            count_where_sql=where_sql,
+            params=tuple(params),
+            count_params=tuple(params),
+            primary_key_column=primary_key_column,
+            notes=[
+                "Low-impact keyset pagination avoids OFFSET scans and source-side CDC/triggers.",
+            ],
+        )
+
+    if strategy in ("time_window", "date_range", "historical_reload"):
         window_col = partition_column or watermark_column
         if not window_col:
             raise PermanentConfigurationError(
-                "Strategy 'time_window' requires partition_column or watermark_column."
+                f"Strategy '{strategy}' requires partition_column or watermark_column."
             )
         if not window_start or not window_end:
             raise PermanentConfigurationError(
-                "Strategy 'time_window' requires both window_start and window_end."
+                f"Strategy '{strategy}' requires both window_start and window_end."
             )
         col_q = quote_sqlserver_column(window_col)
         where_sql = f"{col_q} >= ? AND {col_q} < ?"
@@ -273,8 +307,13 @@ def build_extraction_plan(
             watermark_column=window_col,
             effective_window_start=window_start,
             effective_window_end=window_end,
-            notes=["Half-open time window [window_start, window_end) prevents boundary double-counting."],
+            notes=[
+                f"Half-open window [{window_start}, {window_end}) prevents boundary double-counting.",
+            ],
         )
+
+    if strategy == "custom_sql":
+        raise PermanentConfigurationError("Strategy 'custom_sql' requires a non-empty read-only custom_query.")
 
     # CDC metadata extraction strategy (reads change-tracking feed table or watermarked LSN window).
     lsn_col = watermark_column or "__$start_lsn"
@@ -305,3 +344,46 @@ def build_extraction_plan(
             "CDC capture-table LSN scan; captures inserts, updates, and deletes when backed by SQL Server CDC feed."
         ],
     )
+
+
+def deduplicate_overlap_rows(
+    rows: Sequence[dict[str, Any]],
+    *,
+    key_columns: Sequence[str],
+    watermark_column: str | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """Deduplicate overlapping extraction windows keeping the newest watermark per business key."""
+    if not key_columns:
+        return list(rows), 0
+    winners: dict[tuple[Any, ...], dict[str, Any]] = {}
+    deduplicated = 0
+    for row in rows:
+        key = tuple(row.get(col) for col in key_columns)
+        existing = winners.get(key)
+        if existing is None:
+            winners[key] = row
+            continue
+        deduplicated += 1
+        if watermark_column is None:
+            winners[key] = row
+            continue
+        if str(row.get(watermark_column, "")) >= str(existing.get(watermark_column, "")):
+            winners[key] = row
+    return list(winners.values()), deduplicated
+
+
+def should_commit_watermark(
+    *,
+    previous_watermark: str | None,
+    candidate_watermark: str | None,
+    staged_and_verified: bool,
+) -> tuple[bool, str]:
+    """Advance watermark only after staged verification and non-regressing ordering."""
+    if not staged_and_verified:
+        return False, "Refusing watermark commit before staged data is validated and loaded."
+    if not candidate_watermark:
+        return False, "Candidate watermark is empty."
+    if previous_watermark and candidate_watermark < previous_watermark:
+        return False, "Refusing backward watermark regression."
+    return True, "Watermark safe to commit."
+

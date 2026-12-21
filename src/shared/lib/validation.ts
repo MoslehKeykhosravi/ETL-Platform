@@ -49,52 +49,102 @@ export const createTenantSchema = z.object({
   environment: z.enum(['development', 'test', 'staging', 'production']).default('production'),
 });
 
-export const createConnectionSchema = z.object({
-  tenantId: z.number().int().positive(),
-  code: z
-    .string()
-    .trim()
-    .min(2)
-    .max(40)
-    .regex(/^[A-Z0-9_-]+$/i, 'Use letters, numbers, hyphens, or underscores.'),
-  name: z.string().trim().min(2).max(120),
-  type: z.enum([
-    'sqlserver',
-    'postgresql',
-    'mysql',
-    'oracle',
-    'mariadb',
-    'clickhouse',
-    'rest_api',
-    's3',
-    'parquet',
-    'csv',
-    'json',
-    'excel',
-  ]),
-  role: z.enum(['source', 'destination', 'both']).default('source'),
-  host: z
-    .string()
-    .trim()
-    .min(1)
-    .max(255)
-    .superRefine((val, ctx) => {
-      const check = isAllowedConnectionHost(val);
-      if (!check.valid) {
-        ctx.addIssue({ code: z.ZodIssueCode.custom, message: check.reason ?? 'Invalid host' });
+const connectionTypeEnum = z.enum([
+  'sqlserver',
+  'postgresql',
+  'mysql',
+  'oracle',
+  'mariadb',
+  'clickhouse',
+  'duckdb',
+  'rest_api',
+  's3',
+  'parquet',
+  'csv',
+  'json',
+  'excel',
+]);
+
+const connectionHostSchema = z
+  .string()
+  .trim()
+  .max(255)
+  .superRefine((val, ctx) => {
+    if (!val) return;
+    const check = isAllowedConnectionHost(val);
+    if (!check.valid) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: check.reason ?? 'Invalid host' });
+    }
+  });
+
+export const createConnectionSchema = z
+  .object({
+    tenantId: z.number().int().positive(),
+    code: z
+      .string()
+      .trim()
+      .min(2)
+      .max(40)
+      .regex(/^[A-Z0-9_-]+$/i, 'Use letters, numbers, hyphens, or underscores.'),
+    name: z.string().trim().min(2).max(120),
+    type: connectionTypeEnum,
+    role: z.enum(['source', 'destination', 'both']).default('source'),
+    host: connectionHostSchema.default(''),
+    port: z.number().int().min(0).max(65535).default(0),
+    databaseName: z.string().trim().max(128).optional().default(''),
+    defaultSchema: z.string().trim().max(128).optional().default(''),
+    description: z.string().trim().max(500).optional().default(''),
+    extraParams: z.record(z.string().max(120), z.string().max(512)).optional().default({}),
+    authType: z.enum(['sql_auth', 'read_only', 'oauth2', 'api_key', 'iam', 'none']).default('read_only'),
+    username: z.string().trim().max(128).default(''),
+    password: z.string().max(512).optional(),
+    sslEnabled: z.boolean().default(true),
+    timeoutSeconds: z.number().int().min(5).max(300).default(30),
+    poolSize: z.number().int().min(1).max(100).default(5),
+    environment: z.enum(['development', 'test', 'staging', 'production']).default('production'),
+    owner: z.string().trim().max(100).default('Data Engineering'),
+  })
+  .superRefine((val, ctx) => {
+    const fileTypes = new Set(['duckdb', 'parquet', 'csv', 'json', 'excel']);
+    if (!fileTypes.has(val.type)) {
+      if (!val.host.trim()) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['host'],
+          message: 'Host or endpoint is required for this connection type.',
+        });
       }
-    }),
-  port: z.number().int().min(1).max(65535),
-  databaseName: z.string().trim().min(1).max(128),
-  defaultSchema: z.string().trim().max(128).default('dbo'),
-  authType: z.enum(['sql_auth', 'read_only', 'oauth2', 'api_key', 'iam']).default('read_only'),
-  username: z.string().trim().max(128).default(''),
+      if (!val.port || val.port < 1) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['port'],
+          message: 'Port must be between 1 and 65535.',
+        });
+      }
+    }
+  });
+
+export const updateConnectionSchema = z.object({
+  name: z.string().trim().min(2).max(120).optional(),
+  type: connectionTypeEnum.optional(),
+  role: z.enum(['source', 'destination', 'both']).optional(),
+  host: connectionHostSchema.optional(),
+  port: z.number().int().min(0).max(65535).optional(),
+  databaseName: z.string().trim().max(128).optional(),
+  defaultSchema: z.string().trim().max(128).optional(),
+  description: z.string().trim().max(500).optional(),
+  extraParams: z.record(z.string().max(120), z.string().max(512)).optional(),
+  authType: z.enum(['sql_auth', 'read_only', 'oauth2', 'api_key', 'iam', 'none']).optional(),
+  username: z.string().trim().max(128).optional(),
   password: z.string().max(512).optional(),
-  sslEnabled: z.boolean().default(true),
-  timeoutSeconds: z.number().int().min(5).max(300).default(30),
-  poolSize: z.number().int().min(1).max(100).default(5),
-  environment: z.enum(['development', 'test', 'staging', 'production']).default('production'),
-  owner: z.string().trim().max(100).default('Data Engineering'),
+  clearPassword: z.boolean().optional(),
+  sslEnabled: z.boolean().optional(),
+  timeoutSeconds: z.number().int().min(5).max(300).optional(),
+  poolSize: z.number().int().min(1).max(100).optional(),
+  environment: z.enum(['development', 'test', 'staging', 'production']).optional(),
+  owner: z.string().trim().max(100).optional(),
+  status: z.enum(['healthy', 'warning', 'error', 'untested', 'disabled']).optional(),
+  saveAnyway: z.boolean().optional(),
 });
 
 export const createPipelineSchema = z.object({
@@ -315,3 +365,88 @@ export const reviewPromotionSchema = z.object({
   decision: z.enum(['approve', 'reject']).default('approve'),
   note: z.string().trim().max(320).optional(),
 });
+
+// --- Enterprise Enhancement Schemas (DAG Designer, Runtime, Quarantine, Schedules) ---
+
+export const pipelineNodeSchema = z.object({
+  id: z.string().trim().min(1).max(100),
+  componentId: z.string().trim().min(1).max(100),
+  label: z.string().trim().min(1).max(140),
+  category: z.enum(['sources', 'transformations', 'data_quality', 'custom_code', 'destinations', 'utilities']),
+  position: z.object({ x: z.number(), y: z.number() }),
+  config: z.record(z.string(), z.unknown()).default({}),
+  disabled: z.boolean().optional(),
+  notes: z.string().max(1000).optional(),
+});
+
+export const pipelineEdgeSchema = z.object({
+  id: z.string().trim().min(1).max(140),
+  source: z.string().trim().min(1).max(100),
+  target: z.string().trim().min(1).max(100),
+  sourceHandle: z.string().max(80).optional(),
+  targetHandle: z.string().max(80).optional(),
+  label: z.string().max(80).optional(),
+});
+
+export const savePipelineGraphSchema = z.object({
+  nodes: z.array(pipelineNodeSchema).max(200),
+  edges: z.array(pipelineEdgeSchema).max(400),
+  changeSummary: z.string().trim().max(240).optional(),
+  viewport: z
+    .object({
+      x: z.number(),
+      y: z.number(),
+      zoom: z.number().min(0.1).max(4),
+    })
+    .optional(),
+});
+
+export const savePipelineScheduleSchema = z.object({
+  mode: z.enum(['manual', 'one_time', 'interval', 'cron', 'daily', 'weekly', 'monthly']),
+  enabled: z.boolean().default(true),
+  cronExpression: z.string().trim().max(64).nullable().optional(),
+  intervalMinutes: z.number().int().min(1).max(10080).nullable().optional(),
+  runAtTime: z.string().trim().max(10).nullable().optional(),
+  dayOfWeek: z.number().int().min(0).max(6).nullable().optional(),
+  dayOfMonth: z.number().int().min(1).max(31).nullable().optional(),
+  oneTimeAt: z.string().trim().max(64).nullable().optional(),
+  timezone: z.string().trim().min(1).max(64).default('UTC'),
+  startDate: z.string().trim().max(64).nullable().optional(),
+  endDate: z.string().trim().max(64).nullable().optional(),
+  retryCount: z.number().int().min(0).max(10).default(2),
+  retryDelaySeconds: z.number().int().min(5).max(3600).default(60),
+  maxConcurrentRuns: z.number().int().min(1).max(10).default(1),
+  timeoutSeconds: z.number().int().min(30).max(86400).default(3600),
+  catchup: z.boolean().default(false),
+  backfillEnabled: z.boolean().default(false),
+});
+
+export const correctQuarantinedRecordSchema = z.object({
+  correctedPayload: z.record(z.string(), z.unknown()),
+  note: z.string().trim().min(2, 'Enter a brief correction note.').max(500),
+  markStatus: z.enum(['corrected', 'ready_for_reprocessing', 'ignored']).optional(),
+});
+
+export const reprocessQuarantinedRecordSchema = z.object({
+  strategy: z.enum(['insert', 'upsert_merge']).default('upsert_merge'),
+  force: z.boolean().optional().default(false),
+});
+
+export const runtimeUpdateCheckSchema = z.object({
+  componentIds: z.array(z.string().trim().max(80)).max(30).optional(),
+});
+
+export const runtimeApproveSchema = z.object({
+  targetVersion: z.string().trim().min(1).max(40),
+  note: z.string().trim().max(320).optional(),
+});
+
+export const runtimeRollbackSchema = z.object({
+  targetVersion: z.string().trim().min(1).max(40).optional(),
+  note: z.string().trim().max(320).optional(),
+});
+
+export const updateNotificationSchema = z.object({
+  status: z.enum(['unread', 'reviewed', 'approved', 'dismissed']),
+});
+

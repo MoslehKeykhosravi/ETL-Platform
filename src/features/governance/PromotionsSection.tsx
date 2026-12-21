@@ -227,7 +227,7 @@ export function PromotionsSection({
         <ShieldAlert className="w-4 h-4 text-violet-600 dark:text-violet-400 shrink-0 mt-0.5" />
         <span>
           Sequential promotion policy: <span className="font-mono">development → test → staging → production</span>.
-          Production approvals enforce separation of duties — the approver cannot be the same user who submitted the request.
+          Immutable versions only; production secrets are never copied during promotion — target environments bind their own encrypted connection references. Production approvals enforce separation of duties (approver ≠ requester).
         </span>
       </div>
 

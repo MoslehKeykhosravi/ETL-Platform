@@ -8,11 +8,14 @@ import { TenantsPage } from './features/tenants/TenantsPage';
 import { ConnectionsPage } from './features/connections/ConnectionsPage';
 import { CatalogPage } from './features/catalog/CatalogPage';
 import { PipelinesPage } from './features/pipelines/PipelinesPage';
+import { PipelineDesignerPage } from './features/designer/PipelineDesignerPage';
 import { TransformationsPage } from './features/transformations/TransformationsPage';
 import { SchedulesPage } from './features/schedules/SchedulesPage';
 import { ExecutionsPage } from './features/executions/ExecutionsPage';
 import { QualityPage } from './features/quality/QualityPage';
+import { QuarantinePage } from './features/quality/QuarantinePage';
 import { MonitoringPage } from './features/monitoring/MonitoringPage';
+import { RuntimeComponentsPage } from './features/runtime/RuntimeComponentsPage';
 import {
   ContractsPage,
   LineagePage,
@@ -42,6 +45,8 @@ function PlatformShell() {
         return <CatalogPage />;
       case 'pipelines':
         return <PipelinesPage />;
+      case 'designer':
+        return <PipelineDesignerPage />;
       case 'transformations':
         return <TransformationsPage />;
       case 'schedules':
@@ -50,6 +55,8 @@ function PlatformShell() {
         return <ExecutionsPage />;
       case 'quality':
         return <QualityPage />;
+      case 'quarantine':
+        return <QuarantinePage />;
       case 'monitoring':
         return <MonitoringPage />;
       case 'notifications':
@@ -66,6 +73,8 @@ function PlatformShell() {
         return <SecurityAuditPage />;
       case 'infrastructure':
         return <InfrastructurePage />;
+      case 'runtime':
+        return <RuntimeComponentsPage />;
       case 'settings':
         return <SettingsPage />;
     }

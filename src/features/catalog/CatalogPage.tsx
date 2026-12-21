@@ -8,6 +8,7 @@ import type { MetadataAssetDTO, SchemaChangeDTO } from '../../shared/types/platf
 import { Button } from '../../shared/ui/Button';
 import { Panel } from '../../shared/ui/Panel';
 import { StatusLabel } from '../../shared/ui/StatusLabel';
+import { SchemaEvolutionSection } from './SchemaEvolutionSection';
 
 interface DriftPollState {
   lastPolledAt: string | null;
@@ -25,7 +26,7 @@ export function CatalogPage() {
   const [polling, setPolling] = useState(false);
   const [busyChangeId, setBusyChangeId] = useState<number | null>(null);
   const [selectedId, setSelectedId] = useState<number | null>(DEMO_ASSETS[0]?.id ?? null);
-  const [tab, setTab] = useState<'assets' | 'drift'>('assets');
+  const [tab, setTab] = useState<'assets' | 'drift' | 'evolution'>('assets');
 
   const load = useCallback(async () => {
     if (!isLiveMode) {
@@ -151,6 +152,17 @@ export function CatalogPage() {
           >
             Schema Changes ({changes.length})
           </button>
+          <button
+            type="button"
+            onClick={() => setTab('evolution')}
+            className={`px-3 py-1.5 text-xs font-medium rounded-md cursor-pointer ${
+              tab === 'evolution'
+                ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
+                : 'text-slate-600 dark:text-slate-400'
+            }`}
+          >
+            Schema Evolution
+          </button>
         </div>
 
         <div className="flex items-center gap-4 text-xs text-slate-600 dark:text-slate-400">
@@ -171,7 +183,9 @@ export function CatalogPage() {
         </div>
       </div>
 
-      {tab === 'assets' ? (
+      {tab === 'evolution' ? (
+        <SchemaEvolutionSection />
+      ) : tab === 'assets' ? (
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
           <Panel title="Discovered Tables & Views" className="lg:col-span-1">
             {filteredAssets.length === 0 ? (
