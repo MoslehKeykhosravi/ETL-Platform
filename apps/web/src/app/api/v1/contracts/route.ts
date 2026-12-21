@@ -1,11 +1,15 @@
-import { evaluateDataContract } from '@legacy/shared/lib/phase5-governance';
+import {
+  evaluateDataContract,
+  type DataContractDTO,
+} from '@legacy/shared/lib/phase5-governance';
 import { createDataContractSchema } from '@legacy/shared/lib/validation';
 import { listExecutionsScoped } from '@/server/modules/executions/repository';
 import {
-  createDataContract,
-  listDataContracts,
-  updateDataContractEvaluation,
-} from '@/server/modules/governance/store';
+  createDataContractScoped,
+  listDataContractsScoped,
+  resolveGovernanceWriteTenantId,
+  updateDataContractEvaluationScoped,
+} from '@/server/modules/governance/tenant-repo';
 import { writeAuditLog } from '@/server/modules/monitoring/repository';
 import {
   listMetadataAssetsScoped,
@@ -37,6 +41,27 @@ function serializeForContract(
   };
 }
 
+function toContractDto(
+  row: NonNullable<Awaited<ReturnType<typeof createDataContractScoped>>>,
+): DataContractDTO {
+  return {
+    id: String(row.id),
+    name: row.name,
+    owner: row.owner,
+    producerTeam: row.producerTeam,
+    consumerTeam: row.consumerTeam,
+    targetTable: row.targetTable,
+    enforcementMode: row.enforcementMode,
+    maxFreshnessMinutes: row.maxFreshnessMinutes,
+    minRowCount: row.minRowCount,
+    blockOnBreakingDrift: row.blockOnBreakingDrift,
+    requiredColumns: row.requiredColumns,
+    enabled: row.enabled,
+    lastEvaluation: row.lastEvaluation as DataContractDTO['lastEvaluation'],
+    createdAt: row.createdAtIso,
+  };
+}
+
 export async function GET(request: Request) {
   try {
     const actor = await requireActor(request);
@@ -44,7 +69,7 @@ export async function GET(request: Request) {
     const scope = assertTenantScope(actor);
 
     const [contracts, assets, executions, changes] = await Promise.all([
-      listDataContracts(),
+      listDataContractsScoped(scope),
       listMetadataAssetsScoped(scope),
       listExecutionsScoped(scope, 200),
       listSchemaChangesScoped(scope),
@@ -54,7 +79,12 @@ export async function GET(request: Request) {
       ...c,
       lastEvaluation:
         c.lastEvaluation ??
-        evaluateDataContract(c, serialized.assets, serialized.executions, changes),
+        evaluateDataContract(
+          toContractDto(c),
+          serialized.assets,
+          serialized.executions,
+          changes,
+        ),
     }));
     return jsonOk({ contracts: evaluated });
   } catch (err) {
@@ -66,10 +96,37 @@ export async function POST(request: Request) {
   try {
     const actor = await requireActor(request);
     assertPermission(actor, 'quality:write');
-    const parsed = createDataContractSchema.parse(await parseJsonBody(request));
-    const scope = assertTenantScope(actor);
+    const raw = await parseJsonBody(request);
+    const parsed = createDataContractSchema.parse(raw);
+    const requestedTenantId =
+      typeof (raw as Record<string, unknown>)?.['tenantId'] === 'number'
+        ? Number((raw as Record<string, unknown>)['tenantId'])
+        : undefined;
+    const scope = assertTenantScope(actor, requestedTenantId);
+    const tenantId = await resolveGovernanceWriteTenantId(scope, requestedTenantId);
 
-    const created = await createDataContract({ ...parsed, enabled: true }, actor.email);
+    const created = await createDataContractScoped({
+      tenantId,
+      name: parsed.name,
+      datasetName: parsed.targetTable,
+      version: 1,
+      status: 'active',
+      schemaJson: {
+        producerTeam: parsed.producerTeam,
+        consumerTeam: parsed.consumerTeam,
+        requiredColumns: parsed.requiredColumns,
+        enforcementMode: parsed.enforcementMode,
+        maxFreshnessMinutes: parsed.maxFreshnessMinutes,
+        minRowCount: parsed.minRowCount,
+        blockOnBreakingDrift: parsed.blockOnBreakingDrift,
+      },
+      rulesJson: [],
+      owner: parsed.owner || actor.email,
+    });
+    if (!created) {
+      throw new Error('Failed to create data contract.');
+    }
+
     const [assets, executions, changes] = await Promise.all([
       listMetadataAssetsScoped(scope),
       listExecutionsScoped(scope, 200),
@@ -77,17 +134,22 @@ export async function POST(request: Request) {
     ]);
     const serialized = serializeForContract(assets, executions);
     const evaluation = evaluateDataContract(
-      created,
+      toContractDto(created),
       serialized.assets,
       serialized.executions,
       changes,
     );
-    const updated = await updateDataContractEvaluation(created.id, evaluation, actor.email);
+    const updated = await updateDataContractEvaluationScoped(
+      created.id,
+      scope,
+      evaluation as unknown as Record<string, unknown>,
+    );
     await writeAuditLog({
+      tenantId,
       actorEmail: actor.email,
       action: 'DATA_CONTRACT_CREATED',
       resourceType: 'data_contract',
-      resourceId: created.id,
+      resourceId: String(created.id),
       summary: `Created data contract "${created.name}" on ${created.targetTable} (${created.enforcementMode}).`,
     });
     return jsonOk({ contract: updated ?? created }, 201);

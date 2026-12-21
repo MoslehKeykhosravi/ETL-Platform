@@ -1,8 +1,8 @@
-import { deleteCdcStream } from '@/server/modules/governance/store';
+import { deleteCdcStreamScoped } from '@/server/modules/governance/tenant-repo';
 import { writeAuditLog } from '@/server/modules/monitoring/repository';
-import { assertPermission, requireActor } from '@/server/security/auth-service';
-import { handleRouteError, jsonOk } from '@/server/security/http';
-import { BadRequestError, NotFoundError } from '@/server/security/rbac';
+import { assertPermission, assertTenantScope, requireActor } from '@/server/security/auth-service';
+import { handleRouteError, jsonOk, parsePositiveIntId } from '@/server/security/http';
+import { NotFoundError } from '@/server/security/rbac';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -15,22 +15,22 @@ export async function DELETE(
     const actor = await requireActor(request);
     assertPermission(actor, 'pipeline:write');
     const { id: rawId } = await context.params;
-    const id = rawId.replace(/[^a-zA-Z0-9_-]/g, '');
-    if (!id) {
-      throw new BadRequestError('Invalid CDC stream identifier.');
-    }
-    const removed = await deleteCdcStream(id, actor.email);
+    const id = parsePositiveIntId(rawId, 'cdcStreamId');
+    const scope = assertTenantScope(actor);
+
+    const removed = await deleteCdcStreamScoped(id, scope);
     if (!removed) {
       throw new NotFoundError('CDC stream not found.');
     }
     await writeAuditLog({
+      tenantId: removed.tenantId,
       actorEmail: actor.email,
       action: 'CDC_STREAM_DELETED',
       resourceType: 'cdc_stream',
-      resourceId: id,
+      resourceId: String(removed.id),
       summary: `Deleted CDC stream "${removed.name}".`,
     });
-    return jsonOk({ deletedId: id });
+    return jsonOk({ deletedId: removed.id });
   } catch (err) {
     return handleRouteError(err);
   }

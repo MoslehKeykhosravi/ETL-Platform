@@ -1,8 +1,12 @@
 import { validateGitRepositoryConfig } from '@legacy/shared/lib/phase6-release';
 import { saveGitConfigSchema } from '@legacy/shared/lib/validation';
-import { getGitConfig, saveGitConfig } from '@/server/modules/governance/store';
+import {
+  getGitRepositoryScoped,
+  resolveGovernanceWriteTenantId,
+  upsertGitRepositoryScoped,
+} from '@/server/modules/governance/tenant-repo';
 import { writeAuditLog } from '@/server/modules/monitoring/repository';
-import { assertPermission, requireActor } from '@/server/security/auth-service';
+import { assertPermission, assertTenantScope, requireActor } from '@/server/security/auth-service';
 import { handleRouteError, jsonOk, parseJsonBody } from '@/server/security/http';
 import { BadRequestError } from '@/server/security/rbac';
 
@@ -13,7 +17,12 @@ export async function GET(request: Request) {
   try {
     const actor = await requireActor(request);
     assertPermission(actor, 'settings:read');
-    const config = await getGitConfig();
+    const url = new URL(request.url);
+    const rawTenantId = url.searchParams.get('tenantId');
+    const requestedTenantId = rawTenantId ? Number.parseInt(rawTenantId, 10) : undefined;
+    const scope = assertTenantScope(actor, Number.isFinite(requestedTenantId) ? requestedTenantId : undefined);
+    const tenantId = await resolveGovernanceWriteTenantId(scope, Number.isFinite(requestedTenantId) ? requestedTenantId : undefined);
+    const config = await getGitRepositoryScoped(tenantId);
     return jsonOk({ config });
   } catch (err) {
     return handleRouteError(err);
@@ -24,7 +33,8 @@ export async function PUT(request: Request) {
   try {
     const actor = await requireActor(request);
     assertPermission(actor, 'settings:write');
-    const parsed = saveGitConfigSchema.parse(await parseJsonBody(request));
+    const raw = await parseJsonBody(request);
+    const parsed = saveGitConfigSchema.parse(raw);
     const check = validateGitRepositoryConfig({
       repoUrl: parsed.repoUrl,
       branch: parsed.branch,
@@ -34,19 +44,25 @@ export async function PUT(request: Request) {
       throw new BadRequestError(check.reason);
     }
 
-    const saved = await saveGitConfig(
-      {
-        provider: parsed.provider,
-        repoUrl: check.normalized.repoUrl,
-        branch: check.normalized.branch,
-        rootPath: check.normalized.rootPath,
-        token: parsed.token,
-        clearToken: parsed.clearToken,
-        autoSyncOnPublish: parsed.autoSyncOnPublish,
-      },
-      actor.email,
-    );
+    const requestedTenantId =
+      typeof (raw as Record<string, unknown>)?.['tenantId'] === 'number'
+        ? Number((raw as Record<string, unknown>)['tenantId'])
+        : undefined;
+    const scope = assertTenantScope(actor, requestedTenantId);
+    const tenantId = await resolveGovernanceWriteTenantId(scope, requestedTenantId);
+
+    const saved = await upsertGitRepositoryScoped({
+      tenantId,
+      provider: parsed.provider,
+      repositoryUrl: check.normalized.repoUrl,
+      defaultBranch: check.normalized.branch,
+      manifestPath: check.normalized.rootPath,
+      token: parsed.token,
+      clearToken: parsed.clearToken,
+      updatedBy: actor.email,
+    });
     await writeAuditLog({
+      tenantId,
       actorEmail: actor.email,
       action: 'GIT_CONFIG_UPDATED',
       resourceType: 'git_repository',

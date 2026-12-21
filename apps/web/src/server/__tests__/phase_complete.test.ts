@@ -7,6 +7,7 @@ import {
   testConnectionViaWorker,
 } from '../infrastructure/worker-client';
 import { computeRetryBackoffSeconds } from '../modules/executions/queue';
+import { maskSecretTarget } from '../modules/governance/tenant-repo';
 import { decryptSecret, encryptSecret } from '../security/crypto';
 
 test('computeRetryBackoffSeconds grows exponentially and caps at 300s', () => {
@@ -18,6 +19,16 @@ test('computeRetryBackoffSeconds grows exponentially and caps at 300s', () => {
   assert.equal(computeRetryBackoffSeconds(5), 240);
   assert.equal(computeRetryBackoffSeconds(6), 300);
   assert.equal(computeRetryBackoffSeconds(20), 300);
+});
+
+test('maskSecretTarget redacts alert webhook paths, emails, and tokens', () => {
+  assert.equal(
+    maskSecretTarget('https://hooks.slack.com/services/T000/B000/SECRETKEY99'),
+    'https://hooks.slack.com...EY99',
+  );
+  assert.equal(maskSecretTarget('ops-team@example.com'), 'op***@example.com');
+  assert.equal(maskSecretTarget('super-secret-token'), 'sup***en');
+  assert.equal(maskSecretTarget('abc'), '***');
 });
 
 test('AES-256-GCM supports multi-version key rotation and fails closed for unknown keyVersion', () => {

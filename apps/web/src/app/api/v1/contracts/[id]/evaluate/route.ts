@@ -1,17 +1,20 @@
-import { evaluateDataContract } from '@legacy/shared/lib/phase5-governance';
+import {
+  evaluateDataContract,
+  type DataContractDTO,
+} from '@legacy/shared/lib/phase5-governance';
 import { listExecutionsScoped } from '@/server/modules/executions/repository';
 import {
-  listDataContracts,
-  updateDataContractEvaluation,
-} from '@/server/modules/governance/store';
+  getDataContractByIdScoped,
+  updateDataContractEvaluationScoped,
+} from '@/server/modules/governance/tenant-repo';
 import { writeAuditLog } from '@/server/modules/monitoring/repository';
 import {
   listMetadataAssetsScoped,
   listSchemaChangesScoped,
 } from '@/server/modules/quality/repository';
 import { assertPermission, assertTenantScope, requireActor } from '@/server/security/auth-service';
-import { handleRouteError, jsonOk } from '@/server/security/http';
-import { BadRequestError, NotFoundError } from '@/server/security/rbac';
+import { handleRouteError, jsonOk, parsePositiveIntId } from '@/server/security/http';
+import { NotFoundError } from '@/server/security/rbac';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -24,24 +27,36 @@ export async function POST(
     const actor = await requireActor(request);
     assertPermission(actor, 'quality:write');
     const { id: rawId } = await context.params;
-    const id = rawId.replace(/[^a-zA-Z0-9_-]/g, '');
-    if (!id) {
-      throw new BadRequestError('Invalid data contract identifier.');
-    }
+    const id = parsePositiveIntId(rawId, 'contractId');
     const scope = assertTenantScope(actor);
 
-    const [contracts, assets, executions, changes] = await Promise.all([
-      listDataContracts(),
+    const [target, assets, executions, changes] = await Promise.all([
+      getDataContractByIdScoped(id, scope),
       listMetadataAssetsScoped(scope),
       listExecutionsScoped(scope, 200),
       listSchemaChangesScoped(scope),
     ]);
-    const target = contracts.find((c) => c.id === id);
     if (!target) {
       throw new NotFoundError('Data contract not found.');
     }
+    const dto: DataContractDTO = {
+      id: String(target.id),
+      name: target.name,
+      owner: target.owner,
+      producerTeam: target.producerTeam,
+      consumerTeam: target.consumerTeam,
+      targetTable: target.targetTable,
+      enforcementMode: target.enforcementMode,
+      maxFreshnessMinutes: target.maxFreshnessMinutes,
+      minRowCount: target.minRowCount,
+      blockOnBreakingDrift: target.blockOnBreakingDrift,
+      requiredColumns: target.requiredColumns,
+      enabled: target.enabled,
+      lastEvaluation: target.lastEvaluation as DataContractDTO['lastEvaluation'],
+      createdAt: target.createdAtIso,
+    };
     const evaluation = evaluateDataContract(
-      target,
+      dto,
       assets.map((a) => ({
         databaseName: a.databaseName,
         schemaName: a.schemaName,
@@ -56,12 +71,17 @@ export async function POST(
       })),
       changes,
     );
-    const updated = await updateDataContractEvaluation(id, evaluation, actor.email);
+    const updated = await updateDataContractEvaluationScoped(
+      id,
+      scope,
+      evaluation as unknown as Record<string, unknown>,
+    );
     await writeAuditLog({
+      tenantId: target.tenantId,
       actorEmail: actor.email,
       action: 'DATA_CONTRACT_EVALUATED',
       resourceType: 'data_contract',
-      resourceId: id,
+      resourceId: String(id),
       summary: `Evaluated "${target.name}": ${evaluation.status} (score ${evaluation.score}/100).`,
     });
     return jsonOk({ contract: updated, evaluation });

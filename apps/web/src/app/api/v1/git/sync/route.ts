@@ -1,11 +1,12 @@
 import { validateGitRepositoryConfig } from '@legacy/shared/lib/phase6-release';
 import {
-  getGitConfig,
-  getGitTokenForSync,
-  updateGitSyncStatus,
-} from '@/server/modules/governance/store';
+  getGitRepositoryScoped,
+  getGitRepositoryTokenForSync,
+  resolveGovernanceWriteTenantId,
+  updateGitRepositorySyncScoped,
+} from '@/server/modules/governance/tenant-repo';
 import { writeAuditLog } from '@/server/modules/monitoring/repository';
-import { assertPermission, requireActor } from '@/server/security/auth-service';
+import { assertPermission, assertTenantScope, requireActor } from '@/server/security/auth-service';
 import { handleRouteError, jsonOk } from '@/server/security/http';
 
 export const runtime = 'nodejs';
@@ -15,8 +16,14 @@ export async function POST(request: Request) {
   try {
     const actor = await requireActor(request);
     assertPermission(actor, 'settings:write');
+    const rawBody = await request.text();
+    const parsedBody = rawBody.trim() ? (JSON.parse(rawBody) as Record<string, unknown>) : {};
+    const requestedTenantId =
+      typeof parsedBody['tenantId'] === 'number' ? Number(parsedBody['tenantId']) : undefined;
+    const scope = assertTenantScope(actor, requestedTenantId);
+    const tenantId = await resolveGovernanceWriteTenantId(scope, requestedTenantId);
 
-    const config = await getGitConfig();
+    const config = await getGitRepositoryScoped(tenantId);
     if (!config.configured || !config.repoUrl) {
       return jsonOk({
         configured: false,
@@ -26,11 +33,11 @@ export async function POST(request: Request) {
       });
     }
 
-    const token = await getGitTokenForSync();
+    const token = await getGitRepositoryTokenForSync(tenantId);
     if (!token) {
-      const msg = 'No encrypted Git access token stored. Add a personal access token to verify remote sync.';
-      const updated = await updateGitSyncStatus('not_configured', msg, null, actor.email);
-      return jsonOk({ configured: false, status: 'not_configured', message: msg, config: updated });
+      const msg =
+        'No encrypted Git access token stored. Add a personal access token to verify remote sync.';
+      return jsonOk({ configured: false, status: 'not_configured', message: msg, config });
     }
 
     const validation = validateGitRepositoryConfig({
@@ -39,16 +46,16 @@ export async function POST(request: Request) {
       rootPath: config.rootPath,
     });
     if (!validation.valid) {
-      const updated = await updateGitSyncStatus('failed', validation.reason, null, actor.email);
       return jsonOk(
-        { configured: true, status: 'failed', message: validation.reason, config: updated },
+        { configured: true, status: 'failed', message: validation.reason, config },
         400,
       );
     }
 
     const probeMsg = `Repository target validated (${config.repoUrl}#${config.branch}). Remote push requires Git provider API bridge credentials.`;
-    const updated = await updateGitSyncStatus('warning', probeMsg, null, actor.email);
+    const updated = await updateGitRepositorySyncScoped(tenantId, actor.email);
     await writeAuditLog({
+      tenantId,
       actorEmail: actor.email,
       action: 'GIT_SYNC_CHECKED',
       resourceType: 'git_repository',

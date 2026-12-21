@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { buildPipelineGitManifest } from '@legacy/shared/lib/phase6-release';
-import { getGitConfig } from '@/server/modules/governance/store';
+import { getGitRepositoryScoped } from '@/server/modules/governance/tenant-repo';
 import {
   getPipelineByIdScoped,
   listPipelineVersionsScoped,
@@ -23,14 +23,14 @@ export async function GET(
     const pipelineId = parsePositiveIntId(rawId, 'pipelineId');
     const scope = assertTenantScope(actor);
 
-    const [pipeline, versionRows, gitConfig] = await Promise.all([
+    const [pipeline, versionRows] = await Promise.all([
       getPipelineByIdScoped(pipelineId, scope),
       listPipelineVersionsScoped(scope, pipelineId),
-      getGitConfig(),
     ]);
     if (!pipeline) {
       throw new NotFoundError(`Pipeline #${pipelineId} not found.`);
     }
+    const gitConfig = await getGitRepositoryScoped(pipeline.tenantId);
 
     const latestVersion = versionRows[0]?.versionNumber ?? pipeline.currentVersion ?? 1;
     const exported = buildPipelineGitManifest(

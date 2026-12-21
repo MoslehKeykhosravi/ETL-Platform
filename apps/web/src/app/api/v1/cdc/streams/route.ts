@@ -1,7 +1,11 @@
 import { createCdcStreamSchema } from '@legacy/shared/lib/validation';
-import { createCdcStream, listCdcStreams } from '@/server/modules/governance/store';
+import {
+  createCdcStreamScoped,
+  listCdcStreamsScoped,
+  resolveGovernanceWriteTenantId,
+} from '@/server/modules/governance/tenant-repo';
 import { writeAuditLog } from '@/server/modules/monitoring/repository';
-import { assertPermission, requireActor } from '@/server/security/auth-service';
+import { assertPermission, assertTenantScope, requireActor } from '@/server/security/auth-service';
 import { handleRouteError, jsonOk, parseJsonBody } from '@/server/security/http';
 
 export const runtime = 'nodejs';
@@ -11,9 +15,12 @@ export async function GET(request: Request) {
   try {
     const actor = await requireActor(request);
     assertPermission(actor, 'pipeline:read');
-    const streams = await listCdcStreams();
+    const scope = assertTenantScope(actor);
+    const streams = await listCdcStreamsScoped(scope);
     return jsonOk({
-      workerConfigured: Boolean((process.env['ETL_WORKER_URL'] ?? process.env['ETL_WORKER_API_URL'])?.trim()),
+      workerConfigured: Boolean(
+        (process.env['ETL_WORKER_API_URL'] ?? process.env['ETL_WORKER_URL'])?.trim(),
+      ),
       streams,
     });
   } catch (err) {
@@ -25,13 +32,31 @@ export async function POST(request: Request) {
   try {
     const actor = await requireActor(request);
     assertPermission(actor, 'pipeline:write');
-    const parsed = createCdcStreamSchema.parse(await parseJsonBody(request));
-    const stream = await createCdcStream(parsed, actor.email);
+    const raw = await parseJsonBody(request);
+    const parsed = createCdcStreamSchema.parse(raw);
+    const requestedTenantId =
+      typeof (raw as Record<string, unknown>)?.['tenantId'] === 'number'
+        ? Number((raw as Record<string, unknown>)['tenantId'])
+        : undefined;
+    const scope = assertTenantScope(actor, requestedTenantId);
+    const tenantId = await resolveGovernanceWriteTenantId(scope, requestedTenantId);
+
+    const stream = await createCdcStreamScoped({
+      tenantId,
+      name: parsed.name,
+      sourceEngine: parsed.sourceEngine,
+      slotOrCaptureName: parsed.slotOrInstance,
+      createdBy: actor.email,
+    });
+    if (!stream) {
+      throw new Error('Failed to register CDC stream.');
+    }
     await writeAuditLog({
+      tenantId,
       actorEmail: actor.email,
       action: 'CDC_STREAM_REGISTERED',
       resourceType: 'cdc_stream',
-      resourceId: stream.id,
+      resourceId: String(stream.id),
       summary: `Registered ${stream.sourceEngine} CDC stream "${stream.name}" (${stream.slotOrInstance}).`,
     });
     return jsonOk({ stream }, 201);
