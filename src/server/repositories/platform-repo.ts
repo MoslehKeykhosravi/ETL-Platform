@@ -73,12 +73,9 @@ export async function upsertUserFromToken(params: {
       return updated;
     }
 
-    const totalUsers = await db.select({ count: sql<number>`count(*)::int` }).from(users);
-    const assignedRole: UserRole =
-      (totalUsers[0]?.count ?? 0) === 0 ||
-      params.email.toLowerCase() === 'mosleh.keykhosravi@gmail.com'
-        ? 'platform_admin'
-        : 'data_engineer';
+    // All newly authenticated users default to least-privilege role; initial platform_admin
+    // must be granted explicitly via scripts/bootstrap-admin.ts.
+    const assignedRole: UserRole = 'data_analyst';
 
     const [created] = await db
       .insert(users)
@@ -223,7 +220,7 @@ export async function listConnections(tenantId?: number) {
       authType: row.authType,
       username: row.username,
       hasSecret: Boolean(row.secretRefKey),
-      secretRefKey: row.secretRefKey,
+      secretRefKey: null,
       sslEnabled: row.sslEnabled,
       timeoutSeconds: row.timeoutSeconds,
       poolSize: row.poolSize,
@@ -372,8 +369,19 @@ export async function recordConnectionTest(params: {
 
 export async function deleteConnection(id: number) {
   try {
-    const [deleted] = await db.delete(connections).where(eq(connections.id, id)).returning();
-    return deleted ?? null;
+    return await db.transaction(async (tx) => {
+      const [existing] = await tx
+        .select({ id: connections.id, secretRefKey: connections.secretRefKey })
+        .from(connections)
+        .where(eq(connections.id, id))
+        .limit(1);
+      if (!existing) return null;
+      const [deleted] = await tx.delete(connections).where(eq(connections.id, id)).returning();
+      if (existing.secretRefKey) {
+        await tx.delete(secretReferences).where(eq(secretReferences.referenceKey, existing.secretRefKey));
+      }
+      return deleted ?? null;
+    });
   } catch (error) {
     throw sanitizeDbError('deleteConnection', error);
   }

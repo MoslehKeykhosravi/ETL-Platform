@@ -1,23 +1,18 @@
 import crypto from 'node:crypto';
 
 const ALGORITHM = 'aes-256-gcm';
-let volatileKey: Buffer | null = null;
 
 function resolveEncryptionKey(): Buffer {
-  const configured = process.env['SECRET_ENCRYPTION_KEY'];
-  if (configured && configured.trim().length > 0) {
-    if (/^[0-9a-fA-F]{64}$/.test(configured.trim())) {
-      return Buffer.from(configured.trim(), 'hex');
-    }
-    return crypto.createHash('sha256').update(configured.trim(), 'utf8').digest();
-  }
-  if (!volatileKey) {
-    volatileKey = crypto.randomBytes(32);
-    console.warn(
-      '[security] SECRET_ENCRYPTION_KEY is not configured; using an ephemeral in-memory key for this process.',
+  const configured = process.env['SECRET_ENCRYPTION_KEY']?.trim();
+  if (!configured) {
+    throw new Error(
+      'SECRET_ENCRYPTION_KEY is not configured. Refusing to encrypt or decrypt secrets with an ephemeral key.',
     );
   }
-  return volatileKey;
+  if (/^[0-9a-fA-F]{64}$/.test(configured)) {
+    return Buffer.from(configured, 'hex');
+  }
+  return crypto.createHash('sha256').update(configured, 'utf8').digest();
 }
 
 export interface EncryptedEnvelope {

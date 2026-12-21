@@ -14,11 +14,14 @@ export function getEnvReadiness() {
     isEnvPresent('SQL_PASSWORD') &&
     isEnvPresent('SQL_DB_NAME');
 
-  const workerConfigured = isEnvPresent('ETL_WORKER_URL');
+  const workerConfigured =
+    isEnvPresent('ETL_WORKER_API_URL') || isEnvPresent('ETL_WORKER_URL');
   const clickhouseConfigured =
     isEnvPresent('CLICKHOUSE_HOST') || isEnvPresent('CLICKHOUSE_URL');
   const airflowConfigured =
-    isEnvPresent('AIRFLOW_BASE_URL') || isEnvPresent('AIRFLOW_URL');
+    isEnvPresent('AIRFLOW_API_URL') ||
+    isEnvPresent('AIRFLOW_BASE_URL') ||
+    isEnvPresent('AIRFLOW_URL');
   const redisConfigured = isEnvPresent('REDIS_URL') || isEnvPresent('REDIS_HOST');
   const parquetConfigured = isEnvPresent('PARQUET_STORAGE_ROOT');
   const secretEncryptionKeyConfigured = isEnvPresent('SECRET_ENCRYPTION_KEY');

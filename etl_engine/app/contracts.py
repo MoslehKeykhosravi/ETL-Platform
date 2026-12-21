@@ -139,3 +139,70 @@ class HistoricalReloadRequest(BaseModel):
     windowEnd: str
     partitionColumn: Optional[str] = None
     replaceExistingWindow: bool = True
+
+
+class WorkerDagSnapshot(BaseModel):
+    nodes: list[dict[str, Any]] = Field(default_factory=list)
+    edges: list[dict[str, Any]] = Field(default_factory=list)
+    executionPlan: dict[str, Any] = Field(default_factory=dict)
+
+
+class WorkerLimits(BaseModel):
+    maxWorkers: int = Field(default=4, ge=1, le=64)
+    memoryLimitMb: int = Field(default=4096, ge=128)
+    maxBatchSize: int = Field(default=100000, ge=100)
+    executionTimeoutSeconds: int = Field(default=3600, ge=30)
+    backpressureQueueMax: int = Field(default=16, ge=1, le=256)
+
+
+class ExecutionSubmitV2Request(ExecutionSubmitRequest):
+    schemaVersion: Literal["2.0"] = "2.0"
+    dag: Optional[WorkerDagSnapshot] = None
+    limits: Optional[WorkerLimits] = None
+    callbackUrl: Optional[str] = None
+    traceId: Optional[str] = None
+
+
+class DagPlanRequest(BaseModel):
+    nodes: list[dict[str, Any]] = Field(default_factory=list)
+    edges: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class SchemaDiffRequest(BaseModel):
+    sourceColumns: list[dict[str, Any]] = Field(default_factory=list)
+    targetColumns: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class ContractValidateRequest(BaseModel):
+    requiredColumns: list[dict[str, Any]] = Field(default_factory=list)
+    observedColumns: list[dict[str, Any]] = Field(default_factory=list)
+    rowCount: int = Field(default=0, ge=0)
+    minRowCount: int = Field(default=0, ge=0)
+    enforcementMode: Literal["warn", "block_pipeline"] = "block_pipeline"
+
+
+class BenchmarkRunRequest(BaseModel):
+    suiteName: str = Field(default="worker_micro_benchmark", min_length=1, max_length=120)
+    rowCount: int = Field(default=1000, ge=1, le=50000)
+    batchSize: int = Field(default=500, ge=1, le=50000)
+    compression: str = Field(default="zstd", min_length=1, max_length=24)
+
+
+class ConnectionTestV2Request(BaseModel):
+    connectorType: str = Field(..., min_length=1, max_length=64)
+    host: str = Field(..., min_length=1, max_length=255)
+    port: int = Field(..., ge=1, le=65535)
+    databaseName: Optional[str] = None
+    username: Optional[str] = None
+    sslEnabled: bool = False
+
+
+class QuarantineReprocessV2Request(BaseModel):
+    quarantinedRecordId: int = Field(..., gt=0)
+    tenantId: int = Field(..., gt=0)
+    pipelineId: int = Field(..., gt=0)
+    destinationTable: str = Field(..., min_length=1, max_length=255)
+    businessKey: str = Field(default="", max_length=255)
+    strategy: Literal["insert", "upsert_merge", "blocked"] = "blocked"
+    idempotencyKey: str = Field(..., min_length=1, max_length=255)
+    correctedPayload: dict[str, Any] = Field(default_factory=dict)

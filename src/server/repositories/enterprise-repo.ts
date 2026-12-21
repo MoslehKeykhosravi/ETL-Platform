@@ -111,6 +111,9 @@ export async function updateConnectionRecord(
     let nextSecretRefKey = existing.secretRefKey;
 
     if (input.clearPassword) {
+      if (existing.secretRefKey) {
+        await db.delete(secretReferences).where(eq(secretReferences.referenceKey, existing.secretRefKey));
+      }
       nextSecretRefKey = null;
     } else if (input.password && input.password.length > 0) {
       const envelope = encryptSecret(input.password);
@@ -187,7 +190,7 @@ export async function updateConnectionRecord(
       authType: updated.authType,
       username: updated.username,
       hasSecret: Boolean(updated.secretRefKey),
-      secretRefKey: updated.secretRefKey,
+      secretRefKey: null,
       sslEnabled: updated.sslEnabled,
       timeoutSeconds: updated.timeoutSeconds,
       poolSize: updated.poolSize,

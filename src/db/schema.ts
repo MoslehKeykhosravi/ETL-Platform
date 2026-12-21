@@ -239,6 +239,7 @@ export const pipelineVersions = pgTable(
     lifecycleState: text('lifecycle_state').notNull().default('draft'), // draft | published | archived
     changeSummary: text('change_summary').notNull().default('Initial definition'),
     definitionJson: jsonb('definition_json').$type<Record<string, unknown>>().notNull().default({}),
+    graphSnapshotJson: jsonb('graph_snapshot_json').$type<Record<string, unknown>>(),
     publishedBy: text('published_by'),
     publishedAt: timestamp('published_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
@@ -319,6 +320,11 @@ export const applicationLogs = pgTable(
     eventCode: text('event_code').notNull(),
     message: text('message').notNull(),
     correlationId: text('correlation_id'),
+    traceId: text('trace_id'),
+    executionId: integer('execution_id'),
+    pipelineVersion: integer('pipeline_version'),
+    nodeId: text('node_id'),
+    workerId: text('worker_id'),
     metadata: jsonb('metadata').$type<Record<string, unknown>>().notNull().default({}),
   },
   (table) => [
@@ -336,6 +342,9 @@ export const executionLogs = pgTable(
     pipelineId: integer('pipeline_id').references(() => pipelines.id, { onDelete: 'cascade' }),
     executionId: integer('execution_id').references(() => pipelineExecutions.id, { onDelete: 'cascade' }),
     workerId: text('worker_id'),
+    traceId: text('trace_id'),
+    pipelineVersion: integer('pipeline_version'),
+    nodeId: text('node_id'),
     logLevel: text('log_level').notNull().default('INFO'),
     eventCode: text('event_code').notNull(),
     message: text('message').notNull(),
@@ -827,4 +836,141 @@ export const pluginRegistry = pgTable(
   },
   (table) => [uniqueIndex('plugin_comp_ver_idx').on(table.componentId, table.version)],
 );
+
+// 8. Tenant-Scoped Governance Tables (replacing global platform_settings blobs)
+export const alertChannels = pgTable(
+  'alert_channels',
+  {
+    id: serial('id').primaryKey(),
+    tenantId: integer('tenant_id')
+      .notNull()
+      .references(() => tenants.id, { onDelete: 'cascade' }),
+    name: text('name').notNull(),
+    channelType: text('channel_type').notNull(), // webhook | slack | teams | email_webhook | pagerduty
+    endpointUrl: text('endpoint_url').notNull(),
+    secretRefKey: text('secret_ref_key'),
+    eventsJson: jsonb('events_json').$type<string[]>().notNull().default([]),
+    enabled: boolean('enabled').notNull().default(true),
+    createdBy: text('created_by').notNull().default('system'),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [index('alert_channels_tenant_idx').on(table.tenantId)],
+);
+
+export const dataContracts = pgTable(
+  'data_contracts',
+  {
+    id: serial('id').primaryKey(),
+    tenantId: integer('tenant_id')
+      .notNull()
+      .references(() => tenants.id, { onDelete: 'cascade' }),
+    name: text('name').notNull(),
+    datasetName: text('dataset_name').notNull(),
+    version: integer('version').notNull().default(1),
+    status: text('status').notNull().default('active'), // draft | active | deprecated
+    schemaJson: jsonb('schema_json').$type<Record<string, unknown>>().notNull().default({}),
+    rulesJson: jsonb('rules_json').$type<Record<string, unknown>[]>().notNull().default([]),
+    owner: text('owner').notNull().default('system'),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [uniqueIndex('data_contracts_tenant_name_ver_idx').on(table.tenantId, table.name, table.version)],
+);
+
+export const cdcStreams = pgTable(
+  'cdc_streams',
+  {
+    id: serial('id').primaryKey(),
+    tenantId: integer('tenant_id')
+      .notNull()
+      .references(() => tenants.id, { onDelete: 'cascade' }),
+    name: text('name').notNull(),
+    sourceConnectionId: integer('source_connection_id').references(() => connections.id, { onDelete: 'set null' }),
+    sourceEngine: text('source_engine').notNull(), // sqlserver_cdc | postgres_wal2json
+    slotOrCaptureName: text('slot_or_capture_name').notNull(),
+    lastLsn: text('last_lsn'),
+    status: text('status').notNull().default('not_configured'), // not_configured | active | paused | error
+    configJson: jsonb('config_json').$type<Record<string, unknown>>().notNull().default({}),
+    createdBy: text('created_by').notNull().default('system'),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [index('cdc_streams_tenant_idx').on(table.tenantId)],
+);
+
+export const gitRepositories = pgTable(
+  'git_repositories',
+  {
+    id: serial('id').primaryKey(),
+    tenantId: integer('tenant_id')
+      .notNull()
+      .references(() => tenants.id, { onDelete: 'cascade' }),
+    provider: text('provider').notNull().default('github'), // github | gitlab | bitbucket
+    repositoryUrl: text('repository_url').notNull(),
+    defaultBranch: text('default_branch').notNull().default('main'),
+    manifestPath: text('manifest_path').notNull().default('pipelines/'),
+    secretRefKey: text('secret_ref_key'),
+    lastSyncedAt: timestamp('last_synced_at', { withTimezone: true }),
+    updatedBy: text('updated_by').notNull().default('system'),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [uniqueIndex('git_repos_tenant_idx').on(table.tenantId)],
+);
+
+export const promotionRequests = pgTable(
+  'promotion_requests',
+  {
+    id: serial('id').primaryKey(),
+    tenantId: integer('tenant_id')
+      .notNull()
+      .references(() => tenants.id, { onDelete: 'cascade' }),
+    pipelineId: integer('pipeline_id')
+      .notNull()
+      .references(() => pipelines.id, { onDelete: 'cascade' }),
+    versionNumber: integer('version_number').notNull(),
+    fromEnvironment: text('from_environment').notNull(),
+    toEnvironment: text('to_environment').notNull(),
+    status: text('status').notNull().default('pending'), // pending | approved | promoted | rejected
+    requestedBy: text('requested_by').notNull(),
+    approvedBy: text('approved_by'),
+    notes: text('notes').notNull().default(''),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [index('promotions_tenant_pipe_idx').on(table.tenantId, table.pipelineId)],
+);
+
+// 9. Durable Execution Job Queue (PostgreSQL FOR UPDATE SKIP LOCKED)
+export const executionJobs = pgTable(
+  'execution_jobs',
+  {
+    id: serial('id').primaryKey(),
+    tenantId: integer('tenant_id')
+      .notNull()
+      .references(() => tenants.id, { onDelete: 'cascade' }),
+    executionId: integer('execution_id')
+      .notNull()
+      .references(() => pipelineExecutions.id, { onDelete: 'cascade' }),
+    executionCode: text('execution_code').notNull().unique(),
+    status: text('status').notNull().default('queued'), // queued | claimed | succeeded | failed | dead_letter
+    priority: integer('priority').notNull().default(100),
+    payloadJson: jsonb('payload_json').$type<Record<string, unknown>>().notNull().default({}),
+    attemptCount: integer('attempt_count').notNull().default(0),
+    maxAttempts: integer('max_attempts').notNull().default(3),
+    availableAt: timestamp('available_at', { withTimezone: true }).defaultNow().notNull(),
+    claimedBy: text('claimed_by'),
+    leaseExpiresAt: timestamp('lease_expires_at', { withTimezone: true }),
+    lastError: text('last_error'),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    index('exec_jobs_poll_idx').on(table.status, table.availableAt, table.priority),
+    index('exec_jobs_tenant_idx').on(table.tenantId, table.status),
+  ],
+);
+
+
 

@@ -3,16 +3,31 @@ import { and, desc, eq, inArray } from 'drizzle-orm';
 import {
   getDb,
   pipelineExecutions,
+  pipelineGraphs,
   pipelines,
   pipelineVersions,
   platformSettings,
+  tenantResourceQuotas,
 } from '@/server/database';
+import {
+  dispatchCancelToWorker,
+  dispatchExecutionToWorker,
+  type WorkerDagSnapshotPayload,
+  type WorkerLimitsPayload,
+} from '@/server/infrastructure/worker-client';
 import type { TenantScopeFilter } from '@/server/modules/users/repository';
 import { getPipelineByIdScoped } from '@/server/modules/pipelines/repository';
 import { ConflictError, NotFoundError } from '@/server/security/rbac';
 import { canCancelExecution, canRetryExecution } from './domain';
+import { enqueueDurableJob } from './queue';
 
 const WORKER_REGISTRY_KEY = 'worker_registry';
+
+function generateTraceparent(): string {
+  const traceId = crypto.randomBytes(16).toString('hex');
+  const spanId = crypto.randomBytes(8).toString('hex');
+  return `00-${traceId}-${spanId}-01`;
+}
 
 export interface StoredWorkerRecord {
   workerId: string;
@@ -74,14 +89,52 @@ export async function queueExecutionRecord(params: {
   }
 
   const [latestVersion] = await db
-    .select({ id: pipelineVersions.id })
+    .select()
     .from(pipelineVersions)
     .where(eq(pipelineVersions.pipelineId, pipeline.id))
     .orderBy(desc(pipelineVersions.versionNumber))
     .limit(1);
 
+  const [graphRow] = await db
+    .select()
+    .from(pipelineGraphs)
+    .where(eq(pipelineGraphs.pipelineId, pipeline.id))
+    .limit(1);
+
+  const [quotaRow] = await db
+    .select()
+    .from(tenantResourceQuotas)
+    .where(eq(tenantResourceQuotas.tenantId, pipeline.tenantId))
+    .limit(1);
+
+  const snapshot = latestVersion?.graphSnapshotJson ?? null;
+  const dagPayload: WorkerDagSnapshotPayload | null =
+    snapshot && Array.isArray(snapshot['nodesJson']) && Array.isArray(snapshot['edgesJson'])
+      ? {
+          nodes: snapshot['nodesJson'] as Array<Record<string, unknown>>,
+          edges: snapshot['edgesJson'] as Array<Record<string, unknown>>,
+          executionPlan: (snapshot['executionPlanJson'] as Record<string, unknown> | undefined) ?? {},
+        }
+      : graphRow
+        ? {
+            nodes: graphRow.nodesJson,
+            edges: graphRow.edgesJson,
+            executionPlan: graphRow.executionPlanJson,
+          }
+        : null;
+
+  const limitsPayload: WorkerLimitsPayload | null = quotaRow
+    ? {
+        maxWorkers: quotaRow.workerCount,
+        memoryLimitMb: quotaRow.memoryLimitMb,
+        maxBatchSize: quotaRow.maxBatchSize,
+        executionTimeoutSeconds: quotaRow.executionTimeoutSeconds,
+        backpressureQueueMax: quotaRow.backpressureQueueMax,
+      }
+    : null;
+
   const executionCode = `exec-${pipeline.code.toLowerCase()}-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
-  const workerConfigured = Boolean(process.env['ETL_WORKER_URL']?.trim());
+  const traceId = generateTraceparent();
 
   const [created] = await db
     .insert(pipelineExecutions)
@@ -93,9 +146,65 @@ export async function queueExecutionRecord(params: {
       triggerType: params.triggerType,
       triggerUser: params.triggerUser,
       status: 'queued',
-      currentStage: workerConfigured ? 'awaiting_dispatch' : 'waiting_for_worker',
+      currentStage: 'awaiting_dispatch',
     })
     .returning();
+
+  const v2Payload = {
+    schemaVersion: '2.0' as const,
+    executionCode,
+    tenantId: pipeline.tenantId,
+    pipelineId: pipeline.id,
+    pipelineVersionNumber: latestVersion?.versionNumber ?? pipeline.currentVersion,
+    extractionStrategy: pipeline.extractionStrategy,
+    loadStrategy: pipeline.loadStrategy,
+    sourceTable: pipeline.sourceTable,
+    destinationTable: pipeline.destinationTable,
+    watermarkColumn: pipeline.watermarkColumn,
+    primaryKeyColumn: pipeline.primaryKeyColumn,
+    batchSize: pipeline.batchSize,
+    parallelism: pipeline.parallelism,
+    dag: dagPayload,
+    limits: limitsPayload,
+    callbackUrl: process.env['APP_URL']
+      ? `${process.env['APP_URL'].replace(/\/+$/, '')}/api/internal/v1/executions/${encodeURIComponent(executionCode)}/events`
+      : null,
+    traceId,
+  };
+
+  if (created) {
+    await enqueueDurableJob({
+      tenantId: pipeline.tenantId,
+      executionId: created.id,
+      executionCode,
+      payloadJson: v2Payload as unknown as Record<string, unknown>,
+    });
+  }
+
+  const dispatch = await dispatchExecutionToWorker(v2Payload);
+
+  const nextStage =
+    dispatch.dispatchStatus === 'dispatched'
+      ? 'scheduled_on_worker'
+      : dispatch.dispatchStatus === 'worker_not_configured'
+        ? 'waiting_for_worker'
+        : dispatch.dispatchStatus;
+
+  const [finalRow] = created
+    ? await db
+        .update(pipelineExecutions)
+        .set({
+          currentStage: nextStage,
+          workerId: dispatch.workerId,
+          errorMessage:
+            dispatch.dispatchStatus === 'dispatch_failed' ||
+            dispatch.dispatchStatus === 'misconfigured_missing_token'
+              ? dispatch.detail
+              : null,
+        })
+        .where(eq(pipelineExecutions.id, created.id))
+        .returning()
+    : [];
 
   await db
     .update(pipelines)
@@ -107,8 +216,9 @@ export async function queueExecutionRecord(params: {
     .where(eq(pipelines.id, pipeline.id));
 
   return {
-    execution: created,
-    workerDispatch: workerConfigured ? 'pending_external_worker' : 'worker_not_configured',
+    execution: finalRow ?? created,
+    workerDispatch: dispatch.dispatchStatus,
+    dispatchDetail: dispatch.detail,
   };
 }
 
@@ -157,6 +267,8 @@ export async function cancelExecutionRecord(params: {
     })
     .where(eq(pipelines.id, existing.pipelineId));
 
+  await dispatchCancelToWorker(existing.executionCode);
+
   return updated ?? existing;
 }
 
@@ -182,7 +294,7 @@ export async function retryExecutionRecord(params: {
   }
 
   const executionCode = `exec-${pipeline.code.toLowerCase()}-retry-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
-  const workerConfigured = Boolean(process.env['ETL_WORKER_URL']?.trim());
+  const traceId = generateTraceparent();
 
   const [created] = await db
     .insert(pipelineExecutions)
@@ -194,9 +306,63 @@ export async function retryExecutionRecord(params: {
       triggerType: 'retry',
       triggerUser: params.triggerUser,
       status: 'queued',
-      currentStage: workerConfigured ? 'awaiting_dispatch' : 'waiting_for_worker',
+      currentStage: 'awaiting_dispatch',
     })
     .returning();
+
+  const retryPayload = {
+    schemaVersion: '2.0' as const,
+    executionCode,
+    tenantId: existing.tenantId,
+    pipelineId: existing.pipelineId,
+    pipelineVersionNumber: pipeline.currentVersion,
+    extractionStrategy: pipeline.extractionStrategy,
+    loadStrategy: pipeline.loadStrategy,
+    sourceTable: pipeline.sourceTable,
+    destinationTable: pipeline.destinationTable,
+    watermarkColumn: pipeline.watermarkColumn,
+    primaryKeyColumn: pipeline.primaryKeyColumn,
+    batchSize: pipeline.batchSize,
+    parallelism: pipeline.parallelism,
+    callbackUrl: process.env['APP_URL']
+      ? `${process.env['APP_URL'].replace(/\/+$/, '')}/api/internal/v1/executions/${encodeURIComponent(executionCode)}/events`
+      : null,
+    traceId,
+  };
+
+  if (created) {
+    await enqueueDurableJob({
+      tenantId: existing.tenantId,
+      executionId: created.id,
+      executionCode,
+      payloadJson: retryPayload as unknown as Record<string, unknown>,
+    });
+  }
+
+  const dispatch = await dispatchExecutionToWorker(retryPayload);
+
+  const nextStage =
+    dispatch.dispatchStatus === 'dispatched'
+      ? 'scheduled_on_worker'
+      : dispatch.dispatchStatus === 'worker_not_configured'
+        ? 'waiting_for_worker'
+        : dispatch.dispatchStatus;
+
+  const [finalRow] = created
+    ? await db
+        .update(pipelineExecutions)
+        .set({
+          currentStage: nextStage,
+          workerId: dispatch.workerId,
+          errorMessage:
+            dispatch.dispatchStatus === 'dispatch_failed' ||
+            dispatch.dispatchStatus === 'misconfigured_missing_token'
+              ? dispatch.detail
+              : null,
+        })
+        .where(eq(pipelineExecutions.id, created.id))
+        .returning()
+    : [];
 
   await db
     .update(pipelines)
@@ -209,8 +375,9 @@ export async function retryExecutionRecord(params: {
 
   return {
     previousExecutionId: existing.id,
-    execution: created,
-    workerDispatch: workerConfigured ? 'pending_external_worker' : 'worker_not_configured',
+    execution: finalRow ?? created,
+    workerDispatch: dispatch.dispatchStatus,
+    dispatchDetail: dispatch.detail,
   };
 }
 

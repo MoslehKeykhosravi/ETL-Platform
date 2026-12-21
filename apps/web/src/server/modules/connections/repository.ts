@@ -10,6 +10,8 @@ import type { TenantScopeFilter } from '@/server/modules/users/repository';
 import { encryptSecret, generateSecretReferenceKey } from '@/server/security/crypto';
 import { NotFoundError } from '@/server/security/rbac';
 
+import { sql } from 'drizzle-orm';
+
 const PUBLIC_CONNECTION_COLUMNS = {
   id: connections.id,
   tenantId: connections.tenantId,
@@ -23,7 +25,7 @@ const PUBLIC_CONNECTION_COLUMNS = {
   defaultSchema: connections.defaultSchema,
   authType: connections.authType,
   username: connections.username,
-  secretRefKey: connections.secretRefKey,
+  hasSecret: sql<boolean>`${connections.secretRefKey} IS NOT NULL`,
   sslEnabled: connections.sslEnabled,
   timeoutSeconds: connections.timeoutSeconds,
   poolSize: connections.poolSize,
@@ -133,16 +135,30 @@ export async function deleteConnectionScoped(id: number, scope: TenantScopeFilte
       ? eq(connections.id, id)
       : and(eq(connections.id, id), inArray(connections.tenantId, [...scope.tenantIds]));
 
-  const [deleted] = await db.delete(connections).where(whereClause).returning(PUBLIC_CONNECTION_COLUMNS);
-  if (!deleted) {
-    throw new NotFoundError(`Connection #${id} not found.`);
-  }
+  return db.transaction(async (tx) => {
+    const [existing] = await tx
+      .select({ id: connections.id, secretRefKey: connections.secretRefKey })
+      .from(connections)
+      .where(whereClause)
+      .limit(1);
+    if (!existing) {
+      throw new NotFoundError(`Connection #${id} not found.`);
+    }
 
-  if (deleted.secretRefKey) {
-    await db.delete(secretReferences).where(eq(secretReferences.referenceKey, deleted.secretRefKey));
-  }
+    const [deleted] = await tx
+      .delete(connections)
+      .where(whereClause)
+      .returning(PUBLIC_CONNECTION_COLUMNS);
+    if (!deleted) {
+      throw new NotFoundError(`Connection #${id} not found.`);
+    }
 
-  return deleted;
+    if (existing.secretRefKey) {
+      await tx.delete(secretReferences).where(eq(secretReferences.referenceKey, existing.secretRefKey));
+    }
+
+    return deleted;
+  });
 }
 
 export async function getConnectionByIdScoped(id: number, scope: TenantScopeFilter) {
@@ -155,6 +171,23 @@ export async function getConnectionByIdScoped(id: number, scope: TenantScopeFilt
       ? eq(connections.id, id)
       : and(eq(connections.id, id), inArray(connections.tenantId, [...scope.tenantIds]));
   const [row] = await db.select(PUBLIC_CONNECTION_COLUMNS).from(connections).where(whereClause).limit(1);
+  return row ?? null;
+}
+
+/**
+ * Internal server-only helper for resolving encrypted credentials when dispatching
+ * to the Python ETL worker. Never serialize the returned value to API clients.
+ */
+export async function getConnectionWithSecretRefInternal(id: number, scope: TenantScopeFilter) {
+  const db = getDb();
+  if (scope.mode === 'ids' && scope.tenantIds.length === 0) {
+    return null;
+  }
+  const whereClause =
+    scope.mode === 'all'
+      ? eq(connections.id, id)
+      : and(eq(connections.id, id), inArray(connections.tenantId, [...scope.tenantIds]));
+  const [row] = await db.select().from(connections).where(whereClause).limit(1);
   return row ?? null;
 }
 
@@ -187,5 +220,107 @@ export async function recordConnectionTestResult(params: {
       checkedAt: now,
     }),
   ]);
+}
+
+export async function updateConnectionScoped(
+  id: number,
+  scope: TenantScopeFilter,
+  input: {
+    name?: string;
+    role?: 'source' | 'destination' | 'both';
+    host?: string;
+    port?: number;
+    databaseName?: string;
+    defaultSchema?: string;
+    username?: string;
+    password?: string;
+    clearPassword?: boolean;
+    sslEnabled?: boolean;
+    timeoutSeconds?: number;
+    poolSize?: number;
+    environment?: string;
+    owner?: string;
+    updatedBy: string;
+  },
+) {
+  const db = getDb();
+  if (scope.mode === 'ids' && scope.tenantIds.length === 0) {
+    throw new NotFoundError(`Connection #${id} not found.`);
+  }
+  const whereClause =
+    scope.mode === 'all'
+      ? eq(connections.id, id)
+      : and(eq(connections.id, id), inArray(connections.tenantId, [...scope.tenantIds]));
+
+  return db.transaction(async (tx) => {
+    const [existing] = await tx.select().from(connections).where(whereClause).limit(1);
+    if (!existing) {
+      throw new NotFoundError(`Connection #${id} not found.`);
+    }
+
+    let nextSecretRefKey = existing.secretRefKey;
+    if (input.clearPassword) {
+      if (existing.secretRefKey) {
+        await tx.delete(secretReferences).where(eq(secretReferences.referenceKey, existing.secretRefKey));
+      }
+      nextSecretRefKey = null;
+    } else if (input.password && input.password.length > 0) {
+      const envelope = encryptSecret(input.password);
+      if (existing.secretRefKey) {
+        await tx
+          .update(secretReferences)
+          .set({
+            cipherText: envelope.cipherText,
+            iv: envelope.iv,
+            authTag: envelope.authTag,
+            keyVersion: envelope.keyVersion,
+            rotatedAt: new Date(),
+          })
+          .where(eq(secretReferences.referenceKey, existing.secretRefKey));
+      } else {
+        const [tenant] = await tx
+          .select({ code: tenants.code })
+          .from(tenants)
+          .where(eq(tenants.id, existing.tenantId))
+          .limit(1);
+        nextSecretRefKey = generateSecretReferenceKey(tenant?.code ?? 'tenant', existing.code);
+        await tx.insert(secretReferences).values({
+          tenantId: existing.tenantId,
+          referenceKey: nextSecretRefKey,
+          cipherText: envelope.cipherText,
+          iv: envelope.iv,
+          authTag: envelope.authTag,
+          keyVersion: envelope.keyVersion,
+        });
+      }
+    }
+
+    const [updated] = await tx
+      .update(connections)
+      .set({
+        name: input.name ?? existing.name,
+        role: input.role ?? existing.role,
+        host: input.host ?? existing.host,
+        port: input.port ?? existing.port,
+        databaseName: input.databaseName ?? existing.databaseName,
+        defaultSchema: input.defaultSchema ?? existing.defaultSchema,
+        username: input.username ?? existing.username,
+        secretRefKey: nextSecretRefKey,
+        sslEnabled: input.sslEnabled ?? existing.sslEnabled,
+        timeoutSeconds: input.timeoutSeconds ?? existing.timeoutSeconds,
+        poolSize: input.poolSize ?? existing.poolSize,
+        environment: input.environment ?? existing.environment,
+        owner: input.owner ?? existing.owner,
+        updatedBy: input.updatedBy,
+        updatedAt: new Date(),
+      })
+      .where(whereClause)
+      .returning(PUBLIC_CONNECTION_COLUMNS);
+
+    if (!updated) {
+      throw new NotFoundError(`Connection #${id} not found.`);
+    }
+    return updated;
+  });
 }
 

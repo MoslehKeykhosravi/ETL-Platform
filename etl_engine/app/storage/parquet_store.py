@@ -258,3 +258,29 @@ class ParquetBatchWriter:
     def finalize_manifest(self) -> Path:
         manifest_file = self.paths["manifests"] / "manifest.json"
         return write_manifest(manifest_file, self.manifest)
+
+    def iter_layer_batches(self, layer: str):
+        """Stream previously staged batches one file at a time to avoid unbounded RAM growth."""
+        if layer not in self._part_counters:
+            raise PermanentConfigurationError(f"Invalid storage layer '{layer}'.")
+        for entry in self.manifest.files:
+            if entry.layer != layer:
+                continue
+            file_path = self.paths["base"] / entry.relative_path
+            ensure_within_root(Path(self._storage_root), file_path)
+            if file_path.suffix == ".parquet":
+                import pyarrow.parquet as pq  # type: ignore[import-not-found]
+
+                parquet_file = pq.ParquetFile(str(file_path))
+                for record_batch in parquet_file.iter_batches():
+                    yield record_batch
+            else:
+                rows: list[dict[str, Any]] = []
+                with file_path.open("r", encoding="utf-8") as fh:
+                    for line in fh:
+                        stripped = line.strip()
+                        if stripped:
+                            rows.append(json.loads(stripped))
+                if rows:
+                    yield rows
+

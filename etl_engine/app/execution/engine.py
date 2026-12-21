@@ -19,6 +19,7 @@ from ..extraction.strategies import build_extraction_plan, compute_adaptive_batc
 from ..quality.reconciliation import ReconciliationReport, can_commit_watermark, reconcile_counts
 from ..storage.parquet_store import ParquetBatchWriter, cleanup_execution_storage
 from ..transformation.polars_runner import TransformStep, apply_transforms, validate_transform_steps
+from .callback_client import emit_execution_event
 from .checkpoints import CheckpointStore, ExecutionCheckpoint, ExecutionLock, determine_resume_stage
 from .retry import run_with_retry
 
@@ -57,6 +58,9 @@ class ExecutionSpec:
     resume_from_checkpoint: bool = True
     tolerance_rows: int = 0
     cleanup_on_success: bool = False
+    callback_url: str | None = None
+    callback_token: str | None = None
+    trace_id: str | None = None
 
 
 @dataclass
@@ -161,11 +165,50 @@ class ExecutionEngine:
         )
         with self._lock:
             self._logs.setdefault(execution_code, []).append(event)
+            spec = self._specs.get(execution_code)
+        if spec and spec.callback_url:
+            emit_execution_event(
+                spec.callback_url,
+                spec.callback_token or self._settings.worker_api_token,
+                {
+                    "workerId": self._settings.worker_id,
+                    "traceId": spec.trace_id,
+                    "pipelineVersion": spec.pipeline_version_number,
+                    "log": {
+                        "level": level,
+                        "eventCode": event_code,
+                        "message": message,
+                        "batchNumber": batch_number,
+                        "rowsProcessed": rows_processed,
+                        "durationMs": duration_ms,
+                        "metadata": metadata or {},
+                    },
+                },
+                trace_id=spec.trace_id,
+            )
 
     def _set_state(self, state: ExecutionState) -> None:
         state.updated_at = _utc_now_iso()
         with self._lock:
             self._states[state.execution_code] = state
+            spec = self._specs.get(state.execution_code)
+        if spec and spec.callback_url:
+            emit_execution_event(
+                spec.callback_url,
+                spec.callback_token or self._settings.worker_api_token,
+                {
+                    "workerId": state.worker_id,
+                    "status": state.status,
+                    "stage": state.stage,
+                    "rowsExtracted": state.rows_extracted,
+                    "rowsLoaded": state.rows_loaded,
+                    "rowsRejected": state.rows_rejected,
+                    "errorMessage": state.error_message,
+                    "traceId": spec.trace_id,
+                    "pipelineVersion": spec.pipeline_version_number,
+                },
+                trace_id=spec.trace_id,
+            )
 
     def _check_cancelled(self, execution_code: str) -> None:
         with self._lock:
@@ -314,7 +357,6 @@ class ExecutionEngine:
 
                 source_row_count: int | None = None
                 watermark_candidate: Any | None = checkpoint.watermark_candidate
-                transformed_batches: list[Any] = []
                 extracted_rows = 0
                 transformed_rows = 0
                 rejected_rows = 0
@@ -372,7 +414,6 @@ class ExecutionEngine:
                         rejected_rows += t_result.rejected_rows
                         if t_result.valid_rows > 0:
                             writer.write_batch("transformed", t_result.valid_batch)
-                            transformed_batches.append(t_result.valid_batch)
                         if t_result.rejected_rows > 0 and t_result.rejected_batch is not None:
                             writer.write_batch("rejected", t_result.rejected_batch)
 
@@ -411,7 +452,7 @@ class ExecutionEngine:
                         dest_loader.connect()
                         return dest_loader.load_batches(
                             spec.destination_table,
-                            iter(transformed_batches),
+                            writer.iter_layer_batches("transformed"),
                             strategy=spec.load_strategy,
                             execution_code=spec.execution_code,
                             partition_column=spec.partition_column,

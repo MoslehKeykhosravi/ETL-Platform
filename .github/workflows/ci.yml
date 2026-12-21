@@ -36,7 +36,7 @@ jobs:
         run: npx tsx --tsconfig apps/web/tsconfig.json --test apps/web/src/server/__tests__/*.test.ts
 
       - name: Run legacy TypeScript unit tests
-        run: node --import tsx --test src/server/domain/etl-logic.test.ts src/shared/lib/validation.test.ts src/shared/lib/pipeline-phase3.test.ts src/shared/lib/phase4-ops.test.ts src/shared/lib/phase5-governance.test.ts src/shared/lib/phase6-release.test.ts
+        run: node --import tsx --test src/server/domain/etl-logic.test.ts src/server/domain/enterprise-logic.test.ts src/server/domain/phase11-engine.test.ts src/shared/lib/validation.test.ts src/shared/lib/pipeline-phase3.test.ts src/shared/lib/phase4-ops.test.ts src/shared/lib/phase5-governance.test.ts src/shared/lib/phase6-release.test.ts
 
       - name: Build Next.js production app
         env:

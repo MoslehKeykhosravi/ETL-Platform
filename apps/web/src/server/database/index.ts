@@ -6,12 +6,12 @@ import { getEnvReadiness } from '@/shared/lib/env';
 /**
  * Canonical PostgreSQL Drizzle Schema re-export (Single Source of Truth).
  *
- * Zero duplicate table definitions: all Next.js repositories reuse the
- * 16 existing tables from repository root `src/db/schema.ts`.
+ * Zero duplicate table definitions: all Next.js repositories reuse all
+ * 40 canonical tables from repository root `src/db/schema.ts`.
  */
 export * from '@legacy/db/schema';
 
-export const CANONICAL_TABLE_COUNT = 16 as const;
+export const CANONICAL_TABLE_COUNT = 40 as const;
 export const CANONICAL_TABLE_NAMES = [
   'tenants',
   'users',
@@ -29,6 +29,30 @@ export const CANONICAL_TABLE_NAMES = [
   'execution_logs',
   'audit_logs',
   'platform_settings',
+  'etl_components',
+  'runtime_update_checks',
+  'runtime_update_history',
+  'runtime_notifications',
+  'pipeline_graphs',
+  'pipeline_schedules',
+  'node_executions',
+  'data_quality_results',
+  'quarantined_records',
+  'quarantined_record_corrections',
+  'record_reprocessing_history',
+  'extraction_checkpoints',
+  'schema_evolution_versions',
+  'tenant_resource_quotas',
+  'observability_metrics',
+  'benchmark_runs',
+  'lineage_records',
+  'plugin_registry',
+  'alert_channels',
+  'data_contracts',
+  'cdc_streams',
+  'git_repositories',
+  'promotion_requests',
+  'execution_jobs',
 ] as const;
 
 export type CanonicalTableName = (typeof CANONICAL_TABLE_NAMES)[number];

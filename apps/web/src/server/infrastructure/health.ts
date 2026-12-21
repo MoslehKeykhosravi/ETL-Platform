@@ -35,8 +35,8 @@ export function buildHealthReport(): HealthReport {
       status: env.workerConfigured ? 'connected' : 'not_configured',
       detail: env.workerConfigured
         ? 'External FastAPI worker URL configured.'
-        : 'ETL_WORKER_URL not set; Python /etl_engine runs independently.',
-      configuredVia: 'ETL_WORKER_URL',
+        : 'ETL_WORKER_API_URL not set; Python /etl_engine runs independently.',
+      configuredVia: 'ETL_WORKER_API_URL',
     },
     {
       id: 'clickhouse',
@@ -55,8 +55,8 @@ export function buildHealthReport(): HealthReport {
       status: env.airflowConfigured ? 'connected' : 'not_configured',
       detail: env.airflowConfigured
         ? 'Airflow REST API base URL configured.'
-        : 'AIRFLOW_BASE_URL not configured.',
-      configuredVia: 'AIRFLOW_BASE_URL',
+        : 'AIRFLOW_API_URL not configured.',
+      configuredVia: 'AIRFLOW_API_URL',
     },
     {
       id: 'redis',

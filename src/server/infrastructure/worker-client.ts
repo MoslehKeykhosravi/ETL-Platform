@@ -58,13 +58,22 @@ export async function submitExecutionToWorker(
     };
   }
 
+  const token = process.env['ETL_WORKER_API_TOKEN']?.trim();
+  if (!token) {
+    return {
+      dispatched: false,
+      status: 'error',
+      workerId: null,
+      message: 'Refusing to dispatch to ETL worker without ETL_WORKER_API_TOKEN configured.',
+    };
+  }
+
   try {
-    const token = process.env['ETL_WORKER_API_TOKEN']?.trim();
     const res = await fetch(`${baseUrl.replace(/\/$/, '')}/v1/executions`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        Authorization: `Bearer ${token}`,
       },
       body: JSON.stringify(payload),
     });

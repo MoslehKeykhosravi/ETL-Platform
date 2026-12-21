@@ -10,16 +10,32 @@ from .config import EngineSettings
 from .connectors.clickhouse import ClickHouseConfig, ClickHouseLoader
 from .connectors.sqlserver_adbc import SqlServerAdbcConfig, SqlServerAdbcConnector
 from .contracts import (
+    BenchmarkRunRequest,
+    ConnectionTestV2Request,
+    ContractValidateRequest,
+    DagPlanRequest,
     ExecutionLogRecord,
     ExecutionMetricsPayload,
     ExecutionStatusResponse,
     ExecutionSubmitRequest,
+    ExecutionSubmitV2Request,
     HistoricalReloadRequest,
+    QuarantineReprocessV2Request,
     ReconciliationSummary,
+    SchemaDiffRequest,
 )
 from .execution.engine import ExecutionEngine, ExecutionSpec, ExecutionState
 from .observability import verify_worker_bearer
 from .transformation.polars_runner import TransformStep
+from .worker_services import (
+    diff_schemas_service,
+    get_runtime_info_service,
+    plan_dag_execution,
+    reprocess_quarantine_service,
+    run_benchmark_service,
+    test_connection_service,
+    validate_contract_service,
+)
 
 settings = EngineSettings.from_env()
 
@@ -102,6 +118,9 @@ def _to_spec(req: ExecutionSubmitRequest) -> ExecutionSpec:
         ],
         dry_run=req.dryRun,
         resume_from_checkpoint=req.resumeFromCheckpoint,
+        callback_url=getattr(req, "callbackUrl", None),
+        callback_token=settings.worker_api_token,
+        trace_id=getattr(req, "traceId", None),
     )
 
 
@@ -169,6 +188,92 @@ def submit_execution(req: ExecutionSubmitRequest, background_tasks: BackgroundTa
         updatedAt=datetime.now(timezone.utc),
     )
     return {"worker_id": settings.worker_id, "execution": queued}
+
+
+@app.post("/v2/executions", status_code=202, dependencies=[Depends(_verify_worker_token)])
+def submit_execution_v2(req: ExecutionSubmitV2Request, background_tasks: BackgroundTasks):
+    spec = _to_spec(req)
+    background_tasks.add_task(engine.execute, spec)
+    queued = ExecutionStatusResponse(
+        executionCode=req.executionCode,
+        workerId=settings.worker_id,
+        status="queued",
+        stage="scheduled_on_worker",
+        watermarkBefore=req.watermarkBefore,
+        updatedAt=datetime.now(timezone.utc),
+    )
+    return {
+        "worker_id": settings.worker_id,
+        "schemaVersion": req.schemaVersion,
+        "dagNodeCount": len(req.dag.nodes) if req.dag else 0,
+        "traceId": req.traceId,
+        "execution": queued,
+    }
+
+
+@app.post("/v2/dag/plan", dependencies=[Depends(_verify_worker_token)])
+def v2_plan_dag(req: DagPlanRequest):
+    try:
+        return plan_dag_execution(req.nodes, req.edges)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/v2/schema/diff", dependencies=[Depends(_verify_worker_token)])
+def v2_schema_diff(req: SchemaDiffRequest):
+    return diff_schemas_service(req.sourceColumns, req.targetColumns)
+
+
+@app.post("/v2/contracts/validate", dependencies=[Depends(_verify_worker_token)])
+def v2_contracts_validate(req: ContractValidateRequest):
+    return validate_contract_service(
+        required_columns=req.requiredColumns,
+        observed_columns=req.observedColumns,
+        row_count=req.rowCount,
+        min_row_count=req.minRowCount,
+        enforcement_mode=req.enforcementMode,
+    )
+
+
+@app.get("/v2/runtime/info", dependencies=[Depends(_verify_worker_token)])
+def v2_runtime_info():
+    return get_runtime_info_service()
+
+
+@app.post("/v2/benchmarks/run", dependencies=[Depends(_verify_worker_token)])
+def v2_benchmarks_run(req: BenchmarkRunRequest):
+    return run_benchmark_service(
+        suite_name=req.suiteName,
+        row_count=req.rowCount,
+        batch_size=req.batchSize,
+        compression=req.compression,
+    )
+
+
+@app.post("/v2/connections/test", dependencies=[Depends(_verify_worker_token)])
+def v2_connections_test(req: ConnectionTestV2Request):
+    return test_connection_service(
+        connector_type=req.connectorType,
+        host=req.host,
+        port=req.port,
+        database_name=req.databaseName,
+        username=req.username,
+        ssl_enabled=req.sslEnabled,
+    )
+
+
+@app.post("/v2/quarantine/reprocess", dependencies=[Depends(_verify_worker_token)])
+def v2_quarantine_reprocess(req: QuarantineReprocessV2Request):
+    return reprocess_quarantine_service(
+        quarantined_record_id=req.quarantinedRecordId,
+        tenant_id=req.tenantId,
+        pipeline_id=req.pipelineId,
+        destination_table=req.destinationTable,
+        business_key=req.businessKey,
+        strategy=req.strategy,
+        idempotency_key=req.idempotencyKey,
+        corrected_payload=req.correctedPayload,
+    )
 
 
 @app.get(

@@ -1,4 +1,4 @@
-import { desc, eq, inArray, sql } from 'drizzle-orm';
+import { desc, eq, inArray } from 'drizzle-orm';
 import { getDb, tenantUsers, users } from '@/server/database';
 import type { UserRole } from '@/server/security/auth-boundary';
 import { NotFoundError } from '@/server/security/rbac';
@@ -26,11 +26,9 @@ export async function upsertUserFromVerifiedToken(params: {
     return updated ?? existing;
   }
 
-  // First user created on a fresh platform database receives `platform_admin`;
-  // subsequent sign-ins default to least-privilege `data_analyst` until assigned.
-  const countRows = await db.select({ count: sql<number>`count(*)::int` }).from(users);
-  const totalUsers = countRows[0]?.count ?? 0;
-  const initialRole: UserRole = totalUsers === 0 ? 'platform_admin' : 'data_analyst';
+  // All newly authenticated users default to least-privilege `data_analyst` with zero tenant memberships.
+  // Initial `platform_admin` assignment must be performed explicitly via scripts/bootstrap-admin.ts.
+  const initialRole: UserRole = 'data_analyst';
 
   const [created] = await db
     .insert(users)
