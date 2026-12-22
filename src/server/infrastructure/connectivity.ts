@@ -1,3 +1,4 @@
+import dns from 'node:dns/promises';
 import net from 'node:net';
 import { isAllowedConnectionHost } from '../../shared/lib/validation.ts';
 
@@ -13,13 +14,27 @@ const PRIVATE_IP_PATTERNS = [
   /^10\./,
   /^192\.168\./,
   /^172\.(1[6-9]|2\d|3[0-1])\./,
+  /^169\.254\./,
   /^0\./,
   /^::1$/,
+  /^::$/,
+  /^fe80:/i,
+  /^fc00:/i,
+  /^fd[0-9a-f]{2}:/i,
+  /^::ffff:(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[0-1])\.|169\.254\.|0\.)/i,
 ];
 
 export function isBlockedOutboundAddress(host: string): boolean {
   const lower = host.trim().toLowerCase();
-  if (lower === 'localhost') return true;
+  if (
+    lower === 'localhost' ||
+    lower.endsWith('.localhost') ||
+    lower === 'metadata.google.internal' ||
+    lower === 'metadata.goog' ||
+    lower === 'metadata'
+  ) {
+    return true;
+  }
   return PRIVATE_IP_PATTERNS.some((pattern) => pattern.test(lower));
 }
 
@@ -37,7 +52,8 @@ export async function probeTcpConnection(
       message: hostCheck.reason ?? 'Invalid target host.',
     };
   }
-  if (isBlockedOutboundAddress(host)) {
+  const trimmedHost = host.trim();
+  if (isBlockedOutboundAddress(trimmedHost)) {
     return {
       reachable: false,
       status: 'warning',
@@ -45,6 +61,41 @@ export async function probeTcpConnection(
       message:
         'Private/loopback hosts cannot be probed directly from the control plane container. Use a deployed Python Data Plane worker inside your private VPC.',
     };
+  }
+
+  // Resolve once prior to connecting to defend against DNS rebinding onto private/metadata IPs.
+  let connectTarget = trimmedHost;
+  if (net.isIP(trimmedHost) === 0) {
+    try {
+      const resolved = await dns.lookup(trimmedHost, { all: true });
+      if (resolved.length === 0) {
+        return {
+          reachable: false,
+          status: 'error',
+          latencyMs: null,
+          message: 'Host DNS lookup returned no addresses.',
+        };
+      }
+      for (const entry of resolved) {
+        if (isBlockedOutboundAddress(entry.address)) {
+          return {
+            reachable: false,
+            status: 'warning',
+            latencyMs: null,
+            message:
+              'Hostname resolves to a private, loopback, or link-local address and cannot be probed directly from the control plane.',
+          };
+        }
+      }
+      connectTarget = resolved[0]!.address;
+    } catch (err) {
+      return {
+        reachable: false,
+        status: 'error',
+        latencyMs: null,
+        message: `DNS resolution failed: ${err instanceof Error ? err.message : 'unknown error'}`,
+      };
+    }
   }
 
   const startedAt = Date.now();
@@ -89,6 +140,6 @@ export async function probeTcpConnection(
       });
     });
 
-    socket.connect(port, host.trim());
+    socket.connect(port, connectTarget);
   });
 }

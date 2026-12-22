@@ -1,5 +1,13 @@
 import { Router, type Response } from 'express';
-import type { AuthRequest } from '../../middleware/auth.ts';
+import { requireAuth, type AuthRequest } from '../../middleware/auth.ts';
+import { eq } from 'drizzle-orm';
+import { db } from '../../db/index.ts';
+import { connections, pipelineExecutions, pipelines } from '../../db/schema.ts';
+import {
+  canAccessTenant,
+  resolveTenantScopeForUser,
+  type TenantScopeFilter,
+} from '../middleware/tenant-scope.ts';
 import {
   correctQuarantinedRecordSchema,
   reprocessQuarantinedRecordSchema,
@@ -47,6 +55,8 @@ import type { UserRole } from '../../shared/types/platform.ts';
 import type { RuntimePackageStatusDTO } from '../../shared/types/enterprise.ts';
 
 export const enterpriseRouter = Router();
+// Defense-in-depth: guarantee authentication even if mounted independently.
+enterpriseRouter.use(requireAuth);
 
 function sendError(res: Response, status: number, message: string) {
   res.status(status).json({ error: message });
@@ -59,31 +69,54 @@ function parseOptionalId(value: unknown): number | undefined {
 }
 
 async function authorize(req: AuthRequest, res: Response, action: PermissionAction) {
-  const email = req.user!.email ?? 'unknown@user';
+  if (!req.user?.uid) {
+    sendError(res, 401, 'Unauthorized: Missing authentication context.');
+    return null;
+  }
+  const email = req.user.email ?? 'unknown@user';
   const user = await upsertUserFromToken({
-    uid: req.user!.uid,
+    uid: req.user.uid,
     email,
-    displayName: typeof req.user!.name === 'string' ? req.user!.name : email.split('@')[0],
+    displayName: typeof req.user.name === 'string' ? req.user.name : email.split('@')[0],
   });
   const role = user.role as UserRole;
   if (!hasPermission(role, action)) {
     sendError(res, 403, `Role "${role}" does not have permission for ${action}.`);
     return null;
   }
-  return { user, role };
+  const tenantScope: TenantScopeFilter = await resolveTenantScopeForUser(user.id, role);
+  return { user, role, tenantScope };
+}
+
+function denyTenant(res: Response) {
+  sendError(res, 403, 'Forbidden: You do not have access to this tenant.');
 }
 
 // ---------- Connection Edit & Dependencies ----------
 
 enterpriseRouter.get('/connections/:id/dependencies', async (req: AuthRequest, res) => {
   try {
+    const actor = await authorize(req, res, 'audit:read');
+    if (!actor) return;
     const id = parseOptionalId(req.params.id);
     if (!id) {
       sendError(res, 400, 'Invalid connection id.');
       return;
     }
-    const tenantId = parseOptionalId(req.query.tenantId);
-    const dependencies = await getConnectionDependencies(id, tenantId);
+    const [conn] = await db
+      .select({ id: connections.id, tenantId: connections.tenantId })
+      .from(connections)
+      .where(eq(connections.id, id))
+      .limit(1);
+    if (!conn) {
+      sendError(res, 404, 'Connection not found.');
+      return;
+    }
+    if (!canAccessTenant(actor.tenantScope, conn.tenantId)) {
+      denyTenant(res);
+      return;
+    }
+    const dependencies = await getConnectionDependencies(id, conn.tenantId);
     res.json({ connectionId: id, dependencies });
   } catch (error) {
     sendError(res, 500, error instanceof Error ? error.message : 'Failed to load connection dependencies.');
@@ -97,6 +130,19 @@ enterpriseRouter.patch('/connections/:id', async (req: AuthRequest, res) => {
     const id = parseOptionalId(req.params.id);
     if (!id) {
       sendError(res, 400, 'Invalid connection id.');
+      return;
+    }
+    const [existingConn] = await db
+      .select({ id: connections.id, tenantId: connections.tenantId })
+      .from(connections)
+      .where(eq(connections.id, id))
+      .limit(1);
+    if (!existingConn) {
+      sendError(res, 404, 'Connection not found.');
+      return;
+    }
+    if (!canAccessTenant(actor.tenantScope, existingConn.tenantId)) {
+      denyTenant(res);
       return;
     }
     const parsed = updateConnectionSchema.safeParse(req.body);
@@ -156,8 +202,10 @@ enterpriseRouter.post('/connections/test-draft', async (req: AuthRequest, res) =
 
 // ---------- Component Registry ----------
 
-enterpriseRouter.get('/components', async (_req: AuthRequest, res) => {
+enterpriseRouter.get('/components', async (req: AuthRequest, res) => {
   try {
+    const actor = await authorize(req, res, 'audit:read');
+    if (!actor) return;
     const components = await listRegistryComponents();
     res.json({ components, total: components.length });
   } catch {
@@ -267,8 +315,10 @@ async function buildRuntimePackageStatuses(forcePyPi = false): Promise<{
   };
 }
 
-enterpriseRouter.get('/runtime/packages', async (_req: AuthRequest, res) => {
+enterpriseRouter.get('/runtime/packages', async (req: AuthRequest, res) => {
   try {
+    const actor = await authorize(req, res, 'audit:read');
+    if (!actor) return;
     const data = await buildRuntimePackageStatuses(false);
     const history = await listRuntimeHistory();
     res.json({ ...data, history });
@@ -304,8 +354,10 @@ enterpriseRouter.post('/runtime/check-updates', async (req: AuthRequest, res) =>
   }
 });
 
-enterpriseRouter.get('/runtime/duckdb', async (_req: AuthRequest, res) => {
+enterpriseRouter.get('/runtime/duckdb', async (req: AuthRequest, res) => {
   try {
+    const actor = await authorize(req, res, 'audit:read');
+    if (!actor) return;
     const data = await buildRuntimePackageStatuses(false);
     const duckdbPkg = data.packages.find((p) => p.id === 'duckdb') ?? null;
     const history = await listRuntimeHistory('duckdb');
@@ -402,8 +454,10 @@ enterpriseRouter.post('/runtime/updates/:id/rollback', async (req: AuthRequest, 
   }
 });
 
-enterpriseRouter.get('/runtime/notifications', async (_req: AuthRequest, res) => {
+enterpriseRouter.get('/runtime/notifications', async (req: AuthRequest, res) => {
   try {
+    const actor = await authorize(req, res, 'audit:read');
+    if (!actor) return;
     const notifications = await listRuntimeNotifications();
     res.json({ notifications });
   } catch (error) {
@@ -440,9 +494,24 @@ enterpriseRouter.patch('/runtime/notifications/:id', async (req: AuthRequest, re
 
 enterpriseRouter.get('/pipelines/:id/graph', async (req: AuthRequest, res) => {
   try {
+    const actor = await authorize(req, res, 'audit:read');
+    if (!actor) return;
     const pipelineId = parseOptionalId(req.params.id);
     if (!pipelineId) {
       sendError(res, 400, 'Invalid pipeline id.');
+      return;
+    }
+    const [pipe] = await db
+      .select({ id: pipelines.id, tenantId: pipelines.tenantId })
+      .from(pipelines)
+      .where(eq(pipelines.id, pipelineId))
+      .limit(1);
+    if (!pipe) {
+      sendError(res, 404, 'Pipeline not found.');
+      return;
+    }
+    if (!canAccessTenant(actor.tenantScope, pipe.tenantId)) {
+      denyTenant(res);
       return;
     }
     const graph = await getPipelineGraph(pipelineId);
@@ -459,6 +528,19 @@ enterpriseRouter.put('/pipelines/:id/graph', async (req: AuthRequest, res) => {
     const pipelineId = parseOptionalId(req.params.id);
     if (!pipelineId) {
       sendError(res, 400, 'Invalid pipeline id.');
+      return;
+    }
+    const [pipe] = await db
+      .select({ id: pipelines.id, tenantId: pipelines.tenantId })
+      .from(pipelines)
+      .where(eq(pipelines.id, pipelineId))
+      .limit(1);
+    if (!pipe) {
+      sendError(res, 404, 'Pipeline not found.');
+      return;
+    }
+    if (!canAccessTenant(actor.tenantScope, pipe.tenantId)) {
+      denyTenant(res);
       return;
     }
     const parsed = savePipelineGraphSchema.safeParse(req.body);
@@ -496,6 +578,8 @@ enterpriseRouter.put('/pipelines/:id/graph', async (req: AuthRequest, res) => {
 
 enterpriseRouter.post('/pipelines/:id/graph/validate', async (req: AuthRequest, res) => {
   try {
+    const actor = await authorize(req, res, 'audit:read');
+    if (!actor) return;
     const parsed = savePipelineGraphSchema.safeParse(req.body);
     if (!parsed.success) {
       sendError(res, 400, parsed.error.issues[0]?.message ?? 'Invalid graph payload.');
@@ -513,6 +597,8 @@ enterpriseRouter.post('/pipelines/:id/graph/validate', async (req: AuthRequest, 
 
 enterpriseRouter.post('/pipelines/:id/graph/auto-layout', async (req: AuthRequest, res) => {
   try {
+    const actor = await authorize(req, res, 'audit:read');
+    if (!actor) return;
     const parsed = savePipelineGraphSchema.safeParse(req.body);
     if (!parsed.success) {
       sendError(res, 400, parsed.error.issues[0]?.message ?? 'Invalid graph payload.');
@@ -532,8 +618,14 @@ enterpriseRouter.post('/pipelines/:id/graph/auto-layout', async (req: AuthReques
 
 enterpriseRouter.get('/schedules', async (req: AuthRequest, res) => {
   try {
+    const actor = await authorize(req, res, 'audit:read');
+    if (!actor) return;
     const tenantId = parseOptionalId(req.query.tenantId);
-    const schedules = await listPipelineSchedules(tenantId);
+    if (tenantId !== undefined && !canAccessTenant(actor.tenantScope, tenantId)) {
+      denyTenant(res);
+      return;
+    }
+    const schedules = await listPipelineSchedules(tenantId, actor.tenantScope);
     res.json({ schedules });
   } catch (error) {
     sendError(res, 500, error instanceof Error ? error.message : 'Failed to list schedules.');
@@ -542,9 +634,24 @@ enterpriseRouter.get('/schedules', async (req: AuthRequest, res) => {
 
 enterpriseRouter.get('/pipelines/:id/schedule', async (req: AuthRequest, res) => {
   try {
+    const actor = await authorize(req, res, 'audit:read');
+    if (!actor) return;
     const pipelineId = parseOptionalId(req.params.id);
     if (!pipelineId) {
       sendError(res, 400, 'Invalid pipeline id.');
+      return;
+    }
+    const [pipe] = await db
+      .select({ id: pipelines.id, tenantId: pipelines.tenantId })
+      .from(pipelines)
+      .where(eq(pipelines.id, pipelineId))
+      .limit(1);
+    if (!pipe) {
+      sendError(res, 404, 'Pipeline not found.');
+      return;
+    }
+    if (!canAccessTenant(actor.tenantScope, pipe.tenantId)) {
+      denyTenant(res);
       return;
     }
     const schedule = await getPipelineSchedule(pipelineId);
@@ -561,6 +668,19 @@ enterpriseRouter.put('/pipelines/:id/schedule', async (req: AuthRequest, res) =>
     const pipelineId = parseOptionalId(req.params.id);
     if (!pipelineId) {
       sendError(res, 400, 'Invalid pipeline id.');
+      return;
+    }
+    const [pipe] = await db
+      .select({ id: pipelines.id, tenantId: pipelines.tenantId })
+      .from(pipelines)
+      .where(eq(pipelines.id, pipelineId))
+      .limit(1);
+    if (!pipe) {
+      sendError(res, 404, 'Pipeline not found.');
+      return;
+    }
+    if (!canAccessTenant(actor.tenantScope, pipe.tenantId)) {
+      denyTenant(res);
       return;
     }
     const parsed = savePipelineScheduleSchema.safeParse(req.body);
@@ -600,9 +720,24 @@ enterpriseRouter.put('/pipelines/:id/schedule', async (req: AuthRequest, res) =>
 
 enterpriseRouter.get('/executions/:id/nodes', async (req: AuthRequest, res) => {
   try {
+    const actor = await authorize(req, res, 'audit:read');
+    if (!actor) return;
     const executionId = parseOptionalId(req.params.id);
     if (!executionId) {
       sendError(res, 400, 'Invalid execution id.');
+      return;
+    }
+    const [exec] = await db
+      .select({ id: pipelineExecutions.id, tenantId: pipelineExecutions.tenantId })
+      .from(pipelineExecutions)
+      .where(eq(pipelineExecutions.id, executionId))
+      .limit(1);
+    if (!exec) {
+      sendError(res, 404, 'Execution not found.');
+      return;
+    }
+    if (!canAccessTenant(actor.tenantScope, exec.tenantId)) {
+      denyTenant(res);
       return;
     }
     const nodes = await listNodeExecutions(executionId);
@@ -619,6 +754,19 @@ enterpriseRouter.post('/executions/:id/cancel', async (req: AuthRequest, res) =>
     const executionId = parseOptionalId(req.params.id);
     if (!executionId) {
       sendError(res, 400, 'Invalid execution id.');
+      return;
+    }
+    const [exec] = await db
+      .select({ id: pipelineExecutions.id, tenantId: pipelineExecutions.tenantId })
+      .from(pipelineExecutions)
+      .where(eq(pipelineExecutions.id, executionId))
+      .limit(1);
+    if (!exec) {
+      sendError(res, 404, 'Execution not found.');
+      return;
+    }
+    if (!canAccessTenant(actor.tenantScope, exec.tenantId)) {
+      denyTenant(res);
       return;
     }
     const updated = await cancelExecutionRecord(executionId, actor.user.email);
@@ -644,8 +792,16 @@ enterpriseRouter.post('/executions/:id/cancel', async (req: AuthRequest, res) =>
 
 enterpriseRouter.get('/data-quality/quarantine', async (req: AuthRequest, res) => {
   try {
+    const actor = await authorize(req, res, 'audit:read');
+    if (!actor) return;
+    const tenantId = parseOptionalId(req.query.tenantId);
+    if (tenantId !== undefined && !canAccessTenant(actor.tenantScope, tenantId)) {
+      denyTenant(res);
+      return;
+    }
     const records = await listQuarantinedRecords({
-      tenantId: parseOptionalId(req.query.tenantId),
+      tenantId,
+      scope: actor.tenantScope,
       pipelineId: parseOptionalId(req.query.pipelineId),
       status: typeof req.query.status === 'string' && req.query.status ? req.query.status : undefined,
       errorCode: typeof req.query.errorCode === 'string' && req.query.errorCode ? req.query.errorCode : undefined,
@@ -659,6 +815,8 @@ enterpriseRouter.get('/data-quality/quarantine', async (req: AuthRequest, res) =
 
 enterpriseRouter.get('/data-quality/quarantine/:id', async (req: AuthRequest, res) => {
   try {
+    const actor = await authorize(req, res, 'audit:read');
+    if (!actor) return;
     const id = parseOptionalId(req.params.id);
     if (!id) {
       sendError(res, 400, 'Invalid quarantine record id.');
@@ -667,6 +825,10 @@ enterpriseRouter.get('/data-quality/quarantine/:id', async (req: AuthRequest, re
     const record = await getQuarantinedRecordById(id);
     if (!record) {
       sendError(res, 404, 'Quarantined record not found.');
+      return;
+    }
+    if (!canAccessTenant(actor.tenantScope, record.tenantId)) {
+      denyTenant(res);
       return;
     }
     res.json({ record });
@@ -682,6 +844,15 @@ enterpriseRouter.post('/data-quality/quarantine/:id/correct', async (req: AuthRe
     const id = parseOptionalId(req.params.id);
     if (!id) {
       sendError(res, 400, 'Invalid quarantine record id.');
+      return;
+    }
+    const existingRecord = await getQuarantinedRecordById(id);
+    if (!existingRecord) {
+      sendError(res, 404, 'Quarantined record not found.');
+      return;
+    }
+    if (!canAccessTenant(actor.tenantScope, existingRecord.tenantId)) {
+      denyTenant(res);
       return;
     }
     const parsed = correctQuarantinedRecordSchema.safeParse(req.body);
@@ -723,6 +894,15 @@ enterpriseRouter.post('/data-quality/quarantine/:id/reprocess', async (req: Auth
       sendError(res, 400, 'Invalid quarantine record id.');
       return;
     }
+    const existingRecord = await getQuarantinedRecordById(id);
+    if (!existingRecord) {
+      sendError(res, 404, 'Quarantined record not found.');
+      return;
+    }
+    if (!canAccessTenant(actor.tenantScope, existingRecord.tenantId)) {
+      denyTenant(res);
+      return;
+    }
     const parsed = reprocessQuarantinedRecordSchema.safeParse(req.body ?? {});
     if (!parsed.success) {
       sendError(res, 400, 'Invalid reprocessing options.');
@@ -741,7 +921,7 @@ enterpriseRouter.post('/data-quality/quarantine/:id/reprocess', async (req: Auth
       resourceId: String(id),
       summary: result.ok
         ? `Idempotent ${parsed.data.strategy} reprocessing succeeded for ${result.record!.businessKey} without full source extraction.`
-        : `Reprocessing blocked for ${result.record!.businessKey}: ${result.reason}`,
+        : `Reprocessing did not apply for ${result.record!.businessKey}: ${result.reason}`,
     });
     res.status(result.ok ? 200 : 409).json(result);
   } catch (error) {
@@ -751,7 +931,14 @@ enterpriseRouter.post('/data-quality/quarantine/:id/reprocess', async (req: Auth
 
 enterpriseRouter.get('/data-quality/reports', async (req: AuthRequest, res) => {
   try {
-    const report = await getDataQualityReports(parseOptionalId(req.query.tenantId));
+    const actor = await authorize(req, res, 'audit:read');
+    if (!actor) return;
+    const tenantId = parseOptionalId(req.query.tenantId);
+    if (tenantId !== undefined && !canAccessTenant(actor.tenantScope, tenantId)) {
+      denyTenant(res);
+      return;
+    }
+    const report = await getDataQualityReports(tenantId, actor.tenantScope);
     res.json({ report });
   } catch (error) {
     sendError(res, 500, error instanceof Error ? error.message : 'Failed to load data quality report.');

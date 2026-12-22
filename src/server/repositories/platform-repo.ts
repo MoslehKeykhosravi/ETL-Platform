@@ -20,6 +20,10 @@ import {
 } from '../../db/schema.ts';
 import { decryptSecret, encryptSecret, generateSecretReferenceKey, type EncryptedEnvelope } from '../infrastructure/crypto.ts';
 import {
+  buildTenantScopeCondition,
+  type TenantScopeFilter,
+} from '../middleware/tenant-scope.ts';
+import {
   classifyWorkerHealth,
   maskAlertTarget,
   type AlertChannelDTO,
@@ -173,8 +177,13 @@ export async function toggleTenantStatus(id: number, status: 'active' | 'inactiv
   }
 }
 
-export async function listConnections(tenantId?: number) {
+export async function listConnections(tenantId?: number, scope?: TenantScopeFilter) {
   try {
+    const scopeClause = scope
+      ? buildTenantScopeCondition(connections.tenantId, scope, tenantId)
+      : tenantId
+        ? eq(connections.tenantId, tenantId)
+        : undefined;
     const tenantRows = await db.select({ id: tenants.id, name: tenants.name }).from(tenants);
     const tenantMap = new Map(tenantRows.map((t) => [t.id, t.name]));
 
@@ -194,13 +203,11 @@ export async function listConnections(tenantId?: number) {
       }
     }
 
-    const rows = tenantId
-      ? await db
-          .select()
-          .from(connections)
-          .where(eq(connections.tenantId, tenantId))
-          .orderBy(desc(connections.createdAt))
-      : await db.select().from(connections).orderBy(desc(connections.createdAt));
+    const rows = await db
+      .select()
+      .from(connections)
+      .where(scopeClause)
+      .orderBy(desc(connections.createdAt));
 
     // Never expose secrets; return only metadata and hasSecret flag.
     return rows.map((row) => ({
@@ -387,20 +394,23 @@ export async function deleteConnection(id: number) {
   }
 }
 
-export async function listPipelines(tenantId?: number) {
+export async function listPipelines(tenantId?: number, scope?: TenantScopeFilter) {
   try {
+    const scopeClause = scope
+      ? buildTenantScopeCondition(pipelines.tenantId, scope, tenantId)
+      : tenantId
+        ? eq(pipelines.tenantId, tenantId)
+        : undefined;
     const tenantRows = await db.select({ id: tenants.id, name: tenants.name }).from(tenants);
     const tenantMap = new Map(tenantRows.map((t) => [t.id, t.name]));
     const connRows = await db.select({ id: connections.id, name: connections.name }).from(connections);
     const connMap = new Map(connRows.map((c) => [c.id, c.name]));
 
-    const rows = tenantId
-      ? await db
-          .select()
-          .from(pipelines)
-          .where(eq(pipelines.tenantId, tenantId))
-          .orderBy(desc(pipelines.updatedAt))
-      : await db.select().from(pipelines).orderBy(desc(pipelines.updatedAt));
+    const rows = await db
+      .select()
+      .from(pipelines)
+      .where(scopeClause)
+      .orderBy(desc(pipelines.updatedAt));
 
     return rows.map((row) => ({
       ...row,
@@ -646,8 +656,13 @@ export async function rollbackPipelineVersion(params: {
   }
 }
 
-export async function listExecutions(tenantId?: number) {
+export async function listExecutions(tenantId?: number, scope?: TenantScopeFilter) {
   try {
+    const scopeClause = scope
+      ? buildTenantScopeCondition(pipelineExecutions.tenantId, scope, tenantId)
+      : tenantId
+        ? eq(pipelineExecutions.tenantId, tenantId)
+        : undefined;
     const tenantRows = await db.select({ id: tenants.id, name: tenants.name }).from(tenants);
     const tenantMap = new Map(tenantRows.map((t) => [t.id, t.name]));
     const pipeRows = await db
@@ -655,18 +670,12 @@ export async function listExecutions(tenantId?: number) {
       .from(pipelines);
     const pipeMap = new Map(pipeRows.map((p) => [p.id, p]));
 
-    const rows = tenantId
-      ? await db
-          .select()
-          .from(pipelineExecutions)
-          .where(eq(pipelineExecutions.tenantId, tenantId))
-          .orderBy(desc(pipelineExecutions.startedAt))
-          .limit(100)
-      : await db
-          .select()
-          .from(pipelineExecutions)
-          .orderBy(desc(pipelineExecutions.startedAt))
-          .limit(100);
+    const rows = await db
+      .select()
+      .from(pipelineExecutions)
+      .where(scopeClause)
+      .orderBy(desc(pipelineExecutions.startedAt))
+      .limit(100);
 
     return rows.map((row) => {
       const p = pipeMap.get(row.pipelineId);
@@ -765,13 +774,20 @@ export async function createQueuedExecution(params: {
   }
 }
 
-export async function listQualityRules(tenantId?: number) {
+export async function listQualityRules(tenantId?: number, scope?: TenantScopeFilter) {
   try {
+    const scopeClause = scope
+      ? buildTenantScopeCondition(qualityRules.tenantId, scope, tenantId)
+      : tenantId
+        ? eq(qualityRules.tenantId, tenantId)
+        : undefined;
     const pipeRows = await db.select({ id: pipelines.id, code: pipelines.code }).from(pipelines);
     const pipeMap = new Map(pipeRows.map((p) => [p.id, p.code]));
-    const rows = tenantId
-      ? await db.select().from(qualityRules).where(eq(qualityRules.tenantId, tenantId))
-      : await db.select().from(qualityRules).orderBy(desc(qualityRules.createdAt));
+    const rows = await db
+      .select()
+      .from(qualityRules)
+      .where(scopeClause)
+      .orderBy(desc(qualityRules.createdAt));
 
     return rows.map((row) => ({
       ...row,
@@ -844,13 +860,20 @@ export async function updateUserRole(userId: number, role: UserRole) {
   }
 }
 
-export async function listMetadataAssets(tenantId?: number) {
+export async function listMetadataAssets(tenantId?: number, scope?: TenantScopeFilter) {
   try {
+    const scopeClause = scope
+      ? buildTenantScopeCondition(metadataAssets.tenantId, scope, tenantId)
+      : tenantId
+        ? eq(metadataAssets.tenantId, tenantId)
+        : undefined;
     const connRows = await db.select({ id: connections.id, name: connections.name }).from(connections);
     const connMap = new Map(connRows.map((c) => [c.id, c.name]));
-    const rows = tenantId
-      ? await db.select().from(metadataAssets).where(eq(metadataAssets.tenantId, tenantId))
-      : await db.select().from(metadataAssets).orderBy(desc(metadataAssets.lastSyncedAt));
+    const rows = await db
+      .select()
+      .from(metadataAssets)
+      .where(scopeClause)
+      .orderBy(desc(metadataAssets.lastSyncedAt));
     return rows.map((row) => ({
       ...row,
       connectionName: connMap.get(row.connectionId),
@@ -861,16 +884,19 @@ export async function listMetadataAssets(tenantId?: number) {
   }
 }
 
-export async function listSchemaChanges(tenantId?: number) {
+export async function listSchemaChanges(tenantId?: number, scope?: TenantScopeFilter) {
   try {
-    const rows = tenantId
-      ? await db
-          .select()
-          .from(schemaChanges)
-          .where(eq(schemaChanges.tenantId, tenantId))
-          .orderBy(desc(schemaChanges.detectedAt))
-          .limit(50)
-      : await db.select().from(schemaChanges).orderBy(desc(schemaChanges.detectedAt)).limit(50);
+    const scopeClause = scope
+      ? buildTenantScopeCondition(schemaChanges.tenantId, scope, tenantId)
+      : tenantId
+        ? eq(schemaChanges.tenantId, tenantId)
+        : undefined;
+    const rows = await db
+      .select()
+      .from(schemaChanges)
+      .where(scopeClause)
+      .orderBy(desc(schemaChanges.detectedAt))
+      .limit(50);
     return rows.map((row) => ({
       ...row,
       detectedAt: row.detectedAt.toISOString(),
@@ -880,25 +906,40 @@ export async function listSchemaChanges(tenantId?: number) {
   }
 }
 
-export async function listLogs(level?: string) {
+export async function listLogs(level?: string, tenantId?: number, scope?: TenantScopeFilter) {
   try {
-    const execRows = level
-      ? await db
-          .select()
-          .from(executionLogs)
-          .where(eq(executionLogs.logLevel, level))
-          .orderBy(desc(executionLogs.timestamp))
-          .limit(100)
-      : await db.select().from(executionLogs).orderBy(desc(executionLogs.timestamp)).limit(100);
+    const execConds = [];
+    const appConds = [];
+    if (level) {
+      execConds.push(eq(executionLogs.logLevel, level));
+      appConds.push(eq(applicationLogs.logLevel, level));
+    }
+    const execScope = scope
+      ? buildTenantScopeCondition(executionLogs.tenantId, scope, tenantId)
+      : tenantId
+        ? eq(executionLogs.tenantId, tenantId)
+        : undefined;
+    const appScope = scope
+      ? buildTenantScopeCondition(applicationLogs.tenantId, scope, tenantId)
+      : tenantId
+        ? eq(applicationLogs.tenantId, tenantId)
+        : undefined;
+    if (execScope) execConds.push(execScope);
+    if (appScope) appConds.push(appScope);
 
-    const appRows = level
-      ? await db
-          .select()
-          .from(applicationLogs)
-          .where(eq(applicationLogs.logLevel, level))
-          .orderBy(desc(applicationLogs.timestamp))
-          .limit(100)
-      : await db.select().from(applicationLogs).orderBy(desc(applicationLogs.timestamp)).limit(100);
+    const execRows = await db
+      .select()
+      .from(executionLogs)
+      .where(execConds.length > 0 ? and(...execConds) : undefined)
+      .orderBy(desc(executionLogs.timestamp))
+      .limit(100);
+
+    const appRows = await db
+      .select()
+      .from(applicationLogs)
+      .where(appConds.length > 0 ? and(...appConds) : undefined)
+      .orderBy(desc(applicationLogs.timestamp))
+      .limit(100);
 
     return [
       ...execRows.map((r) => ({ ...r, timestamp: r.timestamp.toISOString(), serviceName: 'etl-engine' })),
@@ -935,16 +976,19 @@ export async function writeAuditLog(params: {
   }
 }
 
-export async function listAuditLogs(tenantId?: number) {
+export async function listAuditLogs(tenantId?: number, scope?: TenantScopeFilter) {
   try {
-    const rows = tenantId
-      ? await db
-          .select()
-          .from(auditLogs)
-          .where(and(eq(auditLogs.tenantId, tenantId)))
-          .orderBy(desc(auditLogs.timestamp))
-          .limit(100)
-      : await db.select().from(auditLogs).orderBy(desc(auditLogs.timestamp)).limit(100);
+    const scopeClause = scope
+      ? buildTenantScopeCondition(auditLogs.tenantId, scope, tenantId)
+      : tenantId
+        ? eq(auditLogs.tenantId, tenantId)
+        : undefined;
+    const rows = await db
+      .select()
+      .from(auditLogs)
+      .where(scopeClause)
+      .orderBy(desc(auditLogs.timestamp))
+      .limit(100);
     return rows.map((row) => ({
       ...row,
       timestamp: row.timestamp.toISOString(),

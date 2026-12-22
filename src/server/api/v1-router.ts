@@ -126,11 +126,14 @@ import { logStructured } from '../infrastructure/logger.ts';
 import { enterpriseRouter } from './enterprise-router.ts';
 import { phase11Router } from './phase11-router.ts';
 import { getConnectionDependencies } from '../repositories/enterprise-repo.ts';
+import {
+  canAccessTenant,
+  resolveTenantScopeForUser,
+  type TenantScopeFilter,
+} from '../middleware/tenant-scope.ts';
 import type { ServiceHealthItem, UserRole } from '../../shared/types/platform.ts';
 
 export const v1Router = Router();
-v1Router.use('/', enterpriseRouter);
-v1Router.use('/', phase11Router);
 
 function buildInfrastructureStatus(): ServiceHealthItem[] {
   return [
@@ -186,20 +189,30 @@ async function resolveActor(req: AuthRequest) {
     email,
     displayName: typeof req.user!.name === 'string' ? req.user!.name : undefined,
   });
-  return { user, role: user.role as UserRole };
+  const role = user.role as UserRole;
+  const tenantScope: TenantScopeFilter = await resolveTenantScopeForUser(user.id, role);
+  return { user, role, tenantScope };
 }
 
 async function checkPermissionOrDeny(
   req: AuthRequest,
   res: Response,
   action: PermissionAction,
-): Promise<{ user: Awaited<ReturnType<typeof upsertUserFromToken>>; role: UserRole } | null> {
+): Promise<{
+  user: Awaited<ReturnType<typeof upsertUserFromToken>>;
+  role: UserRole;
+  tenantScope: TenantScopeFilter;
+} | null> {
   const actor = await resolveActor(req);
   if (!hasPermission(actor.role, action)) {
     sendError(res, 403, `Forbidden: Role "${actor.role}" lacks "${action}" permission.`);
     return null;
   }
   return actor;
+}
+
+function denyTenant(res: Response) {
+  sendError(res, 403, 'Forbidden: You do not have access to this tenant.');
 }
 
 // Public non-sensitive health check
@@ -255,6 +268,8 @@ v1Router.post(
 
 // Protected routes
 v1Router.use(requireAuth);
+v1Router.use('/', enterpriseRouter);
+v1Router.use('/', phase11Router);
 
 v1Router.get('/me', async (req: AuthRequest, res) => {
   try {
@@ -402,8 +417,14 @@ v1Router.patch('/users/:id/role', async (req: AuthRequest, res) => {
 // Connections
 v1Router.get('/connections', async (req: AuthRequest, res) => {
   try {
+    const actor = await checkPermissionOrDeny(req, res, 'audit:read');
+    if (!actor) return;
     const tenantId = parseOptionalId(req.query.tenantId);
-    const rows = await listConnections(tenantId);
+    if (tenantId !== undefined && !canAccessTenant(actor.tenantScope, tenantId)) {
+      denyTenant(res);
+      return;
+    }
+    const rows = await listConnections(tenantId, actor.tenantScope);
     res.json({ connections: rows });
   } catch (error) {
     sendError(res, 500, error instanceof Error ? error.message : 'Failed to list connections.');
@@ -417,6 +438,10 @@ v1Router.post('/connections', async (req: AuthRequest, res) => {
     const parsed = createConnectionSchema.safeParse(req.body);
     if (!parsed.success) {
       sendError(res, 400, parsed.error.issues[0]?.message ?? 'Invalid connection payload.');
+      return;
+    }
+    if (!canAccessTenant(actor.tenantScope, parsed.data.tenantId)) {
+      denyTenant(res);
       return;
     }
     const created = await createConnection({
@@ -449,6 +474,10 @@ v1Router.post('/connections/:id/test', async (req: AuthRequest, res) => {
     const conn = await getConnectionById(id);
     if (!conn) {
       sendError(res, 404, 'Connection not found.');
+      return;
+    }
+    if (!canAccessTenant(actor.tenantScope, conn.tenantId)) {
+      denyTenant(res);
       return;
     }
 
@@ -490,8 +519,17 @@ v1Router.delete('/connections/:id', async (req: AuthRequest, res) => {
       sendError(res, 400, 'Invalid connection id.');
       return;
     }
+    const existingConn = await getConnectionById(id);
+    if (!existingConn) {
+      sendError(res, 404, 'Connection not found.');
+      return;
+    }
+    if (!canAccessTenant(actor.tenantScope, existingConn.tenantId)) {
+      denyTenant(res);
+      return;
+    }
     const force = req.query.force === 'true';
-    const deps = await getConnectionDependencies(id);
+    const deps = await getConnectionDependencies(id, existingConn.tenantId);
     if (deps.length > 0 && !force) {
       res.status(409).json({
         error: `${deps.length} pipeline(s) depend on this connection. Confirm deletion to detach them.`,
@@ -521,10 +559,16 @@ v1Router.delete('/connections/:id', async (req: AuthRequest, res) => {
 // Metadata & Schema Drift
 v1Router.get('/metadata', async (req: AuthRequest, res) => {
   try {
+    const actor = await checkPermissionOrDeny(req, res, 'audit:read');
+    if (!actor) return;
     const tenantId = parseOptionalId(req.query.tenantId);
+    if (tenantId !== undefined && !canAccessTenant(actor.tenantScope, tenantId)) {
+      denyTenant(res);
+      return;
+    }
     const [assets, changes] = await Promise.all([
-      listMetadataAssets(tenantId),
-      listSchemaChanges(tenantId),
+      listMetadataAssets(tenantId, actor.tenantScope),
+      listSchemaChanges(tenantId, actor.tenantScope),
     ]);
     res.json({ assets, schemaChanges: changes });
   } catch (error) {
@@ -535,8 +579,14 @@ v1Router.get('/metadata', async (req: AuthRequest, res) => {
 // Pipelines & Versions
 v1Router.get('/pipelines', async (req: AuthRequest, res) => {
   try {
+    const actor = await checkPermissionOrDeny(req, res, 'audit:read');
+    if (!actor) return;
     const tenantId = parseOptionalId(req.query.tenantId);
-    const rows = await listPipelines(tenantId);
+    if (tenantId !== undefined && !canAccessTenant(actor.tenantScope, tenantId)) {
+      denyTenant(res);
+      return;
+    }
+    const rows = await listPipelines(tenantId, actor.tenantScope);
     res.json({ pipelines: rows });
   } catch (error) {
     sendError(res, 500, error instanceof Error ? error.message : 'Failed to list pipelines.');
@@ -550,6 +600,10 @@ v1Router.post('/pipelines', async (req: AuthRequest, res) => {
     const parsed = createPipelineSchema.safeParse(req.body);
     if (!parsed.success) {
       sendError(res, 400, parsed.error.issues[0]?.message ?? 'Invalid pipeline payload.');
+      return;
+    }
+    if (!canAccessTenant(actor.tenantScope, parsed.data.tenantId)) {
+      denyTenant(res);
       return;
     }
     const strategyCheck = validateStrategyConfiguration({
@@ -785,8 +839,14 @@ v1Router.post('/pipelines/:id/backfill', async (req: AuthRequest, res) => {
 // Executions
 v1Router.get('/executions', async (req: AuthRequest, res) => {
   try {
+    const actor = await checkPermissionOrDeny(req, res, 'audit:read');
+    if (!actor) return;
     const tenantId = parseOptionalId(req.query.tenantId);
-    const rows = await listExecutions(tenantId);
+    if (tenantId !== undefined && !canAccessTenant(actor.tenantScope, tenantId)) {
+      denyTenant(res);
+      return;
+    }
+    const rows = await listExecutions(tenantId, actor.tenantScope);
     res.json({ executions: rows });
   } catch (error) {
     sendError(res, 500, error instanceof Error ? error.message : 'Failed to load executions.');
@@ -856,8 +916,14 @@ v1Router.post('/pipelines/:id/execute', async (req: AuthRequest, res) => {
 // Data Quality
 v1Router.get('/quality-rules', async (req: AuthRequest, res) => {
   try {
+    const actor = await checkPermissionOrDeny(req, res, 'audit:read');
+    if (!actor) return;
     const tenantId = parseOptionalId(req.query.tenantId);
-    const rows = await listQualityRules(tenantId);
+    if (tenantId !== undefined && !canAccessTenant(actor.tenantScope, tenantId)) {
+      denyTenant(res);
+      return;
+    }
+    const rows = await listQualityRules(tenantId, actor.tenantScope);
     res.json({ rules: rows });
   } catch (error) {
     sendError(res, 500, error instanceof Error ? error.message : 'Failed to load quality rules.');
@@ -871,6 +937,10 @@ v1Router.post('/quality-rules', async (req: AuthRequest, res) => {
     const parsed = createQualityRuleSchema.safeParse(req.body);
     if (!parsed.success) {
       sendError(res, 400, parsed.error.issues[0]?.message ?? 'Invalid quality rule.');
+      return;
+    }
+    if (!canAccessTenant(actor.tenantScope, parsed.data.tenantId)) {
+      denyTenant(res);
       return;
     }
     const created = await createQualityRule(parsed.data);
@@ -891,8 +961,15 @@ v1Router.post('/quality-rules', async (req: AuthRequest, res) => {
 // Observability & Audit
 v1Router.get('/logs', async (req: AuthRequest, res) => {
   try {
+    const actor = await checkPermissionOrDeny(req, res, 'audit:read');
+    if (!actor) return;
+    const tenantId = parseOptionalId(req.query.tenantId);
+    if (tenantId !== undefined && !canAccessTenant(actor.tenantScope, tenantId)) {
+      denyTenant(res);
+      return;
+    }
     const level = typeof req.query.level === 'string' && req.query.level !== 'ALL' ? req.query.level : undefined;
-    const rows = await listLogs(level);
+    const rows = await listLogs(level, tenantId, actor.tenantScope);
     res.json({ logs: rows });
   } catch (error) {
     sendError(res, 500, error instanceof Error ? error.message : 'Failed to load logs.');
@@ -901,8 +978,14 @@ v1Router.get('/logs', async (req: AuthRequest, res) => {
 
 v1Router.get('/audit', async (req: AuthRequest, res) => {
   try {
+    const actor = await checkPermissionOrDeny(req, res, 'audit:read');
+    if (!actor) return;
     const tenantId = parseOptionalId(req.query.tenantId);
-    const rows = await listAuditLogs(tenantId);
+    if (tenantId !== undefined && !canAccessTenant(actor.tenantScope, tenantId)) {
+      denyTenant(res);
+      return;
+    }
+    const rows = await listAuditLogs(tenantId, actor.tenantScope);
     res.json({ events: rows });
   } catch (error) {
     sendError(res, 500, error instanceof Error ? error.message : 'Failed to load audit history.');

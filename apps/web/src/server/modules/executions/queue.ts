@@ -1,5 +1,39 @@
-import { eq, sql } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import { executionJobs, getDb } from '@/server/database';
+
+export type WorkerDispatchMode = 'pull' | 'push';
+
+/**
+ * Single-path dispatch coordination mode.
+ * - `pull` (default): enqueue row in `execution_jobs` only; Python workers claim via FOR UPDATE SKIP LOCKED.
+ * - `push`: enqueue row AND push over HTTP; upon HTTP 202 acceptance the row is atomically marked `claimed`
+ *           so polling workers cannot double-execute the same job.
+ */
+export function resolveWorkerDispatchMode(): WorkerDispatchMode {
+  const raw = process.env['ETL_WORKER_DISPATCH_MODE']?.trim().toLowerCase();
+  return raw === 'push' ? 'push' : 'pull';
+}
+
+export async function markJobClaimedByPush(
+  executionCode: string,
+  workerId: string,
+  leaseSeconds = 300,
+) {
+  const db = getDb();
+  const safeLease = Math.min(Math.max(leaseSeconds, 30), 3600);
+  const [updated] = await db
+    .update(executionJobs)
+    .set({
+      status: 'claimed',
+      claimedBy: workerId,
+      attemptCount: sql`${executionJobs.attemptCount} + 1`,
+      leaseExpiresAt: sql`now() + (${safeLease}::int * interval '1 second')`,
+      updatedAt: new Date(),
+    })
+    .where(and(eq(executionJobs.executionCode, executionCode), eq(executionJobs.status, 'queued')))
+    .returning();
+  return updated ?? null;
+}
 
 /**
  * Pure exponential retry backoff helper (seconds): 15s, 30s, 60s, capped at 300s.

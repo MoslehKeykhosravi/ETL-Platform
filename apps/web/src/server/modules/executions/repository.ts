@@ -19,7 +19,11 @@ import type { TenantScopeFilter } from '@/server/modules/users/repository';
 import { getPipelineByIdScoped } from '@/server/modules/pipelines/repository';
 import { ConflictError, NotFoundError } from '@/server/security/rbac';
 import { canCancelExecution, canRetryExecution } from './domain';
-import { enqueueDurableJob } from './queue';
+import {
+  enqueueDurableJob,
+  markJobClaimedByPush,
+  resolveWorkerDispatchMode,
+} from './queue';
 
 const WORKER_REGISTRY_KEY = 'worker_registry';
 
@@ -181,14 +185,45 @@ export async function queueExecutionRecord(params: {
     });
   }
 
-  const dispatch = await dispatchExecutionToWorker(v2Payload);
+  const dispatchMode = resolveWorkerDispatchMode();
+  let dispatch: {
+    dispatched: boolean;
+    dispatchStatus:
+      | 'queued_for_worker'
+      | 'dispatched'
+      | 'worker_not_configured'
+      | 'misconfigured_missing_token'
+      | 'dispatch_failed';
+    workerId: string | null;
+    detail: string;
+  };
+
+  if (dispatchMode === 'push') {
+    dispatch = await dispatchExecutionToWorker(v2Payload);
+    if (dispatch.dispatched) {
+      await markJobClaimedByPush(executionCode, dispatch.workerId ?? 'http-push-worker');
+    }
+  } else {
+    dispatch = {
+      dispatched: false,
+      dispatchStatus: process.env['ETL_WORKER_API_URL']?.trim()
+        ? 'queued_for_worker'
+        : 'worker_not_configured',
+      workerId: null,
+      detail: process.env['ETL_WORKER_API_URL']?.trim()
+        ? 'Enqueued in PostgreSQL durable queue (pull mode). Worker will claim via FOR UPDATE SKIP LOCKED.'
+        : 'Enqueued in PostgreSQL durable queue; ETL_WORKER_API_URL is unset.',
+    };
+  }
 
   const nextStage =
     dispatch.dispatchStatus === 'dispatched'
       ? 'scheduled_on_worker'
-      : dispatch.dispatchStatus === 'worker_not_configured'
-        ? 'waiting_for_worker'
-        : dispatch.dispatchStatus;
+      : dispatch.dispatchStatus === 'queued_for_worker'
+        ? 'queued_for_worker'
+        : dispatch.dispatchStatus === 'worker_not_configured'
+          ? 'waiting_for_worker'
+          : dispatch.dispatchStatus;
 
   const [finalRow] = created
     ? await db
@@ -339,14 +374,45 @@ export async function retryExecutionRecord(params: {
     });
   }
 
-  const dispatch = await dispatchExecutionToWorker(retryPayload);
+  const dispatchMode = resolveWorkerDispatchMode();
+  let dispatch: {
+    dispatched: boolean;
+    dispatchStatus:
+      | 'queued_for_worker'
+      | 'dispatched'
+      | 'worker_not_configured'
+      | 'misconfigured_missing_token'
+      | 'dispatch_failed';
+    workerId: string | null;
+    detail: string;
+  };
+
+  if (dispatchMode === 'push') {
+    dispatch = await dispatchExecutionToWorker(retryPayload);
+    if (dispatch.dispatched) {
+      await markJobClaimedByPush(executionCode, dispatch.workerId ?? 'http-push-worker');
+    }
+  } else {
+    dispatch = {
+      dispatched: false,
+      dispatchStatus: process.env['ETL_WORKER_API_URL']?.trim()
+        ? 'queued_for_worker'
+        : 'worker_not_configured',
+      workerId: null,
+      detail: process.env['ETL_WORKER_API_URL']?.trim()
+        ? 'Retry enqueued in PostgreSQL durable queue (pull mode). Worker will claim via FOR UPDATE SKIP LOCKED.'
+        : 'Retry enqueued in PostgreSQL durable queue; ETL_WORKER_API_URL is unset.',
+    };
+  }
 
   const nextStage =
     dispatch.dispatchStatus === 'dispatched'
       ? 'scheduled_on_worker'
-      : dispatch.dispatchStatus === 'worker_not_configured'
-        ? 'waiting_for_worker'
-        : dispatch.dispatchStatus;
+      : dispatch.dispatchStatus === 'queued_for_worker'
+        ? 'queued_for_worker'
+        : dispatch.dispatchStatus === 'worker_not_configured'
+          ? 'waiting_for_worker'
+          : dispatch.dispatchStatus;
 
   const [finalRow] = created
     ? await db

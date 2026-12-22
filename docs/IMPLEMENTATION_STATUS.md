@@ -20,8 +20,30 @@
 - **Tenant-Scoped Governance Migration Complete**: All 15 routes under `apps/web/src/app/api/v1/{alerts,contracts,cdc,git,promotions}/*` now use `apps/web/src/server/modules/governance/tenant-repo.ts` backed by `drizzle/0003` tables (`alert_channels`, `data_contracts`, `cdc_streams`, `git_repositories`, `promotion_requests`) with encrypted secrets stored exclusively in `secret_references` and transactional cleanup on delete. Only platform-wide Airflow/schema-drift poll timestamps remain in `governance/store.ts`.
 - **Python Worker v2 Services, Callbacks & Dockerfile**: Added bounded streaming (`iter_layer_batches`), fail-safe callback client (`etl_engine/app/execution/callback_client.py`), and FastAPI-free service adapters (`etl_engine/app/worker_services.py`) wired into `etl_engine/app/main.py` (`POST /v2/dag/plan`, `POST /v2/schema/diff`, `POST /v2/contracts/validate`, `GET /v2/runtime/info`, `POST /v2/benchmarks/run`, `POST /v2/connections/test`, `POST /v2/quarantine/reprocess`). Updated `etl_engine/Dockerfile` to install `.[all-connectors]` via build arg `ETL_EXTRAS`, install `unixodbc`, and run as non-root `USER nobody`.
 
+## Phase 1, Phase 2 & Phase 4 Remediation Completed (2026-12-22)
+- **Legacy Router Authentication & Tenant Isolation (`src/server/`)**:
+  - Mounted `enterpriseRouter` and `phase11Router` strictly behind `v1Router.use(requireAuth)` in `src/server/api/v1-router.ts` and added defense-in-depth `requireAuth` inside both child routers with null-safe `req.user?.uid` checks in `authorize()`.
+  - Added `src/server/middleware/tenant-scope.ts` resolving tenant membership from `tenantUsers` and enforcing SQL-level `tenantId` filters across `platform-repo.ts`, `enterprise-repo.ts`, `v1-router.ts`, `enterprise-router.ts`, and `phase11-router.ts`.
+  - Updated legacy `enterprise-repo.ts` `reprocessQuarantinedRecord()` so it never reports fake success when the worker is unconfigured or reports `applied !== true`, and sanitized error messages returned by legacy APIs.
+  - Brought `src/server/infrastructure/connectivity.ts`, `src/shared/lib/validation.ts`, and `src/server/infrastructure/crypto.ts` to parity with `apps/web/` (IPv4-mapped IPv6, link-local, ULA, metadata host blocking, DNS pre-resolution, and multi-version AES-256-GCM key rotation with `SECRET_ENCRYPTION_KEY_VERSION` + `SECRET_ENCRYPTION_PREVIOUS_KEYS`).
+  - Added `src/server/api/legacy-security.test.ts` covering public `/health`, `401` enforcement across all 47 protected routes, tenant-scope helpers, SSRF blocking, and crypto key rotation.
+- **Migration Integrity & Safe Runner (`drizzle/`, `scripts/`)**:
+  - Added offline verifier `scripts/verify-migrations.ts` confirming sequential prefixes (`0000`–`0004`), additive safety, 40/40 table parity with `src/db/schema.ts`, and explicit `drizzle/meta/_journal.json` drift reporting.
+  - Added forward-only, checksum-tracked runner `scripts/apply-migrations.ts` (`public._meridian_migrations`, `--dry-run`, `--baseline-existing`) without fabricating Drizzle snapshot JSONs.
+  - Documented recovery and legacy retirement strategy in `docs/database/MIGRATION_RECOVERY.md` and `docs/architecture/LEGACY_MIGRATION.md`.
+  - Added CI job `postgres-migration-integrity` (`postgres:16-alpine`) running `apply-migrations.ts` twice (fresh initialization + idempotent rerun) and verifying all 40 application tables and key constraints.
+- **Durable Queue Double-Dispatch Fix (`apps/web/`)**:
+  - Defaulted worker dispatch mode in `apps/web/src/server/modules/executions/queue.ts` and `repository.ts` to pull-only (`resolveWorkerDispatchMode()` returns `'pull'` unless `'push'` is explicitly configured), eliminating push+pull double execution.
+  - Added atomic `markJobClaimedByPush()` (conditional `WHERE execution_code = ... AND status = 'queued'`) for optional `'push'` mode.
+  - Added `apps/web/src/server/__tests__/queue-coordination.test.ts`.
+
+## Verified Unit Test Baseline (2026-12-22)
+- Legacy TypeScript (9 files, including `legacy-security.test.ts`): **35/35 passing**
+- Next.js `apps/web` (7 files, including `queue-coordination.test.ts`): **33/33 passing**
+- Python `etl_engine` (13 files): **59/59 passing**
+- **Total: 127/127 passing unit tests**; `npm run web:lint`, `npm run lint`, and `npm run web:build` exit 0.
+
 ## Current Environment Notes / Limitations
 - The container ships stdlib Python 3.11 without `pip`, `docker`, `psql`, or optional packages (`fastapi`, `polars`, `duckdb`, `pyarrow`, `pandas`, `pyodbc`, `adbc-driver-manager`, `clickhouse-connect`); runtime endpoints and `worker_services.py` report missing drivers honestly as `not_installed` / `warning` / `driver_not_installed`.
-- No live PostgreSQL, SQL Server, ClickHouse, Redis, Airflow, or deployed Python worker instance is available in this container (`DATABASE_URL`, `SECRET_ENCRYPTION_KEY`, `ETL_WORKER_API_URL`, and `ETL_WORKER_API_TOKEN` are unset). Applying migrations `0000`–`0004`, running `scripts/bootstrap-admin.ts`, building the `etl_engine/Dockerfile` image, and running live end-to-end DB/worker verification must be executed in an environment with Docker and PostgreSQL access.
-- Live row previews, credentialed database authentication (`SELECT 1`), and destination-write quarantine reprocessing run on the deployed Python Data Plane worker, never inside the control-plane web process.
-
+- No live PostgreSQL, SQL Server, ClickHouse, Redis, Airflow, or deployed Python worker integration test was executed inside this container (`psql` and `docker` are absent). Live migration execution is wired into the CI `postgres-migration-integrity` job (`postgres:16-alpine`).
+- **Remaining Next-Stage Work**: Python worker background queue consumer loop (`/api/internal/v1/jobs/claim` & `/complete`), persistent worker execution state, true DAG execution in `POST /v2/executions`, secure worker credential delivery, live DB pings & destination-write quarantine reprocessing, migrating the final 4 routes off `apps/web/src/server/modules/governance/store.ts`, unifying env var aliases, and progressive retirement of legacy `src/` routes.

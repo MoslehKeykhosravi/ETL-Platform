@@ -4,6 +4,7 @@ const BLOCKED_METADATA_HOSTS = new Set([
   '169.254.169.254',
   'metadata.google.internal',
   'metadata.goog',
+  'metadata',
 ]);
 
 export function isAllowedConnectionHost(host: string): { valid: boolean; reason?: string } {
@@ -14,11 +15,17 @@ export function isAllowedConnectionHost(host: string): { valid: boolean; reason?
   if (trimmed.includes('://') || trimmed.includes('/') || /\s/.test(trimmed)) {
     return { valid: false, reason: 'Enter a hostname or IP address without protocol or path.' };
   }
-  if (BLOCKED_METADATA_HOSTS.has(trimmed)) {
+  const normalized = trimmed.startsWith('[') && trimmed.endsWith(']')
+    ? trimmed.slice(1, -1)
+    : trimmed;
+  if (BLOCKED_METADATA_HOSTS.has(normalized)) {
     return { valid: false, reason: 'Cloud metadata addresses are blocked for security.' };
   }
-  if (trimmed.startsWith('169.254.')) {
+  if (normalized.startsWith('169.254.') || normalized.startsWith('::ffff:169.254.')) {
     return { valid: false, reason: 'Link-local addresses (169.254.0.0/16) are blocked.' };
+  }
+  if (normalized.startsWith('fe80:')) {
+    return { valid: false, reason: 'IPv6 link-local addresses (fe80::/10) are blocked.' };
   }
   return { valid: true };
 }

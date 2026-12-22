@@ -34,11 +34,14 @@ import {
   type RowValidationError,
 } from '../domain/quarantine-logic.ts';
 import { compileScheduleToCron } from '../domain/schedule-logic.ts';
+import {
+  buildTenantScopeCondition,
+  type TenantScopeFilter,
+} from '../middleware/tenant-scope.ts';
 
 function sanitizeErr(context: string, err: unknown): Error {
-  const msg = err instanceof Error ? err.message : 'Database operation failed.';
-  console.error(`[enterprise-repo] ${context}:`, err);
-  return new Error(msg.includes('password') ? `${context} failed.` : msg);
+  console.error(`[enterprise-repo] ${context}:`, err instanceof Error ? err.message : err);
+  return new Error(`Database operation failed (${context}). Please try again later.`);
 }
 
 // ---------- Connection Edit & Dependencies ----------
@@ -504,19 +507,28 @@ export async function getPipelineSchedule(pipelineId: number) {
   }
 }
 
-export async function listPipelineSchedules(tenantId?: number) {
+export async function listPipelineSchedules(tenantId?: number, scope?: TenantScopeFilter) {
   try {
+    const scopeCondition = scope
+      ? buildTenantScopeCondition(pipelineSchedules.tenantId, scope, tenantId)
+      : tenantId
+        ? eq(pipelineSchedules.tenantId, tenantId)
+        : undefined;
+    const pipeScopeCondition = scope
+      ? buildTenantScopeCondition(pipelines.tenantId, scope, tenantId)
+      : tenantId
+        ? eq(pipelines.tenantId, tenantId)
+        : undefined;
     const pipeRows = await db
       .select({ id: pipelines.id, code: pipelines.code, name: pipelines.name, tenantId: pipelines.tenantId })
-      .from(pipelines);
+      .from(pipelines)
+      .where(pipeScopeCondition);
     const pipeMap = new Map(pipeRows.map((p) => [p.id, p]));
-    const rows = tenantId
-      ? await db
-          .select()
-          .from(pipelineSchedules)
-          .where(eq(pipelineSchedules.tenantId, tenantId))
-          .orderBy(desc(pipelineSchedules.updatedAt))
-      : await db.select().from(pipelineSchedules).orderBy(desc(pipelineSchedules.updatedAt));
+    const rows = await db
+      .select()
+      .from(pipelineSchedules)
+      .where(scopeCondition)
+      .orderBy(desc(pipelineSchedules.updatedAt));
 
     return rows.map((r) => ({
       ...r,
@@ -689,6 +701,7 @@ export async function cancelExecutionRecord(executionId: number, actorEmail: str
 
 export async function listQuarantinedRecords(filters: {
   tenantId?: number;
+  scope?: TenantScopeFilter;
   pipelineId?: number;
   status?: string;
   errorCode?: string;
@@ -696,6 +709,17 @@ export async function listQuarantinedRecords(filters: {
   limit?: number;
 }) {
   try {
+    const whereClauses = [];
+    const scopeClause = filters.scope
+      ? buildTenantScopeCondition(quarantinedRecords.tenantId, filters.scope, filters.tenantId)
+      : filters.tenantId
+        ? eq(quarantinedRecords.tenantId, filters.tenantId)
+        : undefined;
+    if (scopeClause) whereClauses.push(scopeClause);
+    if (filters.pipelineId) whereClauses.push(eq(quarantinedRecords.pipelineId, filters.pipelineId));
+    if (filters.status) whereClauses.push(eq(quarantinedRecords.status, filters.status));
+    if (filters.errorCode) whereClauses.push(eq(quarantinedRecords.errorCode, filters.errorCode));
+
     const tenantRows = await db.select({ id: tenants.id, name: tenants.name }).from(tenants);
     const tenantMap = new Map(tenantRows.map((t) => [t.id, t.name]));
     const pipeRows = await db.select({ id: pipelines.id, code: pipelines.code, name: pipelines.name }).from(pipelines);
@@ -706,14 +730,11 @@ export async function listQuarantinedRecords(filters: {
     const rows = await db
       .select()
       .from(quarantinedRecords)
+      .where(whereClauses.length > 0 ? and(...whereClauses) : undefined)
       .orderBy(desc(quarantinedRecords.detectedAt))
       .limit(filters.limit ?? 200);
 
     const filtered = rows.filter((r) => {
-      if (filters.tenantId && r.tenantId !== filters.tenantId) return false;
-      if (filters.pipelineId && r.pipelineId !== filters.pipelineId) return false;
-      if (filters.status && r.status !== filters.status) return false;
-      if (filters.errorCode && r.errorCode !== filters.errorCode) return false;
       if (filters.search) {
         const q = filters.search.toLowerCase();
         const hit =
@@ -940,27 +961,92 @@ export async function reprocessQuarantinedRecord(
       };
     }
 
-    await db.insert(recordReprocessingHistory).values({
-      quarantinedRecordId: id,
-      tenantId: existing.tenantId,
-      strategy: strategy === 'insert' ? 'insert' : 'upsert_merge',
-      idempotencyKey: plan.idempotencyKey,
-      status: 'succeeded',
-      rowsAffected: 1,
-      message: `Targeted idempotent ${strategy} staged without rerunning full source extraction.`,
-      actorEmail,
+    const workerUrl = process.env['ETL_WORKER_API_URL']?.trim();
+    const workerToken = process.env['ETL_WORKER_API_TOKEN']?.trim();
+    if (!workerUrl || !workerToken) {
+      await db
+        .insert(recordReprocessingHistory)
+        .values({
+          quarantinedRecordId: id,
+          tenantId: existing.tenantId,
+          strategy: strategy === 'insert' ? 'insert' : 'upsert_merge',
+          idempotencyKey: `${plan.idempotencyKey}:pending`,
+          status: 'pending_worker',
+          rowsAffected: 0,
+          message:
+            'Validation passed, but ETL_WORKER_API_URL / ETL_WORKER_API_TOKEN is unset. Record remains unresolved until written by a live Python worker.',
+          actorEmail,
+        })
+        .onConflictDoNothing();
+
+      return {
+        ok: false,
+        status: 'worker_not_configured' as const,
+        reason:
+          'Destination write requires a configured Python ETL worker (ETL_WORKER_API_URL + ETL_WORKER_API_TOKEN). Record remains unresolved.',
+        idempotencyKey: plan.idempotencyKey,
+        record: await getQuarantinedRecordById(id),
+      };
+    }
+
+    const res = await fetch(`${workerUrl.replace(/\/+$/, '')}/v2/quarantine/reprocess`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${workerToken}`,
+      },
+      body: JSON.stringify({
+        quarantinedRecordId: id,
+        tenantId: existing.tenantId,
+        pipelineId: existing.pipelineId,
+        destinationTable: existing.destinationTable,
+        businessKey: existing.businessKey,
+        strategy: strategy === 'insert' ? 'insert' : 'upsert_merge',
+        idempotencyKey: plan.idempotencyKey,
+        correctedPayload: payload,
+      }),
+      signal: AbortSignal.timeout(10000),
     });
 
+    const body = (await res.json().catch(() => ({}))) as {
+      applied?: boolean;
+      status?: string;
+      message?: string;
+    };
+
+    const applied = res.ok && body.applied === true;
     await db
-      .update(quarantinedRecords)
-      .set({
-        status: 'resolved',
-        updatedAt: new Date(),
+      .insert(recordReprocessingHistory)
+      .values({
+        quarantinedRecordId: id,
+        tenantId: existing.tenantId,
+        strategy: strategy === 'insert' ? 'insert' : 'upsert_merge',
+        idempotencyKey: applied ? plan.idempotencyKey : `${plan.idempotencyKey}:${Date.now()}`,
+        status: applied ? 'succeeded' : body.status ?? 'failed',
+        rowsAffected: applied ? 1 : 0,
+        message:
+          body.message ??
+          (applied
+            ? `Idempotent ${strategy} committed by Python worker.`
+            : `Worker did not apply record (HTTP ${res.status}).`),
+        actorEmail,
       })
-      .where(eq(quarantinedRecords.id, id));
+      .onConflictDoNothing();
+
+    if (applied) {
+      await db
+        .update(quarantinedRecords)
+        .set({ status: 'resolved', updatedAt: new Date() })
+        .where(eq(quarantinedRecords.id, id));
+    }
 
     return {
-      ok: true,
+      ok: applied,
+      status: applied ? 'succeeded' : body.status ?? 'worker_not_applied',
+      reason: applied
+        ? undefined
+        : body.message ??
+          'Worker did not confirm destination commit. Record remains unresolved.',
       idempotencyKey: plan.idempotencyKey,
       record: await getQuarantinedRecordById(id),
     };
@@ -969,17 +1055,20 @@ export async function reprocessQuarantinedRecord(
   }
 }
 
-export async function getDataQualityReports(tenantId?: number) {
+export async function getDataQualityReports(tenantId?: number, scope?: TenantScopeFilter) {
   try {
-    const qRows = await listQuarantinedRecords({ tenantId, limit: 500 });
-    const dRows = tenantId
-      ? await db
-          .select()
-          .from(dataQualityResults)
-          .where(eq(dataQualityResults.tenantId, tenantId))
-          .orderBy(desc(dataQualityResults.checkedAt))
-          .limit(100)
-      : await db.select().from(dataQualityResults).orderBy(desc(dataQualityResults.checkedAt)).limit(100);
+    const qRows = await listQuarantinedRecords({ tenantId, scope, limit: 500 });
+    const dqScopeClause = scope
+      ? buildTenantScopeCondition(dataQualityResults.tenantId, scope, tenantId)
+      : tenantId
+        ? eq(dataQualityResults.tenantId, tenantId)
+        : undefined;
+    const dRows = await db
+      .select()
+      .from(dataQualityResults)
+      .where(dqScopeClause)
+      .orderBy(desc(dataQualityResults.checkedAt))
+      .limit(100);
 
     const byStatus: Record<string, number> = {};
     const byErrorCode: Record<string, number> = {};

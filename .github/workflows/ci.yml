@@ -35,8 +35,11 @@ jobs:
       - name: Run Next.js Phase 1C–1F & Phase 7 unit tests
         run: npx tsx --tsconfig apps/web/tsconfig.json --test apps/web/src/server/__tests__/*.test.ts
 
+      - name: Verify migration sequence and schema parity
+        run: npx tsx scripts/verify-migrations.ts
+
       - name: Run legacy TypeScript unit tests
-        run: node --import tsx --test src/server/domain/etl-logic.test.ts src/server/domain/enterprise-logic.test.ts src/server/domain/phase11-engine.test.ts src/shared/lib/validation.test.ts src/shared/lib/pipeline-phase3.test.ts src/shared/lib/phase4-ops.test.ts src/shared/lib/phase5-governance.test.ts src/shared/lib/phase6-release.test.ts
+        run: node --import tsx --test src/server/api/legacy-security.test.ts src/server/domain/etl-logic.test.ts src/server/domain/enterprise-logic.test.ts src/server/domain/phase11-engine.test.ts src/shared/lib/validation.test.ts src/shared/lib/pipeline-phase3.test.ts src/shared/lib/phase4-ops.test.ts src/shared/lib/phase5-governance.test.ts src/shared/lib/phase6-release.test.ts
 
       - name: Build Next.js production app
         env:
@@ -85,3 +88,84 @@ jobs:
 
       - name: Build Next.js Control Plane Docker image
         run: docker build -f apps/web/Dockerfile -t meridian-web:ci .
+
+  postgres-migration-integrity:
+    name: PostgreSQL 16 Clean-DB Migration Integrity
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: meridian_ci
+          POSTGRES_PASSWORD: ci-placeholder-password
+          POSTGRES_DB: meridian_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U meridian_ci -d meridian_ci"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: '5432'
+      SQL_DB_NAME: meridian_ci
+      SQL_USER: meridian_ci
+      SQL_PASSWORD: ci-placeholder-password
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --legacy-peer-deps
+
+      - name: Offline migration integrity check
+        run: npx tsx scripts/verify-migrations.ts
+
+      - name: Apply migrations on fresh PostgreSQL 16 database
+        run: npx tsx scripts/apply-migrations.ts
+
+      - name: Verify idempotent rerun of migration runner
+        run: npx tsx scripts/apply-migrations.ts
+
+      - name: Assert expected tables and migration tracking state
+        run: |
+          node -e '
+            const { Pool } = require("pg");
+            (async () => {
+              const pool = new Pool({
+                host: process.env.SQL_HOST,
+                port: Number(process.env.SQL_PORT),
+                database: process.env.SQL_DB_NAME,
+                user: process.env.SQL_USER,
+                password: process.env.SQL_PASSWORD,
+              });
+              const tablesRes = await pool.query(
+                "SELECT table_name FROM information_schema.tables WHERE table_schema = '\''public'\'' AND table_type = '\''BASE TABLE'\'' AND table_name <> '\''_meridian_migrations'\'' ORDER BY table_name"
+              );
+              const names = new Set(tablesRes.rows.map((r) => r.table_name));
+              const migRes = await pool.query("SELECT count(*)::int AS cnt FROM public._meridian_migrations");
+              const required = [
+                "tenants",
+                "tenant_users",
+                "execution_jobs",
+                "alert_channels",
+                "data_contracts",
+                "cdc_streams",
+                "git_repositories",
+                "promotion_requests",
+              ];
+              const missing = required.filter((t) => !names.has(t));
+              await pool.end();
+              if (names.size !== 40) throw new Error(`Expected 40 app tables, found ${names.size}`);
+              if (migRes.rows[0].cnt !== 5) throw new Error(`Expected 5 tracked migrations, found ${migRes.rows[0].cnt}`);
+              if (missing.length > 0) throw new Error(`Missing required tables: ${missing.join(", ")}`);
+              console.log(`Verified ${names.size} tables and ${migRes.rows[0].cnt} tracked migrations.`);
+            })().catch((e) => { console.error(e); process.exit(1); });
+          '

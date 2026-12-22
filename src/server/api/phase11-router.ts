@@ -13,7 +13,13 @@ import {
   tenantResourceQuotas,
   tenants,
 } from '../../db/schema.ts';
-import type { AuthRequest } from '../../middleware/auth.ts';
+import { requireAuth, type AuthRequest } from '../../middleware/auth.ts';
+import {
+  buildTenantScopeCondition,
+  canAccessTenant,
+  resolveTenantScopeForUser,
+  type TenantScopeFilter,
+} from '../middleware/tenant-scope.ts';
 import { hasPermission, type PermissionAction } from '../domain/etl-logic.ts';
 import {
   compareSchemas,
@@ -28,6 +34,8 @@ import type { PluginDescriptorDTO, SchemaColumnSpec } from '../../shared/types/p
 import { DEMO_PLUGINS } from '../../shared/api/demo-seed-phase11.ts';
 
 export const phase11Router = Router();
+// Defense-in-depth: guarantee authentication even if mounted independently.
+phase11Router.use(requireAuth);
 
 function sendError(res: Response, status: number, message: string) {
   res.status(status).json({ error: message });
@@ -40,17 +48,27 @@ function parseOptionalId(value: unknown): number | undefined {
 }
 
 async function authorize(req: AuthRequest, res: Response, action: PermissionAction) {
-  const email = req.user!.email ?? 'unknown@user';
+  if (!req.user?.uid) {
+    sendError(res, 401, 'Unauthorized: Missing authentication context.');
+    return null;
+  }
+  const email = req.user.email ?? 'unknown@user';
   const user = await upsertUserFromToken({
-    uid: req.user!.uid,
+    uid: req.user.uid,
     email,
     displayName: email.split('@')[0] ?? 'Operator',
   });
-  if (!hasPermission(user.role as UserRole, action)) {
-    sendError(res, 403, `Role "${user.role}" does not have permission for "${action}".`);
+  const role = user.role as UserRole;
+  if (!hasPermission(role, action)) {
+    sendError(res, 403, `Role "${role}" does not have permission for "${action}".`);
     return null;
   }
-  return user;
+  const tenantScope: TenantScopeFilter = await resolveTenantScopeForUser(user.id, role);
+  return { ...user, tenantScope };
+}
+
+function denyTenant(res: Response) {
+  sendError(res, 403, 'Forbidden: You do not have access to this tenant.');
 }
 
 const schemaColZod = z.object({
@@ -137,9 +155,16 @@ phase11Router.get('/phase11/checkpoints', async (req: AuthRequest, res) => {
   try {
     const actor = await authorize(req, res, 'audit:read');
     if (!actor) return;
+    const tenantId = parseOptionalId(req.query.tenantId);
+    if (tenantId !== undefined && !canAccessTenant(actor.tenantScope, tenantId)) {
+      denyTenant(res);
+      return;
+    }
     const pipelineId = parseOptionalId(req.query.pipelineId);
     const executionId = parseOptionalId(req.query.executionId);
     const conditions = [];
+    const scopeClause = buildTenantScopeCondition(extractionCheckpoints.tenantId, actor.tenantScope, tenantId);
+    if (scopeClause) conditions.push(scopeClause);
     if (pipelineId) conditions.push(eq(extractionCheckpoints.pipelineId, pipelineId));
     if (executionId) conditions.push(eq(extractionCheckpoints.executionId, executionId));
     const rows = await db
@@ -162,6 +187,7 @@ phase11Router.post('/phase11/executions/:id/resume', async (req: AuthRequest, re
     if (!execId) return sendError(res, 400, 'Invalid execution ID.');
     const [exec] = await db.select().from(pipelineExecutions).where(eq(pipelineExecutions.id, execId)).limit(1);
     if (!exec) return sendError(res, 404, 'Execution not found.');
+    if (!canAccessTenant(actor.tenantScope, exec.tenantId)) return denyTenant(res);
     const cps = await db
       .select()
       .from(extractionCheckpoints)
@@ -193,10 +219,15 @@ phase11Router.get('/phase11/schema-evolution', async (req: AuthRequest, res) => 
     const actor = await authorize(req, res, 'audit:read');
     if (!actor) return;
     const tenantId = parseOptionalId(req.query.tenantId);
+    if (tenantId !== undefined && !canAccessTenant(actor.tenantScope, tenantId)) {
+      denyTenant(res);
+      return;
+    }
+    const scopeClause = buildTenantScopeCondition(schemaEvolutionVersions.tenantId, actor.tenantScope, tenantId);
     const rows = await db
       .select()
       .from(schemaEvolutionVersions)
-      .where(tenantId ? eq(schemaEvolutionVersions.tenantId, tenantId) : undefined)
+      .where(scopeClause)
       .orderBy(desc(schemaEvolutionVersions.createdAt))
       .limit(100);
     res.json({
@@ -218,6 +249,7 @@ phase11Router.post('/phase11/schema-evolution/compare', async (req: AuthRequest,
     if (!actor) return;
     const parsed = compareSchemaZod.safeParse(req.body);
     if (!parsed.success) return sendError(res, 400, parsed.error.issues[0]?.message ?? 'Invalid schema diff input.');
+    if (!canAccessTenant(actor.tenantScope, parsed.data.tenantId)) return denyTenant(res);
     const diff = compareSchemas(
       parsed.data.sourceColumns as SchemaColumnSpec[],
       parsed.data.targetColumns as SchemaColumnSpec[],
@@ -264,6 +296,13 @@ phase11Router.post('/phase11/schema-evolution/:id/approve', async (req: AuthRequ
     if (!actor) return;
     const id = parseOptionalId(req.params.id);
     if (!id) return sendError(res, 400, 'Invalid schema evolution record ID.');
+    const [existingRecord] = await db
+      .select({ id: schemaEvolutionVersions.id, tenantId: schemaEvolutionVersions.tenantId })
+      .from(schemaEvolutionVersions)
+      .where(eq(schemaEvolutionVersions.id, id))
+      .limit(1);
+    if (!existingRecord) return sendError(res, 404, 'Schema evolution record not found.');
+    if (!canAccessTenant(actor.tenantScope, existingRecord.tenantId)) return denyTenant(res);
     const parsed = approveSchemaZod.safeParse(req.body ?? {});
     if (!parsed.success) return sendError(res, 400, 'Invalid approval payload.');
     const [updated] = await db
@@ -296,10 +335,17 @@ phase11Router.get('/phase11/quotas', async (req: AuthRequest, res) => {
   try {
     const actor = await authorize(req, res, 'audit:read');
     if (!actor) return;
+    const tenantId = parseOptionalId(req.query.tenantId);
+    if (tenantId !== undefined && !canAccessTenant(actor.tenantScope, tenantId)) {
+      denyTenant(res);
+      return;
+    }
+    const scopeClause = buildTenantScopeCondition(tenantResourceQuotas.tenantId, actor.tenantScope, tenantId);
     const rows = await db
       .select({ quota: tenantResourceQuotas, tenantName: tenants.name })
       .from(tenantResourceQuotas)
       .leftJoin(tenants, eq(tenantResourceQuotas.tenantId, tenants.id))
+      .where(scopeClause)
       .orderBy(tenantResourceQuotas.tenantId);
     res.json({
       quotas: rows.map((r) => ({ ...r.quota, tenantName: r.tenantName ?? undefined })),
@@ -322,6 +368,7 @@ phase11Router.put('/phase11/quotas/:tenantId', async (req: AuthRequest, res) => 
     if (!actor) return;
     const tenantId = parseOptionalId(req.params.tenantId);
     if (!tenantId) return sendError(res, 400, 'Invalid tenant ID.');
+    if (!canAccessTenant(actor.tenantScope, tenantId)) return denyTenant(res);
     const parsed = quotaUpdateZod.safeParse(req.body);
     if (!parsed.success) return sendError(res, 400, parsed.error.issues[0]?.message ?? 'Invalid quota values.');
     const [existing] = await db
@@ -358,9 +405,16 @@ phase11Router.get('/phase11/observability', async (req: AuthRequest, res) => {
   try {
     const actor = await authorize(req, res, 'audit:read');
     if (!actor) return;
+    const tenantId = parseOptionalId(req.query.tenantId);
+    if (tenantId !== undefined && !canAccessTenant(actor.tenantScope, tenantId)) {
+      denyTenant(res);
+      return;
+    }
+    const scopeClause = buildTenantScopeCondition(observabilityMetrics.tenantId, actor.tenantScope, tenantId);
     const rows = await db
       .select()
       .from(observabilityMetrics)
+      .where(scopeClause)
       .orderBy(desc(observabilityMetrics.recordedAt))
       .limit(100);
     res.json({
@@ -394,7 +448,18 @@ phase11Router.get('/phase11/benchmarks', async (req: AuthRequest, res) => {
   try {
     const actor = await authorize(req, res, 'audit:read');
     if (!actor) return;
-    const rows = await db.select().from(benchmarkRuns).orderBy(desc(benchmarkRuns.createdAt)).limit(100);
+    const tenantId = parseOptionalId(req.query.tenantId);
+    if (tenantId !== undefined && !canAccessTenant(actor.tenantScope, tenantId)) {
+      denyTenant(res);
+      return;
+    }
+    const scopeClause = buildTenantScopeCondition(benchmarkRuns.tenantId, actor.tenantScope, tenantId);
+    const rows = await db
+      .select()
+      .from(benchmarkRuns)
+      .where(scopeClause)
+      .orderBy(desc(benchmarkRuns.createdAt))
+      .limit(100);
     res.json({
       benchmarks: rows.map((b) => ({
         ...b,
@@ -413,6 +478,7 @@ phase11Router.post('/phase11/benchmarks', async (req: AuthRequest, res) => {
     if (!actor) return;
     const parsed = benchmarkCreateZod.safeParse(req.body);
     if (!parsed.success) return sendError(res, 400, parsed.error.issues[0]?.message ?? 'Invalid benchmark payload.');
+    if (!canAccessTenant(actor.tenantScope, parsed.data.tenantId)) return denyTenant(res);
     const totalMs = Math.max(1, parsed.data.extractMs + parsed.data.transformMs + parsed.data.loadMs);
     const rowsPerSec = Math.round((parsed.data.rowsCount / totalMs) * 1000);
     const mbPerSecBp = Math.round(((parsed.data.fileSizeKb / 1024) / (totalMs / 1000)) * 100);
@@ -454,7 +520,18 @@ phase11Router.get('/phase11/lineage', async (req: AuthRequest, res) => {
   try {
     const actor = await authorize(req, res, 'audit:read');
     if (!actor) return;
-    const rows = await db.select().from(lineageRecords).orderBy(desc(lineageRecords.recordedAt)).limit(100);
+    const tenantId = parseOptionalId(req.query.tenantId);
+    if (tenantId !== undefined && !canAccessTenant(actor.tenantScope, tenantId)) {
+      denyTenant(res);
+      return;
+    }
+    const scopeClause = buildTenantScopeCondition(lineageRecords.tenantId, actor.tenantScope, tenantId);
+    const rows = await db
+      .select()
+      .from(lineageRecords)
+      .where(scopeClause)
+      .orderBy(desc(lineageRecords.recordedAt))
+      .limit(100);
     res.json({ lineage: rows });
   } catch (err) {
     sendError(res, 500, err instanceof Error ? err.message : 'Failed to load lineage records.');
