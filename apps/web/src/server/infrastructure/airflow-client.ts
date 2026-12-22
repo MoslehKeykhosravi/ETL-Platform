@@ -1,11 +1,12 @@
 import type { RemoteAirflowDag } from '@legacy/shared/lib/phase4-ops';
+import { resolveAirflowApiUrlFromEnv } from '@/shared/lib/env';
 
 function getAirflowConfig() {
-  const url = (process.env['AIRFLOW_BASE_URL'] ?? process.env['AIRFLOW_API_URL'])?.trim();
+  const { url } = resolveAirflowApiUrlFromEnv();
   const token = process.env['AIRFLOW_API_TOKEN']?.trim();
   const user = process.env['AIRFLOW_API_USER']?.trim();
   const password = process.env['AIRFLOW_API_PASSWORD']?.trim();
-  return { url: url ? url.replace(/\/$/, '') : '', token, user, password };
+  return { url: url ?? '', token, user, password };
 }
 
 function buildAuthHeaders(): Record<string, string> {

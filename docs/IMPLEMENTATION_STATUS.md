@@ -37,13 +37,32 @@
   - Added atomic `markJobClaimedByPush()` (conditional `WHERE execution_code = ... AND status = 'queued'`) for optional `'push'` mode.
   - Added `apps/web/src/server/__tests__/queue-coordination.test.ts`.
 
+## Stage 2 Reliability, DAG Execution & Governance Completion (2026-12-22)
+- **Durable Queue Consumer & Persistent Execution State (`apps/web/`, `etl_engine/`)**:
+  - Added owner-aware idempotent completion (`resolveJobCompletionTransition()`) and atomic lease renewal (`renewDurableJobLease()`) returning cancellation status in `apps/web/src/server/modules/executions/queue.ts`, wired to `POST /api/internal/v1/jobs/[id]/heartbeat` and updated `POST /api/internal/v1/jobs/[id]/complete` (`409` on foreign lease owner).
+  - Added `etl_engine/app/execution/state_store.py` (`PersistentExecutionStateStore`) persisting atomic `.state.json`, redacted `.spec.json`, and append-only `.logs.jsonl` with restart recovery (`recover_interrupted_states()` marking interrupted runs `failed` with `WORKER_RESTART_INTERRUPTED`).
+  - Added `etl_engine/app/execution/queue_consumer.py` (`ControlPlaneQueueClient`, `spec_from_job_payload()`, `DurableQueueConsumer`) with background lease-heartbeat renewal, cancellation propagation, and startup/shutdown wired into the FastAPI lifespan in `etl_engine/app/main.py` (`/health` version `0.3.0`).
+- **Real DAG Execution & Short-Lived Credential Envelopes**:
+  - Added HKDF-SHA256 + AES-256-GCM (AAD-bound) + HMAC-SHA256 credential envelopes in `apps/web/src/server/security/credential-envelope.ts` and `etl_engine/app/security_envelopes.py` (with recursive log/metadata secret redaction and `cryptography>=42.0.0` in `etl_engine/pyproject.toml`).
+  - Added `apps/web/src/server/modules/connections/credential-resolver.ts` and bearer-authenticated `POST /api/internal/v1/executions/[code]/credentials` (verifies active lease ownership in `execution_jobs` before issuing short-lived `sourceEnvelope`/`destinationEnvelope`).
+  - Upgraded `etl_engine/app/execution/dag_executor.py` (`parse_dag_dict()`, validation for duplicates/dangling edges/self-loops/cycles, explicit `upstream_outputs` for joins, conditional branching, failure skipping, cancellation, per-node timings) and wired `POST /v2/executions` in `etl_engine/app/execution/engine.py` and `main.py` to execute the real DAG with in-memory-only decrypted credentials.
+- **Credential-Aware Connectivity Tests & Verified Quarantine Reprocessing**:
+  - Upgraded `etl_engine/app/worker_services.py` `test_connection_service()` to run real `SELECT 1` driver pings (`postgresql`, `mysql`, `clickhouse`, `sqlserver`, `duckdb`) with timeouts and honest TCP probe / missing-driver reporting when drivers are absent, and upgraded `reprocess_quarantine_service()` with strict SQL identifier validation, business-key checks for `upsert_merge`, and verified destination writes (`applied=True`, `verified=True`, `rowsAffected > 0` required before reporting `succeeded`).
+  - Updated `apps/web/src/server/infrastructure/worker-client.ts`, `/api/v1/connections/[id]/test`, `/api/v1/connections/test-draft`, `/api/v1/data-quality/quarantine/[id]/reprocess`, and `apps/web/src/server/modules/enterprise/repository.ts` to send short-lived scoped credential envelopes and mark quarantine records `resolved` only when the worker confirms `status === 'succeeded' && applied === true && verified === true`.
+- **Governance Tenant Migration Complete**:
+  - Added `apps/web/src/server/modules/governance/tenant-ops-state.ts` storing tenant-scoped operational state (`:tenant:<id>`) and explicit platform-wide scope (`:platform`) for cross-tenant platform-admin operations.
+  - Migrated the final 4 routes off global `governance/store.ts` (`airflow/dags`, `airflow/sync`, `schema-drift/poll`, `schema-drift/status`) and marked `governance/store.ts` deprecated with zero active Next.js API route imports remaining.
+- **Environment Variable Standardization**:
+  - Added `resolveWorkerApiUrlFromEnv()` and `resolveAirflowApiUrlFromEnv()` in `apps/web/src/shared/lib/env.ts` favoring canonical `ETL_WORKER_API_URL` (alias: `ETL_WORKER_URL`) and `AIRFLOW_API_URL` (aliases: `AIRFLOW_BASE_URL`, `AIRFLOW_URL`).
+  - Updated Next.js and legacy clients, health checks, `.env.example`, and `docker-compose.yml` (pull-mode queue consumer enabled with `ETL_CONTROL_PLANE_URL`, `ETL_QUEUE_CONSUMER_ENABLED`, `ETL_WORKER_DISPATCH_MODE=pull`, and `CREDENTIAL_ENVELOPE_KEY`).
+
 ## Verified Unit Test Baseline (2026-12-22)
+- Next.js `apps/web` (8 files, including `queue-coordination.test.ts` and `stage2-reliability.test.ts`): **38/38 passing**
 - Legacy TypeScript (9 files, including `legacy-security.test.ts`): **35/35 passing**
-- Next.js `apps/web` (7 files, including `queue-coordination.test.ts`): **33/33 passing**
-- Python `etl_engine` (13 files): **59/59 passing**
-- **Total: 127/127 passing unit tests**; `npm run web:lint`, `npm run lint`, and `npm run web:build` exit 0.
+- Python `etl_engine` (14 files, including `test_stage2_queue_dag_services.py`): **64/64 passing**
+- **Total: 137/137 passing unit tests**; `npm run web:lint`, `npm run lint`, and `npm run web:build` exit 0.
 
 ## Current Environment Notes / Limitations
-- The container ships stdlib Python 3.11 without `pip`, `docker`, `psql`, or optional packages (`fastapi`, `polars`, `duckdb`, `pyarrow`, `pandas`, `pyodbc`, `adbc-driver-manager`, `clickhouse-connect`); runtime endpoints and `worker_services.py` report missing drivers honestly as `not_installed` / `warning` / `driver_not_installed`.
-- No live PostgreSQL, SQL Server, ClickHouse, Redis, Airflow, or deployed Python worker integration test was executed inside this container (`psql` and `docker` are absent). Live migration execution is wired into the CI `postgres-migration-integrity` job (`postgres:16-alpine`).
-- **Remaining Next-Stage Work**: Python worker background queue consumer loop (`/api/internal/v1/jobs/claim` & `/complete`), persistent worker execution state, true DAG execution in `POST /v2/executions`, secure worker credential delivery, live DB pings & destination-write quarantine reprocessing, migrating the final 4 routes off `apps/web/src/server/modules/governance/store.ts`, unifying env var aliases, and progressive retirement of legacy `src/` routes.
+- The container ships stdlib Python 3.11 without `pip`, `docker`, `psql`, `cryptography`, or optional DB drivers (`fastapi`, `polars`, `duckdb`, `pyarrow`, `pandas`, `pyodbc`, `adbc-driver-manager`, `clickhouse-connect`); runtime endpoints and `worker_services.py` fail closed for envelope decryption when `cryptography` is absent and report missing drivers honestly as `not_installed` / `warning` / `tcp_probe` / `driver_not_installed`.
+- No live PostgreSQL, SQL Server, ClickHouse, Redis, Airflow, or deployed Python worker integration test was executed inside this container (`psql` and `docker` are absent). Live migration execution is wired into the CI `postgres-migration-integrity` job (`postgres:16-alpine`), and production Docker builds install `cryptography>=42.0.0` and `.[all-connectors]`.
+- **Remaining Next-Stage Work**: End-to-end integration tests against live PostgreSQL, ClickHouse, Airflow, and a deployed Python worker; progressive retirement of legacy `src/` routes; and optional P3 capabilities (live CDC, Git promotion workflows, worker dependency lifecycle management, distributed benchmarking, advanced anomaly detection).

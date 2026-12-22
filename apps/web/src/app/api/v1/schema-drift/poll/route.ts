@@ -1,13 +1,15 @@
 import { diffTableSchemas } from '@legacy/shared/lib/phase5-governance';
 import { runSchemaDriftPollSchema } from '@legacy/shared/lib/validation';
+import { resolveWorkerApiUrl } from '@/server/infrastructure/worker-client';
 import {
-  recordSchemaDriftEvents,
-  saveDriftPollState,
-} from '@/server/modules/governance/store';
+  recordTenantSchemaDriftEvents,
+  resolveOpsTenantKeyId,
+  saveDriftPollStateScoped,
+} from '@/server/modules/governance/tenant-ops-state';
 import { writeAuditLog } from '@/server/modules/monitoring/repository';
 import { listMetadataAssetsScoped } from '@/server/modules/quality/repository';
 import { assertPermission, assertTenantScope, requireActor } from '@/server/security/auth-service';
-import { handleRouteError, jsonOk, parseJsonBody } from '@/server/security/http';
+import { handleRouteError, jsonOk } from '@/server/security/http';
 import { NotFoundError } from '@/server/security/rbac';
 
 export const runtime = 'nodejs';
@@ -36,7 +38,7 @@ export async function POST(request: Request) {
         throw new NotFoundError('Matching baseline table not found in metadata catalog.');
       }
       const drifts = diffTableSchemas(baseline.columnsJson, obs.columns);
-      const inserted = await recordSchemaDriftEvents({
+      const inserted = await recordTenantSchemaDriftEvents({
         tenantId: baseline.tenantId,
         connectionId: baseline.connectionId,
         databaseName: baseline.databaseName,
@@ -45,6 +47,7 @@ export async function POST(request: Request) {
         drifts,
       });
       const state = {
+        tenantId: baseline.tenantId,
         lastPolledAt: new Date().toISOString(),
         status: inserted.length > 0 ? ('drift_detected' as const) : ('ok' as const),
         message:
@@ -54,7 +57,7 @@ export async function POST(request: Request) {
         tablesScanned: 1,
         newDriftsDetected: inserted.length,
       };
-      await saveDriftPollState(state, actor.email);
+      await saveDriftPollStateScoped(state, actor.email);
       await writeAuditLog({
         tenantId: baseline.tenantId,
         actorEmail: actor.email,
@@ -66,22 +69,25 @@ export async function POST(request: Request) {
       return jsonOk({ pollState: state, detected: inserted });
     }
 
-    const workerUrl = (process.env['ETL_WORKER_URL'] ?? process.env['ETL_WORKER_API_URL'])?.trim();
+    const opsTenantId = resolveOpsTenantKeyId(scope);
+    const workerUrl = resolveWorkerApiUrl();
     const state = {
+      tenantId: opsTenantId,
       lastPolledAt: new Date().toISOString(),
       status: workerUrl ? ('ok' as const) : ('worker_not_configured' as const),
       message: workerUrl
         ? `Evaluated ${assets.length} catalog baseline(s). Remote ADBC polling queued on configured Data Plane worker.`
-        : `Inspected ${assets.length} stored catalog baseline(s). Live remote DB introspection requires ETL_WORKER_URL.`,
+        : `Inspected ${assets.length} stored catalog baseline(s). Live remote DB introspection requires ETL_WORKER_API_URL (alias: ETL_WORKER_URL).`,
       tablesScanned: assets.length,
       newDriftsDetected: 0,
     };
-    await saveDriftPollState(state, actor.email);
+    await saveDriftPollStateScoped(state, actor.email);
     await writeAuditLog({
+      tenantId: opsTenantId ?? undefined,
       actorEmail: actor.email,
       action: 'SCHEMA_DRIFT_POLLED',
       resourceType: 'schema_drift',
-      resourceId: 'catalog',
+      resourceId: opsTenantId !== null ? `tenant:${opsTenantId}` : 'platform-catalog',
       summary: state.message,
     });
     return jsonOk({ pollState: state, detected: [] });

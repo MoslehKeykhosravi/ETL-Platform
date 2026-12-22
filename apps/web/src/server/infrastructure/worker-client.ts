@@ -1,3 +1,6 @@
+import type { ScopedCredentialEnvelope } from '@/server/security/credential-envelope';
+import { resolveWorkerApiUrlFromEnv } from '@/shared/lib/env';
+
 export interface WorkerDagSnapshotPayload {
   nodes: Array<Record<string, unknown>>;
   edges: Array<Record<string, unknown>>;
@@ -44,8 +47,7 @@ export interface WorkerDispatchOutcome {
 }
 
 export function resolveWorkerApiUrl(): string | null {
-  const url = (process.env['ETL_WORKER_API_URL'] ?? process.env['ETL_WORKER_URL'])?.trim();
-  return url ? url.replace(/\/+$/, '') : null;
+  return resolveWorkerApiUrlFromEnv().url;
 }
 
 export function resolveWorkerApiToken(): string | null {
@@ -165,16 +167,30 @@ export async function dispatchQuarantineReprocessToWorker(
     strategy: 'insert' | 'upsert_merge' | 'blocked';
     idempotencyKey: string;
     correctedPayload: Record<string, unknown>;
+    destinationCredentialEnvelope?: ScopedCredentialEnvelope | null;
   },
   options?: { fetchImpl?: typeof fetch; timeoutMs?: number },
 ): Promise<{
-  status: 'accepted' | 'worker_not_configured' | 'misconfigured_missing_token' | 'failed';
+  status:
+    | 'succeeded'
+    | 'accepted'
+    | 'blocked'
+    | 'driver_not_installed'
+    | 'worker_not_configured'
+    | 'misconfigured_missing_token'
+    | 'failed';
+  applied: boolean;
+  verified: boolean;
+  rowsAffected: number;
   detail: string;
 }> {
   const baseUrl = resolveWorkerApiUrl();
   if (!baseUrl) {
     return {
       status: 'worker_not_configured',
+      applied: false,
+      verified: false,
+      rowsAffected: 0,
       detail:
         'ETL_WORKER_API_URL is unset. Correction was saved in PostgreSQL, but destination write requires a live Python ETL worker.',
     };
@@ -183,6 +199,9 @@ export async function dispatchQuarantineReprocessToWorker(
   if (!token) {
     return {
       status: 'misconfigured_missing_token',
+      applied: false,
+      verified: false,
+      rowsAffected: 0,
       detail: 'Refusing to dispatch quarantine reprocessing without ETL_WORKER_API_TOKEN configured.',
     };
   }
@@ -195,16 +214,77 @@ export async function dispatchQuarantineReprocessToWorker(
         Authorization: `Bearer ${token}`,
       },
       body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(options?.timeoutMs ?? 10000),
+      signal: AbortSignal.timeout(options?.timeoutMs ?? 15000),
     });
     if (!res.ok) {
       const msg = (await res.text().catch(() => '')).slice(0, 240);
-      return { status: 'failed', detail: `Worker returned HTTP ${res.status}${msg ? `: ${msg}` : ''}` };
+      return {
+        status: 'failed',
+        applied: false,
+        verified: false,
+        rowsAffected: 0,
+        detail: `Worker returned HTTP ${res.status}${msg ? `: ${msg}` : ''}`,
+      };
     }
-    return { status: 'accepted', detail: 'Correction dispatched to Python ETL worker for idempotent destination write.' };
+    const body = (await res.json().catch(() => ({}))) as {
+      status?: string;
+      applied?: boolean;
+      verified?: boolean;
+      rowsAffected?: number;
+      message?: string;
+    };
+    const applied = body.applied === true;
+    const verified = body.verified === true;
+    const rowsAffected = typeof body.rowsAffected === 'number' ? body.rowsAffected : 0;
+    if (body.status === 'succeeded' && applied && verified && rowsAffected > 0) {
+      return {
+        status: 'succeeded',
+        applied: true,
+        verified: true,
+        rowsAffected,
+        detail: body.message ?? `Reprocessed record committed and verified (${rowsAffected} row(s)).`,
+      };
+    }
+    if (body.status === 'blocked') {
+      return {
+        status: 'blocked',
+        applied: false,
+        verified: false,
+        rowsAffected: 0,
+        detail: body.message ?? 'Reprocessing strategy is blocked.',
+      };
+    }
+    if (body.status === 'driver_not_installed') {
+      return {
+        status: 'driver_not_installed',
+        applied: false,
+        verified: false,
+        rowsAffected: 0,
+        detail: body.message ?? 'Destination driver is not installed on worker.',
+      };
+    }
+    if (body.status === 'error' || body.status === 'failed') {
+      return {
+        status: 'failed',
+        applied: false,
+        verified: false,
+        rowsAffected: 0,
+        detail: body.message ?? 'Worker failed to write reprocessed record.',
+      };
+    }
+    return {
+      status: 'accepted',
+      applied: false,
+      verified: false,
+      rowsAffected: 0,
+      detail: body.message ?? 'Correction accepted by Python ETL worker (pending write confirmation).',
+    };
   } catch (err) {
     return {
       status: 'failed',
+      applied: false,
+      verified: false,
+      rowsAffected: 0,
       detail: `Failed to reach ETL worker for reprocessing: ${err instanceof Error ? err.message : 'network error'}`,
     };
   }
@@ -263,11 +343,16 @@ export async function testConnectionViaWorker(
     databaseName?: string;
     username?: string;
     sslEnabled?: boolean;
+    timeoutSeconds?: number;
+    tenantId?: number;
+    credentialEnvelope?: ScopedCredentialEnvelope | null;
   },
   options?: { fetchImpl?: typeof fetch; timeoutMs?: number },
 ): Promise<{
   attempted: boolean;
   status: 'healthy' | 'warning' | 'error' | 'worker_not_configured';
+  mode?: string;
+  latencyMs?: number | null;
   detail: string;
   driver?: string | null;
 }> {
@@ -289,16 +374,24 @@ export async function testConnectionViaWorker(
         Authorization: `Bearer ${token}`,
       },
       body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(options?.timeoutMs ?? 8000),
+      signal: AbortSignal.timeout(options?.timeoutMs ?? 12000),
     });
     if (!res.ok) {
       return { attempted: true, status: 'error', detail: `Worker connection test returned HTTP ${res.status}.` };
     }
-    const data = (await res.json()) as { status?: string; message?: string; driver?: string | null };
+    const data = (await res.json()) as {
+      status?: string;
+      mode?: string;
+      latencyMs?: number | null;
+      message?: string;
+      driver?: string | null;
+    };
     const status = data.status === 'healthy' ? 'healthy' : data.status === 'warning' ? 'warning' : 'error';
     return {
       attempted: true,
       status,
+      mode: data.mode,
+      latencyMs: typeof data.latencyMs === 'number' ? data.latencyMs : null,
       detail: data.message ?? 'Worker connection test completed.',
       driver: data.driver ?? null,
     };

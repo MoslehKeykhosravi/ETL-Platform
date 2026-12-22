@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-import hmac
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Any, Optional
 
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException
 
@@ -25,7 +25,9 @@ from .contracts import (
     SchemaDiffRequest,
 )
 from .execution.engine import ExecutionEngine, ExecutionSpec, ExecutionState
+from .execution.queue_consumer import ControlPlaneQueueClient, DurableQueueConsumer
 from .observability import verify_worker_bearer
+from .security_envelopes import EnvelopeError, decrypt_credential_envelope
 from .transformation.polars_runner import TransformStep
 from .worker_services import (
     diff_schemas_service,
@@ -62,9 +64,73 @@ engine = ExecutionEngine(
     require_pyarrow=True,
 )
 
+_recovered_on_boot: list[str] = []
+_queue_consumer: DurableQueueConsumer | None = None
+
+
+def _envelope_secret() -> str | None:
+    return settings.credential_envelope_key or settings.worker_api_token
+
+
+def _decrypt_optional_envelope(
+    envelope: dict[str, Any] | None,
+    *,
+    expected_tenant_id: int,
+    expected_purpose: str,
+    expected_subject: str,
+) -> dict[str, Any] | None:
+    if not envelope:
+        return None
+    secret = _envelope_secret()
+    if not secret:
+        raise HTTPException(
+            status_code=503,
+            detail="CREDENTIAL_ENVELOPE_KEY or ETL_WORKER_API_TOKEN is required to decrypt credential envelopes.",
+        )
+    try:
+        return decrypt_credential_envelope(
+            envelope,
+            expected_tenant_id=expected_tenant_id,
+            expected_purpose=expected_purpose,
+            expected_subject=expected_subject,
+            master_secret=secret,
+        )
+    except EnvelopeError as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid credential envelope: {exc}") from exc
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    global _queue_consumer, _recovered_on_boot
+    _recovered_on_boot = engine.recover_interrupted_executions()
+    if (
+        settings.queue_consumer_enabled
+        and settings.control_plane_url
+        and settings.worker_api_token
+    ):
+        client = ControlPlaneQueueClient(settings.control_plane_url, settings.worker_api_token)
+        _queue_consumer = DurableQueueConsumer(
+            client,
+            engine,
+            worker_id=settings.worker_id,
+            worker_api_token=settings.worker_api_token,
+            envelope_master_secret=_envelope_secret(),
+            lease_seconds=settings.queue_lease_seconds,
+            poll_interval_seconds=settings.queue_poll_interval_seconds,
+        )
+        _queue_consumer.start()
+    try:
+        yield
+    finally:
+        if _queue_consumer is not None:
+            _queue_consumer.stop()
+            _queue_consumer = None
+
+
 app = FastAPI(
     title="Meridian DataOps — Python ETL Engine API",
-    version="0.2.0",
+    version="0.3.0",
+    lifespan=_lifespan,
 )
 
 
@@ -78,7 +144,13 @@ def _verify_worker_token(authorization: Optional[str] = Header(default=None)) ->
         raise HTTPException(status_code=status_code, detail=detail)
 
 
-def _to_spec(req: ExecutionSubmitRequest) -> ExecutionSpec:
+def _to_spec(
+    req: ExecutionSubmitRequest,
+    *,
+    dag: dict[str, Any] | None = None,
+    source_credentials: dict[str, Any] | None = None,
+    destination_credentials: dict[str, Any] | None = None,
+) -> ExecutionSpec:
     return ExecutionSpec(
         execution_code=req.executionCode,
         tenant_id=req.tenantId,
@@ -121,6 +193,9 @@ def _to_spec(req: ExecutionSubmitRequest) -> ExecutionSpec:
         callback_url=getattr(req, "callbackUrl", None),
         callback_token=settings.worker_api_token,
         trace_id=getattr(req, "traceId", None),
+        dag=dag,
+        source_credentials=source_credentials,
+        destination_credentials=destination_credentials,
     )
 
 
@@ -164,7 +239,7 @@ def health():
 
     return {
         "service": "meridian-etl-engine",
-        "version": "0.2.0",
+        "version": "0.3.0",
         "status": "ok",
         "env": settings.env,
         "worker_id": settings.worker_id,
@@ -172,6 +247,8 @@ def health():
         "auth_required": bool(settings.worker_api_token) or settings.env == "production",
         "otel_configured": bool(os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT")),
         "parquet_storage_root": settings.parquet_storage_root,
+        "queue_consumer_enabled": _queue_consumer is not None,
+        "recovered_interrupted_on_boot": len(_recovered_on_boot),
     }
 
 
@@ -192,19 +269,48 @@ def submit_execution(req: ExecutionSubmitRequest, background_tasks: BackgroundTa
 
 @app.post("/v2/executions", status_code=202, dependencies=[Depends(_verify_worker_token)])
 def submit_execution_v2(req: ExecutionSubmitV2Request, background_tasks: BackgroundTasks):
-    spec = _to_spec(req)
+    dag_dict = (
+        {"nodes": req.dag.nodes, "edges": req.dag.edges, "executionPlan": req.dag.executionPlan}
+        if req.dag and req.dag.nodes
+        else None
+    )
+    if dag_dict is not None:
+        try:
+            plan_dag_execution(dag_dict["nodes"], dag_dict["edges"])
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid pipeline DAG: {exc}") from exc
+
+    source_creds = _decrypt_optional_envelope(
+        req.sourceCredentialEnvelope,
+        expected_tenant_id=req.tenantId,
+        expected_purpose="execution",
+        expected_subject=req.executionCode,
+    )
+    dest_creds = _decrypt_optional_envelope(
+        req.destinationCredentialEnvelope,
+        expected_tenant_id=req.tenantId,
+        expected_purpose="execution",
+        expected_subject=req.executionCode,
+    )
+    spec = _to_spec(
+        req,
+        dag=dag_dict,
+        source_credentials=source_creds,
+        destination_credentials=dest_creds,
+    )
     background_tasks.add_task(engine.execute, spec)
     queued = ExecutionStatusResponse(
         executionCode=req.executionCode,
         workerId=settings.worker_id,
         status="queued",
-        stage="scheduled_on_worker",
+        stage="dag_scheduled_on_worker" if dag_dict else "scheduled_on_worker",
         watermarkBefore=req.watermarkBefore,
         updatedAt=datetime.now(timezone.utc),
     )
     return {
         "worker_id": settings.worker_id,
         "schemaVersion": req.schemaVersion,
+        "dagMode": bool(dag_dict),
         "dagNodeCount": len(req.dag.nodes) if req.dag else 0,
         "traceId": req.traceId,
         "execution": queued,
@@ -252,18 +358,36 @@ def v2_benchmarks_run(req: BenchmarkRunRequest):
 
 @app.post("/v2/connections/test", dependencies=[Depends(_verify_worker_token)])
 def v2_connections_test(req: ConnectionTestV2Request):
+    password: str | None = None
+    if req.credentialEnvelope and req.tenantId:
+        creds = _decrypt_optional_envelope(
+            req.credentialEnvelope,
+            expected_tenant_id=req.tenantId,
+            expected_purpose="connection_test",
+            expected_subject=str(req.credentialEnvelope.get("subject") or ""),
+        )
+        raw_pw = (creds or {}).get("password")
+        password = str(raw_pw) if raw_pw is not None else None
     return test_connection_service(
         connector_type=req.connectorType,
         host=req.host,
         port=req.port,
         database_name=req.databaseName,
         username=req.username,
+        password=password,
         ssl_enabled=req.sslEnabled,
+        timeout_seconds=req.timeoutSeconds,
     )
 
 
 @app.post("/v2/quarantine/reprocess", dependencies=[Depends(_verify_worker_token)])
 def v2_quarantine_reprocess(req: QuarantineReprocessV2Request):
+    dest_creds = _decrypt_optional_envelope(
+        req.destinationCredentialEnvelope,
+        expected_tenant_id=req.tenantId,
+        expected_purpose="quarantine_reprocess",
+        expected_subject=f"quarantine:{req.quarantinedRecordId}",
+    )
     return reprocess_quarantine_service(
         quarantined_record_id=req.quarantinedRecordId,
         tenant_id=req.tenantId,
@@ -273,6 +397,7 @@ def v2_quarantine_reprocess(req: QuarantineReprocessV2Request):
         strategy=req.strategy,
         idempotency_key=req.idempotencyKey,
         corrected_payload=req.correctedPayload,
+        destination_credentials=dest_creds,
     )
 
 
@@ -391,6 +516,7 @@ def historical_reload(
         window_end=reload_req.windowEnd,
         transforms=prev_spec.transforms,
         resume_from_checkpoint=False,
+        dag=prev_spec.dag,
     )
     background_tasks.add_task(engine.execute, new_spec)
     return {

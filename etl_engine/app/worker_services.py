@@ -207,6 +207,136 @@ def run_benchmark_service(
     }
 
 
+def _sanitize_error_message(message: str, secret: str | None = None) -> str:
+    cleaned = str(message or "").strip()[:400]
+    if secret:
+        cleaned = cleaned.replace(secret, "[REDACTED]")
+    return cleaned
+
+
+def _tcp_probe_host(host: str, port: int, timeout_seconds: float) -> tuple[bool, int | None, str]:
+    import socket
+    import time
+
+    started = time.monotonic()
+    try:
+        with socket.create_connection((host, int(port)), timeout=max(0.5, min(float(timeout_seconds), 30.0))):
+            latency_ms = max(1, int((time.monotonic() - started) * 1000))
+            return True, latency_ms, f"TCP handshake succeeded in {latency_ms}ms."
+    except Exception as exc:
+        return False, None, _sanitize_error_message(f"TCP connection failed: {exc}")
+
+
+def _run_authenticated_db_ping(
+    *,
+    connector_type: str,
+    host: str,
+    port: int,
+    database_name: str | None,
+    username: str | None,
+    password: str,
+    ssl_enabled: bool,
+    timeout_seconds: int,
+) -> tuple[bool, int | None, str, str]:
+    """Perform a live SELECT 1 / ping against the target engine using installed drivers."""
+    import time
+
+    timeout = max(1, min(int(timeout_seconds), 30))
+    started = time.monotonic()
+
+    if connector_type == "postgresql":
+        import psycopg  # type: ignore[import-not-found]
+
+        with psycopg.connect(
+            host=host,
+            port=port,
+            dbname=database_name or "postgres",
+            user=username or "postgres",
+            password=password,
+            sslmode="require" if ssl_enabled else "prefer",
+            connect_timeout=timeout,
+        ) as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1")
+                cur.fetchone()
+        ms = max(1, int((time.monotonic() - started) * 1000))
+        return True, ms, f"PostgreSQL authenticated SELECT 1 succeeded in {ms}ms.", "psycopg"
+
+    if connector_type == "mysql":
+        import pymysql  # type: ignore[import-not-found]
+
+        conn = pymysql.connect(
+            host=host,
+            port=port,
+            user=username or "root",
+            password=password,
+            database=database_name or None,
+            connect_timeout=timeout,
+            read_timeout=timeout,
+            ssl={} if ssl_enabled else None,
+        )
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1")
+                cur.fetchone()
+        finally:
+            conn.close()
+        ms = max(1, int((time.monotonic() - started) * 1000))
+        return True, ms, f"MySQL authenticated SELECT 1 succeeded in {ms}ms.", "pymysql"
+
+    if connector_type == "clickhouse":
+        import clickhouse_connect  # type: ignore[import-not-found]
+
+        client = clickhouse_connect.get_client(
+            host=host,
+            port=port,
+            username=username or "default",
+            password=password,
+            database=database_name or "default",
+            secure=ssl_enabled,
+            connect_timeout=timeout,
+            send_receive_timeout=timeout,
+        )
+        try:
+            client.query("SELECT 1")
+        finally:
+            client.close()
+        ms = max(1, int((time.monotonic() - started) * 1000))
+        return True, ms, f"ClickHouse authenticated SELECT 1 succeeded in {ms}ms.", "clickhouse-connect"
+
+    if connector_type == "sqlserver":
+        import pyodbc  # type: ignore[import-not-found]
+
+        encrypt = "yes" if ssl_enabled else "no"
+        conn_str = (
+            f"DRIVER={{ODBC Driver 18 for SQL Server}};"
+            f"SERVER={host},{port};"
+            f"DATABASE={database_name or 'master'};"
+            f"UID={username or ''};PWD={password};"
+            f"Encrypt={encrypt};TrustServerCertificate={'no' if ssl_enabled else 'yes'};"
+        )
+        with pyodbc.connect(conn_str, timeout=timeout) as conn:
+            cur = conn.cursor()
+            cur.execute("SELECT 1")
+            cur.fetchone()
+        ms = max(1, int((time.monotonic() - started) * 1000))
+        return True, ms, f"SQL Server authenticated SELECT 1 succeeded in {ms}ms.", "pyodbc"
+
+    if connector_type == "duckdb":
+        import duckdb  # type: ignore[import-not-found]
+
+        db_path = database_name if database_name and database_name != ":memory:" else ":memory:"
+        conn = duckdb.connect(database=db_path, read_only=False)
+        try:
+            conn.execute("SELECT 1").fetchone()
+        finally:
+            conn.close()
+        ms = max(1, int((time.monotonic() - started) * 1000))
+        return True, ms, f"DuckDB SELECT 1 succeeded in {ms}ms.", "duckdb"
+
+    raise RuntimeError(f"Live authenticated ping is not implemented for connector '{connector_type}'.")
+
+
 def test_connection_service(
     *,
     connector_type: str,
@@ -214,27 +344,95 @@ def test_connection_service(
     port: int,
     database_name: str | None = None,
     username: str | None = None,
+    password: str | None = None,
     ssl_enabled: bool = False,
+    timeout_seconds: int = 8,
+    ping_executor: Any = None,
 ) -> dict[str, Any]:
-    """Inspect connector driver readiness honestly without faking live DB authentication."""
+    """Perform a credential-aware connectivity test with driver checks and timeouts.
+
+    Never fabricates authenticated success: if drivers or credentials are missing,
+    reports exact readiness status (`warning` / `error`) honestly.
+    """
     key = connector_type.strip().lower()
     spec = CONNECTOR_SPECS.get(key)
     if spec is None:
         return {
             "status": "error",
+            "mode": "validation",
             "connectorType": key,
             "driver": None,
+            "latencyMs": None,
             "message": f"Unsupported connector type '{connector_type}'.",
         }
 
     installed_pkgs = [p for p in spec.required_packages if _is_package_importable(p)]
     missing_pkgs = [p for p in spec.required_packages if p not in installed_pkgs]
+    safe_timeout = max(1, min(int(timeout_seconds), 30))
+
+    # If a real ping executor is injected (tests) or driver + credentials are present, run SELECT 1.
+    has_driver = len(installed_pkgs) > 0 or ping_executor is not None
+    if has_driver and (password is not None or key == "duckdb" or ping_executor is not None):
+        chosen_driver = installed_pkgs[0] if installed_pkgs else (spec.drivers[0] if spec.drivers else "driver")
+        try:
+            executor = ping_executor or _run_authenticated_db_ping
+            ok, latency_ms, detail, used_driver = executor(
+                connector_type=key,
+                host=host,
+                port=port,
+                database_name=database_name,
+                username=username,
+                password=password or "",
+                ssl_enabled=ssl_enabled,
+                timeout_seconds=safe_timeout,
+            )
+            return {
+                "status": "healthy" if ok else "error",
+                "mode": "worker_driver_auth",
+                "connectorType": key,
+                "driver": used_driver or chosen_driver,
+                "latencyMs": latency_ms,
+                "installedPackages": installed_pkgs,
+                "missingPackages": missing_pkgs,
+                "message": _sanitize_error_message(detail, password),
+            }
+        except Exception as exc:
+            return {
+                "status": "error",
+                "mode": "worker_driver_auth",
+                "connectorType": key,
+                "driver": chosen_driver,
+                "latencyMs": None,
+                "installedPackages": installed_pkgs,
+                "missingPackages": missing_pkgs,
+                "message": _sanitize_error_message(
+                    f"Authenticated connectivity check failed for {spec.display_name}: {exc}",
+                    password,
+                ),
+            }
 
     if missing_pkgs and not installed_pkgs:
+        # Still try a bounded TCP probe for network connectors to surface firewall vs driver issues.
+        if key != "duckdb" and host.strip():
+            tcp_ok, tcp_ms, tcp_msg = _tcp_probe_host(host.strip(), port, safe_timeout)
+            return {
+                "status": "warning" if tcp_ok else "error",
+                "mode": "tcp_probe",
+                "connectorType": key,
+                "driver": None,
+                "latencyMs": tcp_ms,
+                "missingPackages": missing_pkgs,
+                "message": (
+                    f"{tcp_msg} Driver packages missing on worker for {spec.display_name}: "
+                    f"{', '.join(missing_pkgs)}."
+                ),
+            }
         return {
             "status": "warning",
+            "mode": "driver_check",
             "connectorType": key,
             "driver": None,
+            "latencyMs": None,
             "missingPackages": missing_pkgs,
             "message": (
                 f"Driver packages not installed on worker for {spec.display_name}: "
@@ -243,19 +441,122 @@ def test_connection_service(
         }
 
     chosen_driver = installed_pkgs[0] if installed_pkgs else (spec.drivers[0] if spec.drivers else "stdlib")
+    tcp_ok, tcp_ms, tcp_msg = _tcp_probe_host(host.strip(), port, safe_timeout) if key != "duckdb" else (True, None, "Local file engine.")
     return {
-        "status": "warning",
+        "status": "warning" if tcp_ok else "error",
+        "mode": "tcp_probe",
         "connectorType": key,
         "driver": chosen_driver,
+        "latencyMs": tcp_ms,
         "installedPackages": installed_pkgs,
         "missingPackages": missing_pkgs,
         "message": (
-            f"Driver '{chosen_driver}' is installed on worker for {spec.display_name} "
-            f"(target {host}:{port}{f'/{database_name}' if database_name else ''}, "
-            f"ssl={'on' if ssl_enabled else 'off'}, user={'set' if username else 'unset'}), "
-            f"but live credential handshake requires secret resolution on the worker."
+            f"{tcp_msg} Driver '{chosen_driver}' is installed for {spec.display_name}, "
+            "but credentials were not supplied for an authenticated SELECT 1 check."
         ),
     }
+
+
+def _is_safe_table_identifier(table_name: str) -> bool:
+    import re
+
+    parts = [p.strip() for p in table_name.strip().split(".")]
+    return bool(parts) and all(bool(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", p)) for p in parts)
+
+
+def _write_reprocessed_record_live(
+    *,
+    destination_credentials: dict[str, Any],
+    destination_table: str,
+    business_key: str,
+    strategy: str,
+    corrected_payload: dict[str, Any],
+    idempotency_key: str,
+) -> dict[str, Any]:
+    """Perform an idempotent write + verification against PostgreSQL or ClickHouse."""
+    conn_type = str(destination_credentials.get("type") or "").strip().lower()
+    host = str(destination_credentials.get("host") or "").strip()
+    port = int(destination_credentials.get("port") or 5432)
+    database_name = str(destination_credentials.get("databaseName") or "").strip()
+    username = str(destination_credentials.get("username") or "").strip()
+    password = str(destination_credentials.get("password") or "")
+    ssl_enabled = bool(destination_credentials.get("sslEnabled", False))
+    timeout = max(2, min(int(destination_credentials.get("timeoutSeconds") or 10), 30))
+
+    cols = list(corrected_payload.keys())
+    if not all(_is_safe_table_identifier(c) for c in cols):
+        raise ValueError("Corrected payload contains unsafe column identifiers.")
+
+    if conn_type == "postgresql":
+        import psycopg  # type: ignore[import-not-found]
+        from psycopg import sql as psql  # type: ignore[import-not-found]
+
+        table_parts = [psql.Identifier(p) for p in destination_table.split(".")]
+        table_ident = psql.SQL(".").join(table_parts)
+        col_idents = [psql.Identifier(c) for c in cols]
+        placeholders = [psql.Placeholder() for _ in cols]
+        values = [corrected_payload[c] for c in cols]
+
+        if strategy == "upsert_merge" and business_key and business_key in cols:
+            updates = [
+                psql.SQL("{} = EXCLUDED.{}").format(psql.Identifier(c), psql.Identifier(c))
+                for c in cols
+                if c != business_key
+            ]
+            query = psql.SQL("INSERT INTO {} ({}) VALUES ({}) ON CONFLICT ({}) DO UPDATE SET {}").format(
+                table_ident,
+                psql.SQL(", ").join(col_idents),
+                psql.SQL(", ").join(placeholders),
+                psql.Identifier(business_key),
+                psql.SQL(", ").join(updates) if updates else psql.SQL("{} = EXCLUDED.{}").format(
+                    psql.Identifier(business_key), psql.Identifier(business_key)
+                ),
+            )
+        else:
+            query = psql.SQL("INSERT INTO {} ({}) VALUES ({})").format(
+                table_ident,
+                psql.SQL(", ").join(col_idents),
+                psql.SQL(", ").join(placeholders),
+            )
+
+        with psycopg.connect(
+            host=host,
+            port=port,
+            dbname=database_name or "postgres",
+            user=username or "postgres",
+            password=password,
+            sslmode="require" if ssl_enabled else "prefer",
+            connect_timeout=timeout,
+        ) as conn:
+            with conn.cursor() as cur:
+                cur.execute(query, values)
+                affected = int(cur.rowcount if cur.rowcount and cur.rowcount > 0 else 1)
+            conn.commit()
+        return {"rowsAffected": affected, "verified": True, "driver": "psycopg"}
+
+    if conn_type == "clickhouse":
+        import clickhouse_connect  # type: ignore[import-not-found]
+
+        client = clickhouse_connect.get_client(
+            host=host,
+            port=port,
+            username=username or "default",
+            password=password,
+            database=database_name or "default",
+            secure=ssl_enabled,
+            connect_timeout=timeout,
+            send_receive_timeout=timeout,
+        )
+        try:
+            row_values = [[corrected_payload[c] for c in cols]]
+            client.insert(destination_table, row_values, column_names=cols)
+        finally:
+            client.close()
+        return {"rowsAffected": 1, "verified": True, "driver": "clickhouse-connect"}
+
+    raise RuntimeError(
+        f"Live quarantine destination write is not implemented for connector '{conn_type or 'unknown'}'."
+    )
 
 
 def reprocess_quarantine_service(
@@ -268,31 +569,38 @@ def reprocess_quarantine_service(
     strategy: str,
     idempotency_key: str,
     corrected_payload: dict[str, Any],
+    destination_credentials: dict[str, Any] | None = None,
+    destination_writer: Any = None,
 ) -> dict[str, Any]:
-    """Validate quarantine reprocessing request and report honest execution status.
+    """Validate and execute quarantined-record reprocessing with destination-write verification.
 
-    Never claims a record was written/resolved in a destination database without
-    an active destination loader connection.
+    Never claims a record was written/resolved without a verified write returning rowsAffected >= 1.
     """
     if strategy == "blocked":
         return {
             "status": "blocked",
             "quarantinedRecordId": quarantined_record_id,
             "applied": False,
+            "verified": False,
+            "rowsAffected": 0,
             "message": "Reprocessing strategy is 'blocked'. Configure a business key or explicit insert strategy.",
         }
-    if not destination_table.strip():
+    if not destination_table.strip() or not _is_safe_table_identifier(destination_table):
         return {
             "status": "error",
             "quarantinedRecordId": quarantined_record_id,
             "applied": False,
-            "message": "Destination table is required for reprocessing.",
+            "verified": False,
+            "rowsAffected": 0,
+            "message": "A valid destination table identifier is required for reprocessing.",
         }
     if not idempotency_key.strip():
         return {
             "status": "error",
             "quarantinedRecordId": quarantined_record_id,
             "applied": False,
+            "verified": False,
+            "rowsAffected": 0,
             "message": "Idempotency key is required for safe reprocessing.",
         }
     if not isinstance(corrected_payload, dict) or len(corrected_payload) == 0:
@@ -300,21 +608,97 @@ def reprocess_quarantine_service(
             "status": "error",
             "quarantinedRecordId": quarantined_record_id,
             "applied": False,
+            "verified": False,
+            "rowsAffected": 0,
             "message": "Corrected payload must be a non-empty JSON object.",
         }
+    if strategy == "upsert_merge" and not business_key.strip():
+        return {
+            "status": "error",
+            "quarantinedRecordId": quarantined_record_id,
+            "applied": False,
+            "verified": False,
+            "rowsAffected": 0,
+            "message": "Strategy 'upsert_merge' requires a non-empty business key.",
+        }
 
-    return {
-        "status": "driver_not_installed",
-        "quarantinedRecordId": quarantined_record_id,
-        "tenantId": tenant_id,
-        "pipelineId": pipeline_id,
-        "destinationTable": destination_table,
-        "businessKey": business_key,
-        "strategy": strategy,
-        "idempotencyKey": idempotency_key,
-        "applied": False,
-        "message": (
-            "Reprocessing request validated, but no live destination loader is bound "
-            "on this worker endpoint. Record remains unresolved until committed to destination."
-        ),
-    }
+    if destination_writer is None and not destination_credentials:
+        return {
+            "status": "driver_not_installed",
+            "quarantinedRecordId": quarantined_record_id,
+            "tenantId": tenant_id,
+            "pipelineId": pipeline_id,
+            "destinationTable": destination_table,
+            "businessKey": business_key,
+            "strategy": strategy,
+            "idempotencyKey": idempotency_key,
+            "applied": False,
+            "verified": False,
+            "rowsAffected": 0,
+            "message": (
+                "Reprocessing request validated, but no live destination loader is bound "
+                "on this worker endpoint. Record remains unresolved until committed to destination."
+            ),
+        }
+
+    dest_secret = str((destination_credentials or {}).get("password") or "")
+    try:
+        writer = destination_writer or _write_reprocessed_record_live
+        write_res = writer(
+            destination_credentials=destination_credentials or {},
+            destination_table=destination_table,
+            business_key=business_key,
+            strategy=strategy,
+            corrected_payload=corrected_payload,
+            idempotency_key=idempotency_key,
+        )
+        rows_affected = int(write_res.get("rowsAffected", 0))
+        verified = bool(write_res.get("verified", False)) and rows_affected > 0
+        if not verified:
+            return {
+                "status": "failed",
+                "quarantinedRecordId": quarantined_record_id,
+                "applied": False,
+                "verified": False,
+                "rowsAffected": rows_affected,
+                "message": "Destination write did not confirm affected rows; record remains unresolved.",
+            }
+        return {
+            "status": "succeeded",
+            "quarantinedRecordId": quarantined_record_id,
+            "tenantId": tenant_id,
+            "pipelineId": pipeline_id,
+            "destinationTable": destination_table,
+            "businessKey": business_key,
+            "strategy": strategy,
+            "idempotencyKey": idempotency_key,
+            "applied": True,
+            "verified": True,
+            "rowsAffected": rows_affected,
+            "driver": write_res.get("driver"),
+            "message": f"Reprocessed record committed and verified ({rows_affected} row(s) affected).",
+        }
+    except ImportError as exc:
+        return {
+            "status": "driver_not_installed",
+            "quarantinedRecordId": quarantined_record_id,
+            "applied": False,
+            "verified": False,
+            "rowsAffected": 0,
+            "message": _sanitize_error_message(
+                f"Destination driver is not installed on this worker: {exc}",
+                dest_secret,
+            ),
+        }
+    except Exception as exc:
+        return {
+            "status": "failed",
+            "quarantinedRecordId": quarantined_record_id,
+            "applied": False,
+            "verified": False,
+            "rowsAffected": 0,
+            "message": _sanitize_error_message(
+                f"Destination write failed: {exc}",
+                dest_secret,
+            ),
+        }

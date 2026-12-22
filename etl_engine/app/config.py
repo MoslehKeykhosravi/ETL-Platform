@@ -25,10 +25,19 @@ class EngineSettings:
     control_plane_log_url: str | None
     worker_api_token: str | None
     env: str = "development"
+    control_plane_url: str | None = None
+    queue_consumer_enabled: bool = False
+    queue_poll_interval_seconds: float = 2.0
+    queue_lease_seconds: int = 300
+    credential_envelope_key: str | None = None
 
     @classmethod
     def from_env(cls) -> "EngineSettings":
         storage_root = os.getenv("PARQUET_STORAGE_ROOT", "/data").strip() or "/data"
+        raw_enabled = os.getenv("ETL_QUEUE_CONSUMER_ENABLED", "").strip().lower()
+        control_plane_url = (
+            os.getenv("ETL_CONTROL_PLANE_URL") or os.getenv("APP_URL") or ""
+        ).strip() or None
         return cls(
             worker_id=os.getenv("ETL_WORKER_ID", "python-worker-01").strip() or "python-worker-01",
             parquet_storage_root=storage_root,
@@ -47,4 +56,9 @@ class EngineSettings:
             control_plane_log_url=os.getenv("CONTROL_PLANE_LOG_URL") or None,
             worker_api_token=os.getenv("ETL_WORKER_API_TOKEN") or None,
             env=(os.getenv("ETL_ENV", "development").strip().lower() or "development"),
+            control_plane_url=control_plane_url,
+            queue_consumer_enabled=raw_enabled in ("1", "true", "yes"),
+            queue_poll_interval_seconds=float(os.getenv("ETL_QUEUE_POLL_INTERVAL_SECONDS", "2.0")),
+            queue_lease_seconds=int(os.getenv("ETL_QUEUE_LEASE_SECONDS", "300")),
+            credential_envelope_key=os.getenv("CREDENTIAL_ENVELOPE_KEY") or None,
         )

@@ -1,10 +1,13 @@
 import { reconcileAirflowDags } from '@legacy/shared/lib/phase4-ops';
 import { fetchAirflowDags } from '@/server/infrastructure/airflow-client';
-import { saveAirflowSyncState } from '@/server/modules/governance/store';
+import {
+  resolveOpsTenantKeyId,
+  saveAirflowSyncStateScoped,
+} from '@/server/modules/governance/tenant-ops-state';
 import { writeAuditLog } from '@/server/modules/monitoring/repository';
 import { listPipelinesScoped } from '@/server/modules/pipelines/repository';
 import { assertPermission, assertTenantScope, requireActor } from '@/server/security/auth-service';
-import { handleRouteError, jsonOk } from '@/server/security/http';
+import { handleRouteError, jsonOk, parseOptionalTenantIdParam } from '@/server/security/http';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -13,7 +16,9 @@ export async function POST(request: Request) {
   try {
     const actor = await requireActor(request);
     assertPermission(actor, 'execution:trigger');
-    const scope = assertTenantScope(actor);
+    const tenantId = parseOptionalTenantIdParam(request);
+    const scope = assertTenantScope(actor, tenantId);
+    const opsTenantId = resolveOpsTenantKeyId(scope, tenantId);
 
     const [pipelineRows, remote] = await Promise.all([
       listPipelinesScoped(scope),
@@ -30,6 +35,7 @@ export async function POST(request: Request) {
     );
     const status = !remote.configured ? 'not_configured' : remote.ok ? 'ok' : 'error';
     const state = {
+      tenantId: opsTenantId,
       lastSyncedAt: new Date().toISOString(),
       status: !remote.configured
         ? ('not_configured' as const)
@@ -44,12 +50,13 @@ export async function POST(request: Request) {
       pausedCount: rows.filter((r) => r.syncStatus === 'paused_in_airflow').length,
     };
 
-    await saveAirflowSyncState(state, actor.email);
+    await saveAirflowSyncStateScoped(state, actor.email);
     await writeAuditLog({
+      tenantId: opsTenantId ?? undefined,
       actorEmail: actor.email,
       action: 'AIRFLOW_SYNC_EXECUTED',
       resourceType: 'airflow',
-      resourceId: 'dag-registry',
+      resourceId: opsTenantId !== null ? `tenant:${opsTenantId}` : 'platform-dag-registry',
       summary: `Airflow sync (${state.status}): ${remote.message}`,
     });
 

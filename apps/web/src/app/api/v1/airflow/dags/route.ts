@@ -1,6 +1,6 @@
 import { reconcileAirflowDags } from '@legacy/shared/lib/phase4-ops';
 import { fetchAirflowDags } from '@/server/infrastructure/airflow-client';
-import { getAirflowSyncState } from '@/server/modules/governance/store';
+import { getAirflowSyncStateScoped } from '@/server/modules/governance/tenant-ops-state';
 import { listPipelinesScoped } from '@/server/modules/pipelines/repository';
 import { assertPermission, assertTenantScope, requireActor } from '@/server/security/auth-service';
 import { handleRouteError, jsonOk, parseOptionalTenantIdParam } from '@/server/security/http';
@@ -18,7 +18,7 @@ export async function GET(request: Request) {
     const [pipelineRows, remote, syncState] = await Promise.all([
       listPipelinesScoped(scope),
       fetchAirflowDags(),
-      getAirflowSyncState(),
+      getAirflowSyncStateScoped(scope, tenantId),
     ]);
     const rows = reconcileAirflowDags(
       pipelineRows.map((p) => ({

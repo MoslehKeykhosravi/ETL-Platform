@@ -2,7 +2,11 @@ import type { RemoteAirflowDag } from '../../shared/lib/phase4-ops.ts';
 import type { ServiceHealthItem } from '../../shared/types/platform.ts';
 
 function getAirflowConfig() {
-  const url = process.env['AIRFLOW_API_URL']?.trim();
+  const url = (
+    process.env['AIRFLOW_API_URL'] ??
+    process.env['AIRFLOW_BASE_URL'] ??
+    process.env['AIRFLOW_URL']
+  )?.trim();
   const token = process.env['AIRFLOW_API_TOKEN']?.trim();
   const user = process.env['AIRFLOW_API_USER']?.trim();
   const password = process.env['AIRFLOW_API_PASSWORD']?.trim();

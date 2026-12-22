@@ -1,3 +1,9 @@
+/**
+ * @deprecated All Next.js API routes now use tenant-scoped repositories:
+ * - `tenant-repo.ts` (alerts, contracts, CDC, GitOps, promotions)
+ * - `tenant-ops-state.ts` (Airflow sync state, schema-drift poll state)
+ * Retained solely for backwards reference during legacy retirement.
+ */
 import crypto from 'node:crypto';
 import { eq } from 'drizzle-orm';
 import { getDb, platformSettings, schemaChanges } from '@/server/database';
@@ -324,7 +330,7 @@ export async function createCdcStream(
   },
   actorEmail: string,
 ): Promise<CdcStreamDTO> {
-  const workerConfigured = Boolean((process.env['ETL_WORKER_URL'] ?? process.env['ETL_WORKER_API_URL'])?.trim());
+  const workerConfigured = Boolean((process.env['ETL_WORKER_API_URL'] ?? process.env['ETL_WORKER_URL'])?.trim());
   const now = new Date().toISOString();
   const stream: CdcStreamDTO = {
     id: `cdc_${crypto.randomBytes(6).toString('hex')}`,

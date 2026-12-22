@@ -161,6 +161,8 @@ class ExecutionSubmitV2Request(ExecutionSubmitRequest):
     limits: Optional[WorkerLimits] = None
     callbackUrl: Optional[str] = None
     traceId: Optional[str] = None
+    sourceCredentialEnvelope: Optional[dict[str, Any]] = None
+    destinationCredentialEnvelope: Optional[dict[str, Any]] = None
 
 
 class DagPlanRequest(BaseModel):
@@ -195,6 +197,9 @@ class ConnectionTestV2Request(BaseModel):
     databaseName: Optional[str] = None
     username: Optional[str] = None
     sslEnabled: bool = False
+    timeoutSeconds: int = Field(default=8, ge=1, le=30)
+    tenantId: Optional[int] = Field(default=None, gt=0)
+    credentialEnvelope: Optional[dict[str, Any]] = None
 
 
 class QuarantineReprocessV2Request(BaseModel):
@@ -206,3 +211,4 @@ class QuarantineReprocessV2Request(BaseModel):
     strategy: Literal["insert", "upsert_merge", "blocked"] = "blocked"
     idempotencyKey: str = Field(..., min_length=1, max_length=255)
     correctedPayload: dict[str, Any] = Field(default_factory=dict)
+    destinationCredentialEnvelope: Optional[dict[str, Any]] = None

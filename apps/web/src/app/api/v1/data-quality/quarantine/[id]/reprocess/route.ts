@@ -1,11 +1,13 @@
 import crypto from 'node:crypto';
 import { z } from 'zod';
 import { dispatchQuarantineReprocessToWorker } from '@/server/infrastructure/worker-client';
+import { buildConnectionCredentialEnvelope } from '@/server/modules/connections/credential-resolver';
 import {
   getQuarantinedRecordScoped,
   recordQuarantineReprocessingAttempt,
 } from '@/server/modules/enterprise/repository';
 import { writeAuditLog } from '@/server/modules/monitoring/repository';
+import { getPipelineByIdScoped } from '@/server/modules/pipelines/repository';
 import { assertPermission, assertTenantScope, requireActor } from '@/server/security/auth-service';
 import { handleRouteError, jsonOk, parseJsonBody, parsePositiveIntId } from '@/server/security/http';
 import { BadRequestError, NotFoundError } from '@/server/security/rbac';
@@ -36,6 +38,24 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
     const idempotencyKey =
       input.idempotencyKey ?? `reproc-${record.id}-${crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex').slice(0, 12)}`;
 
+    // Resolve pipeline's destination connection into a short-lived scoped envelope (never logged or persisted).
+    let destinationCredentialEnvelope = null;
+    const pipeline = await getPipelineByIdScoped(record.pipelineId, scope);
+    if (pipeline?.destinationConnectionId) {
+      try {
+        const resolved = await buildConnectionCredentialEnvelope({
+          connectionId: pipeline.destinationConnectionId,
+          tenantId: record.tenantId,
+          purpose: 'quarantine_reprocess',
+          subject: `quarantine:${record.id}`,
+          ttlSeconds: 120,
+        });
+        destinationCredentialEnvelope = resolved.envelope;
+      } catch {
+        destinationCredentialEnvelope = null;
+      }
+    }
+
     const workerOutcome = await dispatchQuarantineReprocessToWorker({
       quarantinedRecordId: record.id,
       tenantId: record.tenantId,
@@ -45,15 +65,19 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
       strategy: input.strategy,
       idempotencyKey,
       correctedPayload: payload,
+      destinationCredentialEnvelope,
     });
 
-    // Never falsely mark a quarantined record resolved unless the worker executes the write.
+    // Only marks resolved/succeeded when worker confirms applied=true, verified=true, rowsAffected>=1.
     const saved = await recordQuarantineReprocessingAttempt({
       recordId: record.id,
       tenantId: record.tenantId,
       strategy: input.strategy,
       idempotencyKey,
       status: workerOutcome.status,
+      applied: workerOutcome.applied,
+      verified: workerOutcome.verified,
+      rowsAffected: workerOutcome.rowsAffected,
       message: workerOutcome.detail,
       actorEmail: actor.email,
     });
@@ -64,11 +88,14 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
       action: 'quarantine.reprocess_requested',
       resourceType: 'quarantined_record',
       resourceId: String(record.id),
-      summary: `Reprocessing status=${workerOutcome.status} for quarantined record #${record.id}.`,
+      summary: `Reprocessing status=${workerOutcome.status} (verified=${workerOutcome.verified}, rows=${workerOutcome.rowsAffected}) for quarantined record #${record.id}.`,
     });
 
     return jsonOk({
       workerStatus: workerOutcome.status,
+      applied: workerOutcome.applied,
+      verified: workerOutcome.verified,
+      rowsAffected: workerOutcome.rowsAffected,
       detail: workerOutcome.detail,
       ...saved,
     });

@@ -108,8 +108,11 @@ class TestWorkerV2Services(unittest.TestCase):
             connector_type="sqlserver",
             host="db.example.com",
             port=1433,
+            timeout_seconds=1,
         )
-        self.assertEqual(diag["status"], "warning")
+        self.assertIn(diag["status"], ("warning", "error"))
+        self.assertEqual(diag["mode"], "tcp_probe")
+        self.assertTrue(len(diag.get("missingPackages", [])) > 0)
 
         blocked = reprocess_quarantine_service(
             quarantined_record_id=1,

@@ -34,9 +34,9 @@ export function buildHealthReport(): HealthReport {
       plane: 'Data Plane',
       status: env.workerConfigured ? 'connected' : 'not_configured',
       detail: env.workerConfigured
-        ? 'External FastAPI worker URL configured.'
-        : 'ETL_WORKER_API_URL not set; Python /etl_engine runs independently.',
-      configuredVia: 'ETL_WORKER_API_URL',
+        ? `External FastAPI worker URL configured via ${env.workerEnvVar}.`
+        : 'ETL_WORKER_API_URL (alias: ETL_WORKER_URL) not set; Python /etl_engine runs independently.',
+      configuredVia: 'ETL_WORKER_API_URL (alias: ETL_WORKER_URL)',
     },
     {
       id: 'clickhouse',
@@ -54,9 +54,9 @@ export function buildHealthReport(): HealthReport {
       plane: 'Orchestration',
       status: env.airflowConfigured ? 'connected' : 'not_configured',
       detail: env.airflowConfigured
-        ? 'Airflow REST API base URL configured.'
-        : 'AIRFLOW_API_URL not configured.',
-      configuredVia: 'AIRFLOW_API_URL',
+        ? `Airflow REST API base URL configured via ${env.airflowEnvVar}.`
+        : 'AIRFLOW_API_URL (alias: AIRFLOW_BASE_URL) not configured.',
+      configuredVia: 'AIRFLOW_API_URL (alias: AIRFLOW_BASE_URL)',
     },
     {
       id: 'redis',

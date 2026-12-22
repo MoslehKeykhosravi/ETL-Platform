@@ -422,18 +422,36 @@ export async function recordQuarantineReprocessingAttempt(params: {
   tenantId: number;
   strategy: 'insert' | 'upsert_merge' | 'blocked';
   idempotencyKey: string;
-  status: 'accepted' | 'worker_not_configured' | 'misconfigured_missing_token' | 'failed';
+  status:
+    | 'succeeded'
+    | 'accepted'
+    | 'blocked'
+    | 'driver_not_installed'
+    | 'worker_not_configured'
+    | 'misconfigured_missing_token'
+    | 'failed';
+  rowsAffected?: number;
+  applied?: boolean;
+  verified?: boolean;
   message: string;
   actorEmail: string;
 }) {
   const db = getDb();
-  const nextRecordStatus =
-    params.status === 'accepted'
+  const isVerifiedSuccess =
+    params.status === 'succeeded' && params.applied === true && params.verified === true;
+  const nextRecordStatus = isVerifiedSuccess
+    ? 'resolved'
+    : params.status === 'accepted'
       ? 'reprocessing'
       : params.status === 'failed'
         ? 'failed_again'
         : 'ready_for_reprocessing';
-  const historyStatus = params.status === 'accepted' ? 'pending' : 'failed';
+  const historyStatus = isVerifiedSuccess
+    ? 'succeeded'
+    : params.status === 'accepted'
+      ? 'pending'
+      : 'failed';
+  const rowsAffected = isVerifiedSuccess ? Math.max(1, params.rowsAffected ?? 1) : 0;
 
   return db.transaction(async (tx) => {
     const [history] = await tx
@@ -444,7 +462,7 @@ export async function recordQuarantineReprocessingAttempt(params: {
         strategy: params.strategy,
         idempotencyKey: params.idempotencyKey,
         status: historyStatus,
-        rowsAffected: 0,
+        rowsAffected,
         message: params.message,
         actorEmail: params.actorEmail,
       })
@@ -453,7 +471,10 @@ export async function recordQuarantineReprocessingAttempt(params: {
 
     const [updated] = await tx
       .update(quarantinedRecords)
-      .set({ status: nextRecordStatus, updatedAt: new Date() })
+      .set({
+        status: nextRecordStatus,
+        updatedAt: new Date(),
+      })
       .where(eq(quarantinedRecords.id, params.recordId))
       .returning();
 

@@ -12,6 +12,7 @@ import {
 import {
   dispatchCancelToWorker,
   dispatchExecutionToWorker,
+  resolveWorkerApiUrl,
   type WorkerDagSnapshotPayload,
   type WorkerLimitsPayload,
 } from '@/server/infrastructure/worker-client';
@@ -204,15 +205,14 @@ export async function queueExecutionRecord(params: {
       await markJobClaimedByPush(executionCode, dispatch.workerId ?? 'http-push-worker');
     }
   } else {
+    const workerUrl = resolveWorkerApiUrl();
     dispatch = {
       dispatched: false,
-      dispatchStatus: process.env['ETL_WORKER_API_URL']?.trim()
-        ? 'queued_for_worker'
-        : 'worker_not_configured',
+      dispatchStatus: workerUrl ? 'queued_for_worker' : 'worker_not_configured',
       workerId: null,
-      detail: process.env['ETL_WORKER_API_URL']?.trim()
+      detail: workerUrl
         ? 'Enqueued in PostgreSQL durable queue (pull mode). Worker will claim via FOR UPDATE SKIP LOCKED.'
-        : 'Enqueued in PostgreSQL durable queue; ETL_WORKER_API_URL is unset.',
+        : 'Enqueued in PostgreSQL durable queue; ETL_WORKER_API_URL (alias: ETL_WORKER_URL) is unset.',
     };
   }
 
@@ -393,15 +393,14 @@ export async function retryExecutionRecord(params: {
       await markJobClaimedByPush(executionCode, dispatch.workerId ?? 'http-push-worker');
     }
   } else {
+    const workerUrl = resolveWorkerApiUrl();
     dispatch = {
       dispatched: false,
-      dispatchStatus: process.env['ETL_WORKER_API_URL']?.trim()
-        ? 'queued_for_worker'
-        : 'worker_not_configured',
+      dispatchStatus: workerUrl ? 'queued_for_worker' : 'worker_not_configured',
       workerId: null,
-      detail: process.env['ETL_WORKER_API_URL']?.trim()
+      detail: workerUrl
         ? 'Retry enqueued in PostgreSQL durable queue (pull mode). Worker will claim via FOR UPDATE SKIP LOCKED.'
-        : 'Retry enqueued in PostgreSQL durable queue; ETL_WORKER_API_URL is unset.',
+        : 'Retry enqueued in PostgreSQL durable queue; ETL_WORKER_API_URL (alias: ETL_WORKER_URL) is unset.',
     };
   }
 

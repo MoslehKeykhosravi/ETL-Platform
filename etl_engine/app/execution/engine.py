@@ -17,11 +17,14 @@ from ..exceptions import (
 )
 from ..extraction.strategies import build_extraction_plan, compute_adaptive_batch_size
 from ..quality.reconciliation import ReconciliationReport, can_commit_watermark, reconcile_counts
+from ..security_envelopes import redact_secrets
 from ..storage.parquet_store import ParquetBatchWriter, cleanup_execution_storage
 from ..transformation.polars_runner import TransformStep, apply_transforms, validate_transform_steps
 from .callback_client import emit_execution_event
 from .checkpoints import CheckpointStore, ExecutionCheckpoint, ExecutionLock, determine_resume_stage
+from .dag_executor import DagNode, execute_dag, parse_dag_dict
 from .retry import run_with_retry
+from .state_store import PersistentExecutionStateStore
 
 
 def _utc_now_iso() -> str:
@@ -61,6 +64,10 @@ class ExecutionSpec:
     callback_url: str | None = None
     callback_token: str | None = None
     trace_id: str | None = None
+    dag: dict[str, Any] | None = None
+    # In-memory only: never persisted to state store or emitted in logs/callbacks.
+    source_credentials: dict[str, Any] | None = None
+    destination_credentials: dict[str, Any] | None = None
 
 
 @dataclass
@@ -134,11 +141,122 @@ class ExecutionEngine:
         self._sleep_fn = sleep_fn
         self._require_pyarrow = require_pyarrow
         self._checkpoints = CheckpointStore(settings.checkpoint_dir)
+        self._state_store = PersistentExecutionStateStore(settings.checkpoint_dir)
         self._lock = threading.Lock()
         self._states: dict[str, ExecutionState] = {}
         self._specs: dict[str, ExecutionSpec] = {}
         self._logs: dict[str, list[StructuredLogEvent]] = {}
         self._cancel_flags: set[str] = set()
+        self._node_runner: Callable[[DagNode, dict[str, Any], ExecutionSpec], dict[str, Any]] | None = None
+
+    def set_dag_node_runner(
+        self,
+        runner: Callable[[DagNode, dict[str, Any], ExecutionSpec], dict[str, Any]] | None,
+    ) -> None:
+        self._node_runner = runner
+
+    def recover_interrupted_executions(self) -> list[str]:
+        """Recover orphaned active states left behind by a prior worker crash/restart."""
+        return self._state_store.recover_interrupted_states(self._settings.worker_id)
+
+    def _state_to_dict(self, state: ExecutionState) -> dict[str, Any]:
+        recon_dict = None
+        if state.reconciliation is not None:
+            recon_dict = {
+                "passed": state.reconciliation.passed,
+                "source_count": state.reconciliation.source_count,
+                "extracted_count": state.reconciliation.extracted_count,
+                "loaded_count": state.reconciliation.loaded_count,
+                "rejected_count": state.reconciliation.rejected_count,
+                "discrepancy": state.reconciliation.discrepancy,
+                "checksums_matched": state.reconciliation.checksums_matched,
+                "notes": list(state.reconciliation.notes),
+            }
+        return {
+            "execution_code": state.execution_code,
+            "worker_id": state.worker_id,
+            "status": state.status,
+            "stage": state.stage,
+            "retry_number": state.retry_number,
+            "rows_extracted": state.rows_extracted,
+            "rows_loaded": state.rows_loaded,
+            "rows_rejected": state.rows_rejected,
+            "watermark_before": state.watermark_before,
+            "watermark_after": state.watermark_after,
+            "error_code": state.error_code,
+            "error_message": state.error_message,
+            "metrics": dict(state.metrics),
+            "reconciliation": recon_dict,
+            "checkpoint_stages": list(state.checkpoint_stages),
+            "updated_at": state.updated_at,
+        }
+
+    def _state_from_dict(self, data: dict[str, Any]) -> ExecutionState:
+        recon_raw = data.get("reconciliation")
+        recon = None
+        if isinstance(recon_raw, dict):
+            recon = ReconciliationReport(
+                passed=bool(recon_raw.get("passed", False)),
+                source_count=int(recon_raw.get("source_count", 0)),
+                extracted_count=int(recon_raw.get("extracted_count", 0)),
+                loaded_count=int(recon_raw.get("loaded_count", 0)),
+                rejected_count=int(recon_raw.get("rejected_count", 0)),
+                discrepancy=int(recon_raw.get("discrepancy", 0)),
+                checksums_matched=bool(recon_raw.get("checksums_matched", True)),
+                notes=[str(n) for n in recon_raw.get("notes", [])],
+            )
+        return ExecutionState(
+            execution_code=str(data["execution_code"]),
+            worker_id=str(data.get("worker_id") or self._settings.worker_id),
+            status=str(data.get("status") or "failed"),
+            stage=str(data.get("stage") or "unknown"),
+            retry_number=int(data.get("retry_number", 0)),
+            rows_extracted=int(data.get("rows_extracted", 0)),
+            rows_loaded=int(data.get("rows_loaded", 0)),
+            rows_rejected=int(data.get("rows_rejected", 0)),
+            watermark_before=data.get("watermark_before"),
+            watermark_after=data.get("watermark_after"),
+            error_code=data.get("error_code"),
+            error_message=data.get("error_message"),
+            metrics=dict(data.get("metrics") or {}),
+            reconciliation=recon,
+            checkpoint_stages=[str(s) for s in data.get("checkpoint_stages", [])],
+            updated_at=str(data.get("updated_at") or _utc_now_iso()),
+        )
+
+    def _spec_to_safe_dict(self, spec: ExecutionSpec) -> dict[str, Any]:
+        return {
+            "execution_code": spec.execution_code,
+            "tenant_id": spec.tenant_id,
+            "pipeline_id": spec.pipeline_id,
+            "pipeline_version_number": spec.pipeline_version_number,
+            "extraction_strategy": spec.extraction_strategy,
+            "load_strategy": spec.load_strategy,
+            "source_table": spec.source_table,
+            "destination_table": spec.destination_table,
+            "source_connection_uri_env": spec.source_connection_uri_env,
+            "destination_connection_env_prefix": spec.destination_connection_env_prefix,
+            "watermark_column": spec.watermark_column,
+            "primary_key_column": spec.primary_key_column,
+            "partition_column": spec.partition_column,
+            "watermark_before": spec.watermark_before,
+            "watermark_end": spec.watermark_end,
+            "key_range_start": spec.key_range_start,
+            "key_range_end": spec.key_range_end,
+            "custom_query": spec.custom_query,
+            "batch_size": spec.batch_size,
+            "parallelism": spec.parallelism,
+            "window_start": spec.window_start,
+            "window_end": spec.window_end,
+            "overlap_minutes": spec.overlap_minutes,
+            "dry_run": spec.dry_run,
+            "resume_from_checkpoint": spec.resume_from_checkpoint,
+            "tolerance_rows": spec.tolerance_rows,
+            "cleanup_on_success": spec.cleanup_on_success,
+            "callback_url": spec.callback_url,
+            "trace_id": spec.trace_id,
+            "dag": spec.dag,
+        }
 
     def _emit_log(
         self,
@@ -152,6 +270,7 @@ class ExecutionEngine:
         duration_ms: int | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> None:
+        safe_meta = redact_secrets(metadata or {})
         event = StructuredLogEvent(
             timestamp=_utc_now_iso(),
             execution_code=execution_code,
@@ -161,11 +280,28 @@ class ExecutionEngine:
             batch_number=batch_number,
             rows_processed=rows_processed,
             duration_ms=duration_ms,
-            metadata=metadata or {},
+            metadata=safe_meta,
         )
         with self._lock:
             self._logs.setdefault(execution_code, []).append(event)
             spec = self._specs.get(execution_code)
+        try:
+            self._state_store.append_log(
+                execution_code,
+                {
+                    "timestamp": event.timestamp,
+                    "execution_code": event.execution_code,
+                    "level": event.level,
+                    "event_code": event.event_code,
+                    "message": event.message,
+                    "batch_number": event.batch_number,
+                    "rows_processed": event.rows_processed,
+                    "duration_ms": event.duration_ms,
+                    "metadata": safe_meta,
+                },
+            )
+        except Exception:
+            pass
         if spec and spec.callback_url:
             emit_execution_event(
                 spec.callback_url,
@@ -181,7 +317,7 @@ class ExecutionEngine:
                         "batchNumber": batch_number,
                         "rowsProcessed": rows_processed,
                         "durationMs": duration_ms,
-                        "metadata": metadata or {},
+                        "metadata": safe_meta,
                     },
                 },
                 trace_id=spec.trace_id,
@@ -192,6 +328,10 @@ class ExecutionEngine:
         with self._lock:
             self._states[state.execution_code] = state
             spec = self._specs.get(state.execution_code)
+        try:
+            self._state_store.save_state(state.execution_code, self._state_to_dict(state))
+        except Exception:
+            pass
         if spec and spec.callback_url:
             emit_execution_event(
                 spec.callback_url,
@@ -225,26 +365,344 @@ class ExecutionEngine:
                 state.status = "cancelling"
                 state.stage = "cancellation_requested"
                 state.updated_at = _utc_now_iso()
+        if state is None:
+            state = self.get_state(execution_code)
+        else:
+            try:
+                self._state_store.save_state(execution_code, self._state_to_dict(state))
+            except Exception:
+                pass
         self._emit_log(execution_code, "WARNING", "CANCEL_REQUESTED", "Cancellation flag recorded.")
         return state
 
     def get_state(self, execution_code: str) -> ExecutionState | None:
         with self._lock:
-            return self._states.get(execution_code)
+            cached = self._states.get(execution_code)
+            if cached is not None:
+                return cached
+        persisted = self._state_store.load_state(execution_code)
+        if persisted is None:
+            return None
+        state = self._state_from_dict(persisted)
+        with self._lock:
+            self._states[execution_code] = state
+        return state
 
     def get_spec(self, execution_code: str) -> ExecutionSpec | None:
         with self._lock:
-            return self._specs.get(execution_code)
+            cached = self._specs.get(execution_code)
+            if cached is not None:
+                return cached
+        persisted = self._state_store.load_spec(execution_code)
+        if persisted is None:
+            return None
+        spec = ExecutionSpec(
+            execution_code=str(persisted["execution_code"]),
+            tenant_id=int(persisted["tenant_id"]),
+            pipeline_id=int(persisted["pipeline_id"]),
+            pipeline_version_number=int(persisted.get("pipeline_version_number", 1)),
+            extraction_strategy=str(persisted.get("extraction_strategy", "full")),
+            load_strategy=str(persisted.get("load_strategy", "append")),
+            source_table=str(persisted.get("source_table", "")),
+            destination_table=str(persisted.get("destination_table", "")),
+            source_connection_uri_env=persisted.get("source_connection_uri_env"),
+            destination_connection_env_prefix=persisted.get("destination_connection_env_prefix"),
+            watermark_column=persisted.get("watermark_column"),
+            primary_key_column=persisted.get("primary_key_column"),
+            partition_column=persisted.get("partition_column"),
+            watermark_before=persisted.get("watermark_before"),
+            watermark_end=persisted.get("watermark_end"),
+            key_range_start=persisted.get("key_range_start"),
+            key_range_end=persisted.get("key_range_end"),
+            custom_query=persisted.get("custom_query"),
+            batch_size=int(persisted.get("batch_size", 50000)),
+            parallelism=int(persisted.get("parallelism", 2)),
+            window_start=persisted.get("window_start"),
+            window_end=persisted.get("window_end"),
+            overlap_minutes=int(persisted.get("overlap_minutes", 15)),
+            dry_run=bool(persisted.get("dry_run", False)),
+            resume_from_checkpoint=bool(persisted.get("resume_from_checkpoint", True)),
+            tolerance_rows=int(persisted.get("tolerance_rows", 0)),
+            cleanup_on_success=bool(persisted.get("cleanup_on_success", False)),
+            callback_url=persisted.get("callback_url"),
+            callback_token=self._settings.worker_api_token,
+            trace_id=persisted.get("trace_id"),
+            dag=persisted.get("dag") if isinstance(persisted.get("dag"), dict) else None,
+        )
+        with self._lock:
+            self._specs[execution_code] = spec
+        return spec
 
     def get_logs(self, execution_code: str) -> list[StructuredLogEvent]:
         with self._lock:
-            return list(self._logs.get(execution_code, []))
+            cached = self._logs.get(execution_code)
+            if cached:
+                return list(cached)
+        rows = self._state_store.load_logs(execution_code)
+        events = [
+            StructuredLogEvent(
+                timestamp=str(r.get("timestamp") or _utc_now_iso()),
+                execution_code=str(r.get("execution_code") or execution_code),
+                level=str(r.get("level") or "INFO"),
+                event_code=str(r.get("event_code") or "LOG"),
+                message=str(r.get("message") or ""),
+                batch_number=r.get("batch_number"),
+                rows_processed=r.get("rows_processed"),
+                duration_ms=r.get("duration_ms"),
+                metadata=dict(r.get("metadata") or {}),
+            )
+            for r in rows
+        ]
+        if events:
+            with self._lock:
+                self._logs[execution_code] = events
+        return events
+
+    def _emit_node_callback(
+        self,
+        spec: ExecutionSpec,
+        node: DagNode,
+        status: str,
+        payload: dict[str, Any],
+    ) -> None:
+        if not spec.callback_url:
+            return
+        emit_execution_event(
+            spec.callback_url,
+            spec.callback_token or self._settings.worker_api_token,
+            {
+                "workerId": self._settings.worker_id,
+                "traceId": spec.trace_id,
+                "pipelineVersion": spec.pipeline_version_number,
+                "nodeEvent": {
+                    "nodeId": node.id,
+                    "componentId": node.component_id,
+                    "nodeLabel": node.label,
+                    "category": node.category,
+                    "status": status,
+                    "inputRows": int(payload.get("input_rows", 0)),
+                    "outputRows": int(payload.get("output_rows", 0)),
+                    "rejectedRows": int(payload.get("rejected_rows", 0)),
+                    "durationMs": int(payload.get("duration_ms", 0))
+                    if payload.get("duration_ms") is not None
+                    else None,
+                    "errorMessage": str(payload["error"])[:2000] if payload.get("error") else None,
+                },
+            },
+            trace_id=spec.trace_id,
+        )
+
+    def _execute_dag_spec(
+        self,
+        spec: ExecutionSpec,
+        state: ExecutionState,
+        started_monotonic: float,
+    ) -> ExecutionState:
+        assert spec.dag is not None
+        nodes, edges = parse_dag_dict(spec.dag)
+        if not nodes:
+            raise ValueError("DAG specification contains no executable nodes.")
+
+        state.stage = "executing_dag"
+        self._set_state(state)
+
+        def _default_node_runner(node: DagNode, upstream_outputs: dict[str, Any]) -> dict[str, Any]:
+            if self._node_runner is not None:
+                return self._node_runner(node, upstream_outputs, spec)
+
+            upstream_rows = sum(int(out.get("output_rows", 0)) for out in upstream_outputs.values())
+            if spec.dry_run:
+                return {
+                    "status": "succeeded",
+                    "input_rows": upstream_rows,
+                    "output_rows": upstream_rows,
+                    "rejected_rows": 0,
+                    "dry_run": True,
+                }
+
+            # Real connector execution requires source/destination factories and/or credentials.
+            if node.category in ("source", "extract", "ingestion"):
+                if self._source_factory is None:
+                    raise DependencyUnavailableError(
+                        f"Source node '{node.id}' ({node.component_id}) cannot execute: source connector factory not configured."
+                    )
+                conn = self._source_factory(spec)
+                conn.connect()
+                try:
+                    table = str(node.config.get("table") or spec.source_table)
+                    plan = build_extraction_plan(
+                        strategy=str(node.config.get("extractionStrategy") or spec.extraction_strategy),
+                        source_table=table,
+                        watermark_column=node.config.get("watermarkColumn") or spec.watermark_column,
+                        primary_key_column=node.config.get("primaryKeyColumn") or spec.primary_key_column,
+                        partition_column=node.config.get("partitionColumn") or spec.partition_column,
+                        watermark_before=spec.watermark_before,
+                        watermark_end=spec.watermark_end,
+                        custom_query=node.config.get("customQuery") or spec.custom_query,
+                    )
+                    rows: list[Any] = []
+                    for batch in conn.stream_batches(plan.query, spec.batch_size, plan.params):
+                        self._check_cancelled(spec.execution_code)
+                        if hasattr(batch, "to_pylist"):
+                            rows.extend(batch.to_pylist())
+                        elif isinstance(batch, list):
+                            rows.extend(batch)
+                    return {
+                        "status": "succeeded",
+                        "input_rows": len(rows),
+                        "output_rows": len(rows),
+                        "rejected_rows": 0,
+                        "rows": rows,
+                    }
+                finally:
+                    try:
+                        conn.disconnect()
+                    except Exception:
+                        pass
+
+            if node.category in ("destination", "load", "sink", "output"):
+                if self._dest_factory is None:
+                    raise DependencyUnavailableError(
+                        f"Destination node '{node.id}' ({node.component_id}) cannot execute: destination loader factory not configured."
+                    )
+                combined_rows: list[Any] = []
+                for out in upstream_outputs.values():
+                    parent_rows = out.get("rows")
+                    if isinstance(parent_rows, list):
+                        combined_rows.extend(parent_rows)
+                dest = self._dest_factory(spec)
+                dest.connect()
+                try:
+                    dest_table = str(node.config.get("table") or spec.destination_table)
+                    summary = dest.load_batches(
+                        dest_table,
+                        [combined_rows] if combined_rows else [],
+                        strategy=str(node.config.get("loadStrategy") or spec.load_strategy),
+                        execution_code=spec.execution_code,
+                        partition_column=node.config.get("partitionColumn") or spec.partition_column,
+                        window_start=spec.window_start,
+                        window_end=spec.window_end,
+                        key_columns=[spec.primary_key_column] if spec.primary_key_column else None,
+                    )
+                    loaded = int(summary.get("rows_loaded", 0))
+                    return {
+                        "status": "succeeded",
+                        "input_rows": len(combined_rows),
+                        "output_rows": loaded,
+                        "rejected_rows": 0,
+                    }
+                finally:
+                    try:
+                        dest.disconnect()
+                    except Exception:
+                        pass
+
+            # Transform / join / quality / branch node: combine upstream rows & apply transforms.
+            combined_rows = []
+            for out in upstream_outputs.values():
+                parent_rows = out.get("rows")
+                if isinstance(parent_rows, list):
+                    combined_rows.extend(parent_rows)
+
+            if node.category in ("transform", "transformation", "quality") and spec.transforms and combined_rows:
+                t_res = apply_transforms(combined_rows, spec.transforms)
+                out_rows = list(t_res.valid_batch) if isinstance(t_res.valid_batch, list) else []
+                return {
+                    "status": "partially_succeeded" if t_res.rejected_rows > 0 else "succeeded",
+                    "input_rows": len(combined_rows),
+                    "output_rows": t_res.valid_rows,
+                    "rejected_rows": t_res.rejected_rows,
+                    "rows": out_rows,
+                }
+
+            return {
+                "status": "succeeded",
+                "input_rows": len(combined_rows),
+                "output_rows": len(combined_rows),
+                "rejected_rows": 0,
+                "rows": combined_rows,
+            }
+
+        def _is_cancelled() -> bool:
+            with self._lock:
+                return spec.execution_code in self._cancel_flags
+
+        def _on_node_event(node: DagNode, status: str, payload: dict[str, Any]) -> None:
+            self._emit_log(
+                spec.execution_code,
+                "ERROR" if status == "failed" else ("WARNING" if status in ("cancelled", "skipped_upstream_failed") else "INFO"),
+                f"DAG_NODE_{status.upper()}",
+                f"Node '{node.id}' ({node.label}) -> {status}.",
+                rows_processed=int(payload.get("output_rows", 0)) if payload.get("output_rows") is not None else None,
+                duration_ms=int(payload.get("duration_ms", 0)) if payload.get("duration_ms") is not None else None,
+                metadata={"node_id": node.id, "component_id": node.component_id, "category": node.category},
+            )
+            self._emit_node_callback(spec, node, status, payload)
+
+        dag_result = execute_dag(
+            nodes,
+            edges,
+            _default_node_runner,
+            is_cancelled=_is_cancelled,
+            on_node_event=_on_node_event,
+        )
+
+        duration_ms = max(1, int((time.monotonic() - started_monotonic) * 1000))
+        node_results = dag_result.get("node_results", {})
+        node_statuses = dag_result.get("node_statuses", {})
+        total_extracted = sum(
+            int(res.get("output_rows", 0))
+            for n in nodes
+            if n.category in ("source", "extract", "ingestion")
+            for res in [node_results.get(n.id) or {}]
+        )
+        total_loaded = sum(
+            int(res.get("output_rows", 0))
+            for n in nodes
+            if n.category in ("destination", "load", "sink", "output")
+            for res in [node_results.get(n.id) or {}]
+        )
+        total_rejected = sum(int((res or {}).get("rejected_rows", 0)) for res in node_results.values())
+
+        state.rows_extracted = total_extracted
+        state.rows_loaded = total_loaded
+        state.rows_rejected = total_rejected
+        state.status = str(dag_result.get("status", "failed"))
+        state.stage = "dag_completed" if state.status in ("succeeded", "partially_succeeded") else f"dag_{state.status}"
+        if state.status == "failed":
+            failed_id = dag_result.get("failed_node")
+            err = (node_results.get(failed_id) or {}).get("error") if failed_id else "DAG node failed."
+            state.error_code = "DAG_NODE_FAILED"
+            state.error_message = str(err)
+        elif state.status == "cancelled":
+            state.error_code = "EXECUTION_CANCELLED"
+            state.error_message = f"Execution '{spec.execution_code}' was cancelled."
+
+        state.metrics = {
+            "sourceRowCount": total_extracted,
+            "extractedRowCount": total_extracted,
+            "stagedRowCount": total_extracted,
+            "transformedRowCount": max(0, total_extracted - total_rejected),
+            "insertedRowCount": total_loaded,
+            "rejectedRowCount": total_rejected,
+            "durationMs": duration_ms,
+            "rowsPerSecond": round(total_extracted / (duration_ms / 1000.0), 2),
+            "dagStageCount": int(dag_result.get("stage_count", 0)),
+            "dagStagesExecuted": int(dag_result.get("stages_executed", 0)),
+            "dagNodeStatuses": node_statuses,
+        }
+        self._set_state(state)
+        return state
 
     def execute(self, spec: ExecutionSpec, *, retry_number: int = 0) -> ExecutionState:
         started_monotonic = time.monotonic()
         with self._lock:
             self._specs[spec.execution_code] = spec
             self._cancel_flags.discard(spec.execution_code)
+        try:
+            self._state_store.save_spec(spec.execution_code, self._spec_to_safe_dict(spec))
+        except Exception:
+            pass
 
         state = ExecutionState(
             execution_code=spec.execution_code,
@@ -262,6 +720,29 @@ class ExecutionEngine:
             f"Starting {spec.extraction_strategy} -> {spec.load_strategy} run for pipeline #{spec.pipeline_id}.",
             metadata={"tenant_id": spec.tenant_id, "dry_run": spec.dry_run, "retry_number": retry_number},
         )
+
+        # If a real DAG snapshot with nodes is present, validate and execute the actual DAG graph.
+        if isinstance(spec.dag, dict) and spec.dag.get("nodes"):
+            try:
+                return self._execute_dag_spec(spec, state, started_monotonic)
+            except ExecutionCancelledError as exc:
+                state.status = "cancelled"
+                state.stage = "cancelled"
+                state.error_code = exc.error_code
+                state.error_message = str(exc)
+                state.watermark_after = spec.watermark_before
+                self._set_state(state)
+                self._emit_log(spec.execution_code, "WARNING", exc.error_code, str(exc))
+                return state
+            except Exception as exc:
+                state.status = "failed"
+                state.stage = "dag_failed"
+                state.error_code = "DAG_VALIDATION_OR_EXECUTION_ERROR"
+                state.error_message = str(exc)
+                state.watermark_after = spec.watermark_before
+                self._set_state(state)
+                self._emit_log(spec.execution_code, "ERROR", state.error_code, str(exc))
+                return state
 
         try:
             # 1. Validate declarative metadata before locking or opening external connections.

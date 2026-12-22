@@ -1,4 +1,4 @@
-import { getDriftPollState } from '@/server/modules/governance/store';
+import { getDriftPollStateScoped } from '@/server/modules/governance/tenant-ops-state';
 import { listSchemaChangesScoped } from '@/server/modules/quality/repository';
 import { assertPermission, assertTenantScope, requireActor } from '@/server/security/auth-service';
 import { handleRouteError, jsonOk, parseOptionalTenantIdParam } from '@/server/security/http';
@@ -15,7 +15,7 @@ export async function GET(request: Request) {
 
     const [changes, pollState] = await Promise.all([
       listSchemaChangesScoped(scope),
-      getDriftPollState(),
+      getDriftPollStateScoped(scope, tenantId),
     ]);
 
     return jsonOk({

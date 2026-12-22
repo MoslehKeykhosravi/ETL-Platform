@@ -1,4 +1,6 @@
 import { probeTcpConnection } from '@/server/infrastructure/connectivity';
+import { resolveWorkerApiToken, resolveWorkerApiUrl, testConnectionViaWorker } from '@/server/infrastructure/worker-client';
+import { buildConnectionCredentialEnvelope } from '@/server/modules/connections/credential-resolver';
 import {
   getConnectionByIdScoped,
   recordConnectionTestResult,
@@ -27,17 +29,60 @@ export async function POST(
       throw new NotFoundError(`Connection #${id} not found.`);
     }
 
-    const probe = await probeTcpConnection(
-      conn.host,
-      conn.port,
-      Math.min((conn.timeoutSeconds || 5) * 1000, 5000),
-    );
+    const timeoutSeconds = Math.min(Math.max(conn.timeoutSeconds || 8, 2), 30);
+    let resultStatus: 'healthy' | 'warning' | 'error';
+    let latencyMs: number | null;
+    let message: string;
+    let mode: string;
+    let driver: string | null = null;
+
+    if (resolveWorkerApiUrl() && resolveWorkerApiToken()) {
+      let envelope = null;
+      try {
+        const resolved = await buildConnectionCredentialEnvelope({
+          connectionId: conn.id,
+          tenantId: conn.tenantId,
+          purpose: 'connection_test',
+          subject: `connection:${conn.id}`,
+          ttlSeconds: 60,
+        });
+        envelope = resolved.envelope;
+      } catch {
+        // Proceed without credential envelope so worker reports honest warning/driver status.
+        envelope = null;
+      }
+
+      const workerProbe = await testConnectionViaWorker({
+        connectorType: conn.type,
+        host: conn.host,
+        port: conn.port,
+        databaseName: conn.databaseName,
+        username: conn.username,
+        sslEnabled: conn.sslEnabled,
+        timeoutSeconds,
+        tenantId: conn.tenantId,
+        credentialEnvelope: envelope,
+      });
+
+      resultStatus = workerProbe.status === 'worker_not_configured' ? 'warning' : workerProbe.status;
+      latencyMs = workerProbe.latencyMs ?? null;
+      message = workerProbe.detail;
+      mode = workerProbe.mode ?? 'worker_driver_auth';
+      driver = workerProbe.driver ?? null;
+    } else {
+      const probe = await probeTcpConnection(conn.host, conn.port, Math.min(timeoutSeconds * 1000, 5000));
+      resultStatus = probe.status;
+      latencyMs = probe.latencyMs;
+      message = probe.message;
+      mode = 'tcp_probe';
+    }
+
     await recordConnectionTestResult({
       connectionId: conn.id,
       tenantId: conn.tenantId,
-      status: probe.status,
-      latencyMs: probe.latencyMs,
-      message: probe.message,
+      status: resultStatus,
+      latencyMs,
+      message,
     });
     await writeAuditLog({
       tenantId: conn.tenantId,
@@ -45,10 +90,18 @@ export async function POST(
       action: 'CONNECTION_TESTED',
       resourceType: 'connection',
       resourceId: conn.code,
-      summary: `Connectivity probe: ${probe.status} — ${probe.message}`,
+      summary: `Connectivity probe (${mode}): ${resultStatus} — ${message}`,
     });
 
-    return jsonOk({ result: probe });
+    return jsonOk({
+      result: {
+        status: resultStatus,
+        mode,
+        driver,
+        latencyMs,
+        message,
+      },
+    });
   } catch (err) {
     return handleRouteError(err);
   }

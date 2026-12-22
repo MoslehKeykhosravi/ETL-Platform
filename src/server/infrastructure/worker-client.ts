@@ -22,16 +22,21 @@ export interface WorkerSubmissionResult {
   message: string;
 }
 
+function resolveLegacyWorkerUrl(): string | null {
+  const url = (process.env['ETL_WORKER_API_URL'] ?? process.env['ETL_WORKER_URL'])?.trim();
+  return url ? url.replace(/\/+$/, '') : null;
+}
+
 export function getWorkerIntegrationStatus(): ServiceHealthItem {
-  const url = process.env['ETL_WORKER_API_URL'];
-  if (!url || !url.trim()) {
+  const url = resolveLegacyWorkerUrl();
+  if (!url) {
     return {
       id: 'etl-worker',
       name: 'Python ETL Worker (FastAPI)',
       plane: 'Data Plane',
       status: 'not_configured',
-      detail: 'ETL_WORKER_API_URL is unset. Deploy /etl_engine separately and configure the URL.',
-      configuredVia: 'ETL_WORKER_API_URL',
+      detail: 'ETL_WORKER_API_URL (alias: ETL_WORKER_URL) is unset. Deploy /etl_engine separately and configure the URL.',
+      configuredVia: 'ETL_WORKER_API_URL (alias: ETL_WORKER_URL)',
     };
   }
   return {
@@ -40,14 +45,14 @@ export function getWorkerIntegrationStatus(): ServiceHealthItem {
     plane: 'Data Plane',
     status: 'connected',
     detail: 'Endpoint configured; execution requests will dispatch over REST contract.',
-    configuredVia: 'ETL_WORKER_API_URL',
+    configuredVia: 'ETL_WORKER_API_URL (alias: ETL_WORKER_URL)',
   };
 }
 
 export async function submitExecutionToWorker(
   payload: WorkerExecutionSubmitPayload,
 ): Promise<WorkerSubmissionResult> {
-  const baseUrl = process.env['ETL_WORKER_API_URL']?.trim();
+  const baseUrl = resolveLegacyWorkerUrl();
   if (!baseUrl) {
     return {
       dispatched: false,
