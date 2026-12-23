@@ -1,0 +1,239 @@
+# Reproducible Meridian staging validation stack.
+# Includes real PostgreSQL 16, Redis 7.4, ClickHouse 24.8, SQL Server 2022,
+# OpenTelemetry Collector, two control-plane replicas (web-1, web-2), and two Python ETL workers.
+#
+# Usage:
+#   ./scripts/staging-validate.sh
+#
+# Provide isolated staging secrets via .env.staging (never commit real secrets).
+
+services:
+  postgres:
+    image: postgres:16.6-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${SQL_DB_NAME:-meridian_staging}
+      POSTGRES_USER: ${SQL_USER:-meridian}
+      POSTGRES_PASSWORD: ${SQL_PASSWORD:?Set SQL_PASSWORD}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - staging_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${SQL_USER:-meridian} -d ${SQL_DB_NAME:-meridian_staging}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  redis:
+    image: redis:7.4.2-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:?Set REDIS_PASSWORD}"]
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - staging_redis_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$REDIS_PASSWORD\" ping | grep -q PONG"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD}
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.8.8.17-alpine
+    restart: unless-stopped
+    environment:
+      CLICKHOUSE_DB: ${CLICKHOUSE_DATABASE:-meridian_staging}
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-meridian}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:?Set CLICKHOUSE_PASSWORD}
+    ports:
+      - "127.0.0.1:8123:8123"
+      - "127.0.0.1:9000:9000"
+    volumes:
+      - staging_ch_data:/var/lib/clickhouse
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://127.0.0.1:8123/ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+
+  sqlserver:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    restart: unless-stopped
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_PID: Developer
+      MSSQL_SA_PASSWORD: ${MSSQL_SA_PASSWORD:?Set MSSQL_SA_PASSWORD (strong complexity)}
+    ports:
+      - "127.0.0.1:1433:1433"
+    volumes:
+      - staging_mssql_data:/var/opt/mssql
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/mssql-tools18/bin/sqlcmd -S 127.0.0.1 -U sa -P \"$MSSQL_SA_PASSWORD\" -C -Q \"SELECT 1\" || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.114.0
+    restart: unless-stopped
+    command: ["--config=/etc/otelcol-contrib/config.yaml"]
+    volumes:
+      - ./infra/otel/otel-collector-config.yaml:/etc/otelcol-contrib/config.yaml:ro
+    ports:
+      - "127.0.0.1:4317:4317"
+      - "127.0.0.1:4318:4318"
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://127.0.0.1:13133/"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  web-1: &web_base
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      SQL_HOST: postgres
+      SQL_PORT: "5432"
+      SQL_DB_NAME: ${SQL_DB_NAME:-meridian_staging}
+      SQL_USER: ${SQL_USER:-meridian}
+      SQL_PASSWORD: ${SQL_PASSWORD:?Set SQL_PASSWORD}
+      SECRET_ENCRYPTION_KEY: ${SECRET_ENCRYPTION_KEY:?Set SECRET_ENCRYPTION_KEY}
+      CREDENTIAL_ENVELOPE_KEY: ${CREDENTIAL_ENVELOPE_KEY:?Set CREDENTIAL_ENVELOPE_KEY}
+      CREDENTIAL_ENVELOPE_PREVIOUS_KEYS: ${CREDENTIAL_ENVELOPE_PREVIOUS_KEYS:-}
+      ETL_WORKER_TOKENS_JSON: ${ETL_WORKER_TOKENS_JSON:?Set ETL_WORKER_TOKENS_JSON}
+      ETL_ALLOW_LEGACY_SHARED_WORKER_TOKEN: "false"
+      ETL_WORKER_DISPATCH_MODE: pull
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379
+      RATE_LIMIT_BACKEND: redis
+      RATE_LIMIT_FAILURE_MODE: fail_closed
+      TRUST_PROXY_HEADERS: "false"
+      TRUSTED_PROXY_HOPS: "1"
+      CLICKHOUSE_HOST: clickhouse
+      CLICKHOUSE_PORT: "8123"
+      OTEL_SERVICE_NAME: meridian-control-plane-1
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+    ports:
+      - "127.0.0.1:3001:3000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+      otel-collector:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/v1/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  web-2:
+    <<: *web_base
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      SQL_HOST: postgres
+      SQL_PORT: "5432"
+      SQL_DB_NAME: ${SQL_DB_NAME:-meridian_staging}
+      SQL_USER: ${SQL_USER:-meridian}
+      SQL_PASSWORD: ${SQL_PASSWORD:?Set SQL_PASSWORD}
+      SECRET_ENCRYPTION_KEY: ${SECRET_ENCRYPTION_KEY:?Set SECRET_ENCRYPTION_KEY}
+      CREDENTIAL_ENVELOPE_KEY: ${CREDENTIAL_ENVELOPE_KEY:?Set CREDENTIAL_ENVELOPE_KEY}
+      CREDENTIAL_ENVELOPE_PREVIOUS_KEYS: ${CREDENTIAL_ENVELOPE_PREVIOUS_KEYS:-}
+      ETL_WORKER_TOKENS_JSON: ${ETL_WORKER_TOKENS_JSON:?Set ETL_WORKER_TOKENS_JSON}
+      ETL_ALLOW_LEGACY_SHARED_WORKER_TOKEN: "false"
+      ETL_WORKER_DISPATCH_MODE: pull
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379
+      RATE_LIMIT_BACKEND: redis
+      RATE_LIMIT_FAILURE_MODE: fail_closed
+      TRUST_PROXY_HEADERS: "false"
+      TRUSTED_PROXY_HOPS: "1"
+      CLICKHOUSE_HOST: clickhouse
+      CLICKHOUSE_PORT: "8123"
+      OTEL_SERVICE_NAME: meridian-control-plane-2
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+    ports:
+      - "127.0.0.1:3002:3000"
+
+  etl-worker-1: &worker_base
+    build:
+      context: ./etl_engine
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      ETL_ENV: production
+      ETL_WORKER_ID: staging-worker-01
+      ETL_WORKER_TOKEN: ${ETL_WORKER_1_TOKEN:?Set ETL_WORKER_1_TOKEN}
+      CREDENTIAL_ENVELOPE_KEY: ${CREDENTIAL_ENVELOPE_KEY:?Set CREDENTIAL_ENVELOPE_KEY}
+      CREDENTIAL_ENVELOPE_PREVIOUS_KEYS: ${CREDENTIAL_ENVELOPE_PREVIOUS_KEYS:-}
+      ETL_CONTROL_PLANE_URL: http://web-1:3000
+      ETL_QUEUE_CONSUMER_ENABLED: "true"
+      ETL_QUEUE_POLL_INTERVAL_SECONDS: "1.5"
+      PARQUET_STORAGE_ROOT: /data
+      ETL_CHECKPOINT_DIR: /data/checkpoints
+      PARQUET_COMPRESSION: zstd
+      CLICKHOUSE_HOST: clickhouse
+      CLICKHOUSE_PORT: "8123"
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-meridian}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:?Set CLICKHOUSE_PASSWORD}
+      CLICKHOUSE_DATABASE: ${CLICKHOUSE_DATABASE:-meridian_staging}
+      CLICKHOUSE_SECURE: "false"
+      OTEL_SERVICE_NAME: meridian-etl-worker-1
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+    volumes:
+      - staging_etl_data:/data
+    depends_on:
+      web-1:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+      sqlserver:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request, sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3).status == 200 else 1)"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  etl-worker-2:
+    <<: *worker_base
+    environment:
+      ETL_ENV: production
+      ETL_WORKER_ID: staging-worker-02
+      ETL_WORKER_TOKEN: ${ETL_WORKER_2_TOKEN:?Set ETL_WORKER_2_TOKEN}
+      CREDENTIAL_ENVELOPE_KEY: ${CREDENTIAL_ENVELOPE_KEY:?Set CREDENTIAL_ENVELOPE_KEY}
+      CREDENTIAL_ENVELOPE_PREVIOUS_KEYS: ${CREDENTIAL_ENVELOPE_PREVIOUS_KEYS:-}
+      ETL_CONTROL_PLANE_URL: http://web-2:3000
+      ETL_QUEUE_CONSUMER_ENABLED: "true"
+      ETL_QUEUE_POLL_INTERVAL_SECONDS: "1.5"
+      PARQUET_STORAGE_ROOT: /data
+      ETL_CHECKPOINT_DIR: /data/checkpoints
+      PARQUET_COMPRESSION: zstd
+      CLICKHOUSE_HOST: clickhouse
+      CLICKHOUSE_PORT: "8123"
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-meridian}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:?Set CLICKHOUSE_PASSWORD}
+      CLICKHOUSE_DATABASE: ${CLICKHOUSE_DATABASE:-meridian_staging}
+      CLICKHOUSE_SECURE: "false"
+      OTEL_SERVICE_NAME: meridian-etl-worker-2
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+
+volumes:
+  staging_pg_data:
+  staging_redis_data:
+  staging_ch_data:
+  staging_mssql_data:
+  staging_etl_data:

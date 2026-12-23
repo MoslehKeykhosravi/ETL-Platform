@@ -251,3 +251,12 @@ export class ConfigurationError extends HttpDomainError {
     super(503, 'CONFIGURATION_ERROR', message);
   }
 }
+
+export class RateLimitExceededError extends HttpDomainError {
+  readonly headers: Record<string, string>;
+
+  constructor(message: string, headers: Record<string, string>) {
+    super(429, 'RATE_LIMIT_EXCEEDED', message);
+    this.headers = headers;
+  }
+}

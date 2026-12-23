@@ -206,4 +206,19 @@ export class NodeRedisRateLimitStore implements DistributedRateLimitStore {
       backend: 'redis_distributed',
     };
   }
+
+  async ping(): Promise<boolean> {
+    const commands: string[][] = [];
+    if (this.opts.password) {
+      commands.push(
+        this.opts.username
+          ? ['AUTH', this.opts.username, this.opts.password]
+          : ['AUTH', this.opts.password],
+      );
+    }
+    commands.push(['PING']);
+    const replies = await this.sendCommands(commands);
+    const pong = replies[replies.length - 1];
+    return typeof pong === 'string' && pong.toUpperCase() === 'PONG';
+  }
 }

@@ -313,6 +313,86 @@ export function validatePipelineGraph(graph: PipelineGraphDef): GraphValidationR
     }
   }
 
+  // Check Timeline node configuration
+  const validTimelineOrders = new Set(['asc', 'desc']);
+  const validTimelineIntervals = new Set(['none', 'minute', 'hour', 'day', 'week', 'month', 'quarter', 'year']);
+  const validTimelineNullPolicies = new Set(['last', 'first', 'drop', 'quarantine']);
+  for (const node of activeNodes) {
+    if (node.componentId !== 'tr_timeline') continue;
+    const dateCol = String(node.config.dateColumn ?? '').trim();
+    if (!dateCol) {
+      issues.push({
+        severity: 'error',
+        code: 'TIMELINE_MISSING_DATE_COLUMN',
+        message: `Timeline node "${node.label}" requires a date/time column.`,
+        nodeId: node.id,
+      });
+    }
+    const sortOrder = String(node.config.sortOrder ?? 'asc').trim().toLowerCase();
+    if (!validTimelineOrders.has(sortOrder)) {
+      issues.push({
+        severity: 'error',
+        code: 'TIMELINE_INVALID_SORT_ORDER',
+        message: `Timeline node "${node.label}" has invalid sort order "${sortOrder}". Allowed: asc, desc.`,
+        nodeId: node.id,
+      });
+    }
+    const interval = String(node.config.interval ?? 'none').trim().toLowerCase();
+    if (!validTimelineIntervals.has(interval)) {
+      issues.push({
+        severity: 'error',
+        code: 'TIMELINE_INVALID_INTERVAL',
+        message: `Timeline node "${node.label}" has invalid time interval "${interval}".`,
+        nodeId: node.id,
+      });
+    }
+    if (Boolean(node.config.groupByInterval) && interval === 'none') {
+      issues.push({
+        severity: 'error',
+        code: 'TIMELINE_GROUP_REQUIRES_INTERVAL',
+        message: `Timeline node "${node.label}" requires a time interval other than "none" when grouping by interval.`,
+        nodeId: node.id,
+      });
+    }
+    const nullHandling = String(node.config.nullHandling ?? 'last').trim().toLowerCase();
+    if (!validTimelineNullPolicies.has(nullHandling)) {
+      issues.push({
+        severity: 'error',
+        code: 'TIMELINE_INVALID_NULL_HANDLING',
+        message: `Timeline node "${node.label}" has invalid null/invalid date policy "${nullHandling}".`,
+        nodeId: node.id,
+      });
+    }
+    const startRaw = String(node.config.startDate ?? '').trim();
+    const endRaw = String(node.config.endDate ?? '').trim();
+    const startMs = startRaw ? Date.parse(startRaw) : NaN;
+    const endMs = endRaw ? Date.parse(endRaw) : NaN;
+    if (startRaw && Number.isNaN(startMs)) {
+      issues.push({
+        severity: 'error',
+        code: 'TIMELINE_INVALID_START_DATE',
+        message: `Timeline node "${node.label}" has an invalid start date "${startRaw}".`,
+        nodeId: node.id,
+      });
+    }
+    if (endRaw && Number.isNaN(endMs)) {
+      issues.push({
+        severity: 'error',
+        code: 'TIMELINE_INVALID_END_DATE',
+        message: `Timeline node "${node.label}" has an invalid end date "${endRaw}".`,
+        nodeId: node.id,
+      });
+    }
+    if (startRaw && endRaw && !Number.isNaN(startMs) && !Number.isNaN(endMs) && startMs > endMs) {
+      issues.push({
+        severity: 'error',
+        code: 'TIMELINE_INVALID_DATE_RANGE',
+        message: `Timeline node "${node.label}" start date must not be after end date.`,
+        nodeId: node.id,
+      });
+    }
+  }
+
   // Check isolated nodes when graph has > 1 node
   if (activeNodes.length > 1) {
     for (const node of activeNodes) {

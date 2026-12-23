@@ -8,6 +8,7 @@ export type DesignerNodeKind =
   | 'source'
   | 'extract'
   | 'transform'
+  | 'timeline'
   | 'quality_gate'
   | 'destination'
   | 'schedule';
@@ -473,6 +474,85 @@ export function validatePipelineGraph(graph: PipelineGraph): GraphDiagnostic[] {
     });
   }
 
+  const validTimelineOrders = new Set(['asc', 'desc']);
+  const validTimelineIntervals = new Set(['none', 'minute', 'hour', 'day', 'week', 'month', 'quarter', 'year']);
+  const validTimelineNullPolicies = new Set(['last', 'first', 'drop', 'quarantine']);
+  for (const node of graph.nodes) {
+    if (node.kind !== 'timeline') continue;
+    const dateCol = String(node.config['dateColumn'] ?? '').trim();
+    if (!dateCol) {
+      diagnostics.push({
+        level: 'error',
+        code: 'TIMELINE_MISSING_DATE_COLUMN',
+        message: `Timeline node "${node.label}" requires a date/time column.`,
+        nodeId: node.id,
+      });
+    }
+    const sortOrder = String(node.config['sortOrder'] ?? 'asc').trim().toLowerCase();
+    if (!validTimelineOrders.has(sortOrder)) {
+      diagnostics.push({
+        level: 'error',
+        code: 'TIMELINE_INVALID_SORT_ORDER',
+        message: `Timeline node "${node.label}" has invalid sort order "${sortOrder}".`,
+        nodeId: node.id,
+      });
+    }
+    const interval = String(node.config['interval'] ?? 'none').trim().toLowerCase();
+    if (!validTimelineIntervals.has(interval)) {
+      diagnostics.push({
+        level: 'error',
+        code: 'TIMELINE_INVALID_INTERVAL',
+        message: `Timeline node "${node.label}" has invalid time interval "${interval}".`,
+        nodeId: node.id,
+      });
+    }
+    if (Boolean(node.config['groupByInterval']) && interval === 'none') {
+      diagnostics.push({
+        level: 'error',
+        code: 'TIMELINE_GROUP_REQUIRES_INTERVAL',
+        message: `Timeline node "${node.label}" requires a time interval other than "none" when grouping.`,
+        nodeId: node.id,
+      });
+    }
+    const nullHandling = String(node.config['nullHandling'] ?? 'last').trim().toLowerCase();
+    if (!validTimelineNullPolicies.has(nullHandling)) {
+      diagnostics.push({
+        level: 'error',
+        code: 'TIMELINE_INVALID_NULL_HANDLING',
+        message: `Timeline node "${node.label}" has invalid null/invalid date policy "${nullHandling}".`,
+        nodeId: node.id,
+      });
+    }
+    const startRaw = String(node.config['startDate'] ?? '').trim();
+    const endRaw = String(node.config['endDate'] ?? '').trim();
+    const startMs = startRaw ? Date.parse(startRaw) : NaN;
+    const endMs = endRaw ? Date.parse(endRaw) : NaN;
+    if (startRaw && Number.isNaN(startMs)) {
+      diagnostics.push({
+        level: 'error',
+        code: 'TIMELINE_INVALID_START_DATE',
+        message: `Timeline node "${node.label}" has an invalid start date "${startRaw}".`,
+        nodeId: node.id,
+      });
+    }
+    if (endRaw && Number.isNaN(endMs)) {
+      diagnostics.push({
+        level: 'error',
+        code: 'TIMELINE_INVALID_END_DATE',
+        message: `Timeline node "${node.label}" has an invalid end date "${endRaw}".`,
+        nodeId: node.id,
+      });
+    }
+    if (startRaw && endRaw && !Number.isNaN(startMs) && !Number.isNaN(endMs) && startMs > endMs) {
+      diagnostics.push({
+        level: 'error',
+        code: 'TIMELINE_INVALID_DATE_RANGE',
+        message: `Timeline node "${node.label}" start date must not be after end date.`,
+        nodeId: node.id,
+      });
+    }
+  }
+
   const connectedIds = new Set<string>();
   for (const e of graph.edges) {
     connectedIds.add(e.from);
@@ -522,6 +602,7 @@ export function compileGraphToPipelinePayload(graph: PipelineGraph): CompiledPip
   const destination = graph.nodes.find((n) => n.kind === 'destination');
   const schedule = graph.nodes.find((n) => n.kind === 'schedule');
   const hasTransform = graph.nodes.some((n) => n.kind === 'transform');
+  const hasTimeline = graph.nodes.some((n) => n.kind === 'timeline');
   const hasQuality = graph.nodes.some((n) => n.kind === 'quality_gate');
 
   const rawStrategy = String(extract?.config['strategy'] ?? 'full');
@@ -563,6 +644,7 @@ export function compileGraphToPipelinePayload(graph: PipelineGraph): CompiledPip
 
   const tags = ['visual-designer'];
   if (hasTransform) tags.push('transform');
+  if (hasTimeline) tags.push('timeline');
   if (hasQuality) tags.push('quality-gate');
 
   return {

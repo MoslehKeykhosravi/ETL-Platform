@@ -3,8 +3,12 @@ import { resolveIncomingTraceContext } from '@/server/observability/trace-contex
 import {
   checkRateLimitAsync,
   extractClientKey,
+  hasEdgeRestStore,
   resolveRateLimitBucket,
+  resolveRateLimitConfig,
 } from '@/server/security/rate-limit';
+
+const INTERNAL_RL_ENFORCED_HEADER = 'x-meridian-rl-enforced';
 
 export async function middleware(request: NextRequest) {
   const { pathname } = request.nextUrl;
@@ -14,6 +18,27 @@ export async function middleware(request: NextRequest) {
 
   const trace = resolveIncomingTraceContext(request.headers);
   const bucket = resolveRateLimitBucket(pathname, request.method);
+  const cfg = resolveRateLimitConfig();
+
+  // Always strip client-supplied internal header so callers can never bypass Node.js rate limiting.
+  const requestHeaders = new Headers(request.headers);
+  requestHeaders.delete(INTERNAL_RL_ENFORCED_HEADER);
+  requestHeaders.set('traceparent', trace.traceparent);
+  requestHeaders.set('x-request-id', trace.requestId);
+
+  // When self-hosted TCP/TLS Redis is configured without HTTP REST, defer distributed
+  // enforcement cleanly to the Node.js route handler layer (which supports raw TCP/TLS).
+  if (cfg.backend === 'redis' && !hasEdgeRestStore()) {
+    const response = NextResponse.next({
+      request: { headers: requestHeaders },
+    });
+    response.headers.set('X-RateLimit-Bucket', bucket);
+    response.headers.set('X-RateLimit-Mode', 'redis_node_handler');
+    response.headers.set('X-Request-Id', trace.requestId);
+    response.headers.set('traceparent', trace.traceparent);
+    return response;
+  }
+
   const clientKey = extractClientKey(request);
   const result = await checkRateLimitAsync(clientKey, bucket);
 
@@ -50,9 +75,9 @@ export async function middleware(request: NextRequest) {
     );
   }
 
-  const requestHeaders = new Headers(request.headers);
-  requestHeaders.set('traceparent', trace.traceparent);
-  requestHeaders.set('x-request-id', trace.requestId);
+  if (result.backend === 'redis_distributed') {
+    requestHeaders.set(INTERNAL_RL_ENFORCED_HEADER, 'redis_distributed');
+  }
 
   const response = NextResponse.next({
     request: { headers: requestHeaders },

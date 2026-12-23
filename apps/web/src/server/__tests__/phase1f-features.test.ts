@@ -120,3 +120,78 @@ test('delivery automation files exist with required services and fail-fast secre
   assert.equal(dockerfile.includes('USER nextjs'), true);
   assert.equal(dockerfile.includes('NODE_ENV=production'), true);
 });
+
+test('designer timeline node validates chronological rules and tags compiled payload', () => {
+  const graph = cloneBlueprintGraph('incremental-watermark');
+  graph.nodes.push({
+    id: 'tl-1',
+    kind: 'timeline',
+    label: 'Event Timeline',
+    x: 540,
+    y: 230,
+    config: {
+      dateColumn: 'updated_at',
+      sortOrder: 'desc',
+      interval: 'day',
+      groupByInterval: true,
+      startDate: '2026-01-01',
+      endDate: '2026-12-31',
+      nullHandling: 'quarantine',
+    },
+  });
+  graph.edges.push({ id: 'e-tl', from: 'ext-1', to: 'tl-1' });
+
+  const errors = validatePipelineGraph(graph).filter((d) => d.level === 'error');
+  assert.deepEqual(errors, []);
+
+  const compiled = compileGraphToPipelinePayload(graph);
+  assert.equal(compiled.tags.includes('timeline'), true);
+  const parsed = createPipelineSchema.safeParse({ tenantId: 1, ...compiled });
+  assert.equal(parsed.success, true);
+
+  const badGraph = cloneBlueprintGraph('incremental-watermark');
+  badGraph.nodes.push(
+    {
+      id: 'tl-bad-1',
+      kind: 'timeline',
+      label: 'Bad Timeline A',
+      x: 540,
+      y: 230,
+      config: {
+        dateColumn: '',
+        sortOrder: 'random',
+        interval: 'none',
+        groupByInterval: true,
+        nullHandling: 'skip',
+        startDate: 'bad-start',
+        endDate: 'bad-end',
+      },
+    },
+    {
+      id: 'tl-bad-2',
+      kind: 'timeline',
+      label: 'Bad Timeline B',
+      x: 780,
+      y: 230,
+      config: {
+        dateColumn: 'created_at',
+        sortOrder: 'asc',
+        interval: 'century',
+        groupByInterval: false,
+        nullHandling: 'last',
+        startDate: '2026-10-10',
+        endDate: '2026-01-01',
+      },
+    },
+  );
+  const codes = new Set(validatePipelineGraph(badGraph).map((d) => d.code));
+  assert.equal(codes.has('TIMELINE_MISSING_DATE_COLUMN'), true);
+  assert.equal(codes.has('TIMELINE_INVALID_SORT_ORDER'), true);
+  assert.equal(codes.has('TIMELINE_INVALID_INTERVAL'), true);
+  assert.equal(codes.has('TIMELINE_GROUP_REQUIRES_INTERVAL'), true);
+  assert.equal(codes.has('TIMELINE_INVALID_NULL_HANDLING'), true);
+  assert.equal(codes.has('TIMELINE_INVALID_START_DATE'), true);
+  assert.equal(codes.has('TIMELINE_INVALID_END_DATE'), true);
+  assert.equal(codes.has('TIMELINE_INVALID_DATE_RANGE'), true);
+});
+

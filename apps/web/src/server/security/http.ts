@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { ZodError } from 'zod';
 import { DatabaseNotConfiguredError } from '@/server/database';
-import { BadRequestError, HttpDomainError } from './rbac';
+import { BadRequestError, HttpDomainError, RateLimitExceededError } from './rbac';
 
 export function jsonOk<T>(data: T, status = 200) {
   return NextResponse.json(data, { status });
@@ -41,6 +41,9 @@ export async function parseJsonBody(request: Request): Promise<unknown> {
 }
 
 export function handleRouteError(err: unknown) {
+  if (err instanceof RateLimitExceededError) {
+    return NextResponse.json({ error: err.message }, { status: 429, headers: err.headers });
+  }
   if (err instanceof HttpDomainError) {
     return jsonError(err.status, err.message);
   }

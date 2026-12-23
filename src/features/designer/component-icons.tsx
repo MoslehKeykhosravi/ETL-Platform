@@ -24,6 +24,7 @@ import {
   Filter,
   Fingerprint,
   FunctionSquare,
+  GanttChart,
   GitBranch,
   GitMerge,
   Grid2x2,
@@ -99,6 +100,7 @@ export const COMPONENT_ICON_MAP: Record<string, IconComp> = {
   tr_date_ops: CalendarClock,
   tr_conditional: Split,
   tr_window: SlidersHorizontal,
+  tr_timeline: GanttChart,
 
   // Data Quality
   dq_schema: ListChecks,

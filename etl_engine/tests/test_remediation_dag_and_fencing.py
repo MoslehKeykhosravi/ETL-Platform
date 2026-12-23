@@ -12,7 +12,10 @@ from app.connectors.sqlserver_adbc import SqlServerAdbcConfig
 from app.exceptions import PermanentConfigurationError
 from app.execution.engine import ExecutionEngine, ExecutionSpec
 from app.execution.queue_consumer import DurableQueueConsumer, spec_from_job_payload
-from app.transformation.dag_node_executor import execute_dag_transform_node
+from app.transformation.dag_node_executor import (
+    execute_dag_transform_node,
+    execute_dag_transform_node_streaming,
+)
 
 
 def _make_settings(tmp_dir: str) -> EngineSettings:
@@ -141,6 +144,217 @@ class TestDagNodeTransformExecutor(unittest.TestCase):
             )
         self.assertIn("mystery-42", str(ctx.exception))
         self.assertIn("quantum_teleporter", str(ctx.exception))
+
+    def test_timeline_ordering_and_null_handling(self) -> None:
+        rows = [
+            {"id": 1, "event_at": "2026-03-10T12:00:00Z"},
+            {"id": 2, "event_at": None},
+            {"id": 3, "event_at": "2026-01-05T08:00:00Z"},
+            {"id": 4, "event_at": "not-a-date"},
+            {"id": 5, "event_at": "2026-02-20T09:30:00Z"},
+        ]
+
+        asc_last = execute_dag_transform_node(
+            node_id="tl1",
+            component_id="tr_timeline",
+            config={"dateColumn": "event_at", "sortOrder": "asc", "nullHandling": "last"},
+            upstream_batches=[rows],
+        )
+        self.assertEqual([r["id"] for r in asc_last.rows], [3, 5, 1, 2, 4])
+        self.assertEqual(asc_last.rejected_count, 0)
+
+        desc_first = execute_dag_transform_node(
+            node_id="tl2",
+            component_id="timeline",
+            config={"dateColumn": "event_at", "sortOrder": "desc", "nullHandling": "first"},
+            upstream_batches=[rows],
+        )
+        self.assertEqual([r["id"] for r in desc_first.rows], [2, 4, 1, 5, 3])
+
+        dropped = execute_dag_transform_node(
+            node_id="tl3",
+            component_id="tr_timeline",
+            config={"dateColumn": "event_at", "sortOrder": "asc", "nullHandling": "drop"},
+            upstream_batches=[rows],
+        )
+        self.assertEqual([r["id"] for r in dropped.rows], [3, 5, 1])
+        self.assertEqual(dropped.rejected_count, 0)
+
+        quarantined = execute_dag_transform_node(
+            node_id="tl4",
+            component_id="chronological_timeline",
+            config={"dateColumn": "event_at", "sortOrder": "asc", "nullHandling": "quarantine"},
+            upstream_batches=[rows],
+        )
+        self.assertEqual([r["id"] for r in quarantined.rows], [3, 5, 1])
+        self.assertEqual(quarantined.rejected_count, 2)
+        self.assertTrue(all("_reject_reason" in r for r in quarantined.rejected_rows))
+
+    def test_timeline_date_bounds_intervals_and_grouping(self) -> None:
+        rows = [
+            {"id": 1, "event_at": "2025-12-31T23:59:59Z"},
+            {"id": 2, "event_at": "2026-01-01T00:00:00Z"},
+            {"id": 3, "event_at": "2026-01-15T14:35:00Z"},
+            {"id": 4, "event_at": "2026-01-15T23:59:59Z"},
+            {"id": 5, "event_at": "2026-01-16T00:00:00Z"},
+            {"id": 6, "event_at": "2026-04-02T10:15:00Z"},
+        ]
+
+        # Bare YYYY-MM-DD endDate is inclusive through the end of that day.
+        bounded = execute_dag_transform_node(
+            node_id="tlb",
+            component_id="tr_timeline",
+            config={
+                "dateColumn": "event_at",
+                "sortOrder": "asc",
+                "interval": "day",
+                "startDate": "2026-01-01",
+                "endDate": "2026-01-15",
+                "nullHandling": "drop",
+            },
+            upstream_batches=[rows],
+        )
+        self.assertEqual([r["id"] for r in bounded.rows], [2, 3, 4])
+        self.assertEqual(bounded.rows[0]["timeline_bucket"], "2026-01-01")
+        self.assertEqual(bounded.rows[1]["timeline_bucket"], "2026-01-15")
+
+        expected_buckets = {
+            "minute": "2026-01-15T14:35:00Z",
+            "hour": "2026-01-15T14:00:00Z",
+            "day": "2026-01-15",
+            "week": "2026-01-12",
+            "month": "2026-01",
+            "quarter": "2026-Q1",
+            "year": "2026",
+        }
+        sample = [{"id": 3, "event_at": "2026-01-15T14:35:00Z"}]
+        for interval, expected in expected_buckets.items():
+            res = execute_dag_transform_node(
+                node_id=f"tl-{interval}",
+                component_id="tr_timeline",
+                config={"dateColumn": "event_at", "interval": interval},
+                upstream_batches=[sample],
+            )
+            self.assertEqual(res.rows[0]["timeline_bucket"], expected, msg=f"interval={interval}")
+
+        grouped = execute_dag_transform_node(
+            node_id="tlg",
+            component_id="tr_timeline",
+            config={
+                "dateColumn": "event_at",
+                "sortOrder": "desc",
+                "interval": "month",
+                "groupByInterval": True,
+                "startDate": "2026-01-01",
+                "endDate": "2026-12-31",
+            },
+            upstream_batches=[rows],
+        )
+        self.assertEqual(
+            grouped.rows,
+            [
+                {"timeline_bucket": "2026-04", "record_count": 1},
+                {"timeline_bucket": "2026-01", "record_count": 4},
+            ],
+        )
+
+    def test_timeline_streaming_grouped_and_non_grouped(self) -> None:
+        class _FakeWriter:
+            def __init__(self) -> None:
+                self.layers: dict[str, list[dict]] = {}
+
+            def write_batch(self, layer: str, rows: list[dict]) -> None:
+                self.layers.setdefault(layer, []).extend(rows)
+
+            def iter_layer_batches(self, layer: str, as_dicts: bool = True):
+                data = self.layers.get(layer, [])
+                for i in range(0, len(data), 2):
+                    yield data[i : i + 2]
+
+        src_writer = _FakeWriter()
+        src_writer.write_batch(
+            "bronze",
+            [
+                {"id": 1, "ts": "2026-02-01T10:00:00Z"},
+                {"id": 2, "ts": None},
+                {"id": 3, "ts": "2026-01-01T10:00:00Z"},
+                {"id": 4, "ts": "2026-02-15T10:00:00Z"},
+            ],
+        )
+
+        grp_out = _FakeWriter()
+        grp_res = execute_dag_transform_node_streaming(
+            node_id="tls1",
+            component_id="tr_timeline",
+            config={
+                "dateColumn": "ts",
+                "sortOrder": "asc",
+                "interval": "month",
+                "groupByInterval": True,
+                "nullHandling": "quarantine",
+            },
+            upstream_sources=[{"staged_writer": src_writer, "staged_layer": "bronze"}],
+            output_writer=grp_out,
+            chunk_size=2,
+        )
+        self.assertEqual(grp_res.input_rows, 4)
+        self.assertEqual(grp_res.output_rows, 2)
+        self.assertEqual(grp_res.rejected_count, 1)
+        self.assertEqual(
+            grp_out.layers[grp_res.staged_layer],
+            [
+                {"timeline_bucket": "2026-01", "record_count": 1},
+                {"timeline_bucket": "2026-02", "record_count": 2},
+            ],
+        )
+        self.assertEqual(len(grp_out.layers["rejected"]), 1)
+        self.assertIn("_reject_reason", grp_out.layers["rejected"][0])
+
+        seq_out = _FakeWriter()
+        seq_res = execute_dag_transform_node_streaming(
+            node_id="tls2",
+            component_id="tr_timeline",
+            config={
+                "dateColumn": "ts",
+                "sortOrder": "desc",
+                "interval": "none",
+                "groupByInterval": False,
+                "nullHandling": "last",
+            },
+            upstream_sources=[{"staged_writer": src_writer, "staged_layer": "bronze"}],
+            output_writer=seq_out,
+            chunk_size=2,
+        )
+        self.assertEqual(seq_res.output_rows, 4)
+        self.assertEqual([r["id"] for r in seq_out.layers[seq_res.staged_layer]], [4, 1, 3, 2])
+
+    def test_timeline_invalid_config_fails_closed(self) -> None:
+        with self.assertRaises(PermanentConfigurationError):
+            execute_dag_transform_node(
+                node_id="tl-missing-col",
+                component_id="tr_timeline",
+                config={"dateColumn": ""},
+                upstream_batches=[[{"id": 1}]],
+            )
+        with self.assertRaises(PermanentConfigurationError):
+            execute_dag_transform_node(
+                node_id="tl-group-none",
+                component_id="tr_timeline",
+                config={"dateColumn": "ts", "interval": "none", "groupByInterval": True},
+                upstream_batches=[[{"ts": "2026-01-01T00:00:00Z"}]],
+            )
+        with self.assertRaises(PermanentConfigurationError):
+            execute_dag_transform_node(
+                node_id="tl-bad-range",
+                component_id="tr_timeline",
+                config={
+                    "dateColumn": "ts",
+                    "startDate": "2026-12-31",
+                    "endDate": "2026-01-01",
+                },
+                upstream_batches=[[{"ts": "2026-06-01T00:00:00Z"}]],
+            )
+
 
 
 class TestLeaseFencingAndCredentials(unittest.TestCase):

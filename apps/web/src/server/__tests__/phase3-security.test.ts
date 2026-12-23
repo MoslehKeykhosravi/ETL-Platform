@@ -11,6 +11,7 @@ import {
   checkRateLimitAsync,
   extractClientKey,
   getRateLimitDiagnostics,
+  hasEdgeRestStore,
   HttpRedisRateLimitStore,
   resetRateLimitStoreForTests,
   resolveRateLimitBucket,
@@ -19,10 +20,16 @@ import {
   type DistributedRateLimitStore,
 } from '@/server/security/rate-limit';
 import {
+  enforceNodeRedisRateLimit,
+  INTERNAL_RL_ENFORCED_HEADER,
+  probeNodeRedisHealth,
+  resetNodeRedisStoreForTests,
+} from '@/server/security/rate-limit-node';
+import {
   NodeRedisRateLimitStore,
   parseRedisUrl,
 } from '@/server/security/rate-limit-redis-node';
-import { ForbiddenError, UnauthorizedError } from '@/server/security/rbac';
+import { ForbiddenError, RateLimitExceededError, UnauthorizedError } from '@/server/security/rbac';
 import {
   generateWorkerCredential,
   hashWorkerToken,
@@ -530,5 +537,143 @@ test('credential envelope enforces prod key presence, independence from worker t
     else process.env['SECRET_ENCRYPTION_KEY_VERSION'] = prevVersion;
     if (prevList === undefined) delete process.env['SECRET_ENCRYPTION_PREVIOUS_KEYS'];
     else process.env['SECRET_ENCRYPTION_PREVIOUS_KEYS'] = prevList;
+  }
+});
+
+// =========================================================================
+// Edge Middleware -> Node.js TCP Redis Delegation & Health Probes
+// =========================================================================
+
+test('hasEdgeRestStore detects REDIS_REST_URL and REDIS_REST_TOKEN accurately', () => {
+  const prevUrl = process.env['REDIS_REST_URL'];
+  const prevTok = process.env['REDIS_REST_TOKEN'];
+  try {
+    delete process.env['REDIS_REST_URL'];
+    delete process.env['REDIS_REST_TOKEN'];
+    assert.equal(hasEdgeRestStore(), false);
+
+    process.env['REDIS_REST_URL'] = 'https://edge-redis.example.test';
+    assert.equal(hasEdgeRestStore(), false);
+
+    process.env['REDIS_REST_TOKEN'] = 'edge-secret-token';
+    assert.equal(hasEdgeRestStore(), true);
+  } finally {
+    if (prevUrl === undefined) delete process.env['REDIS_REST_URL'];
+    else process.env['REDIS_REST_URL'] = prevUrl;
+    if (prevTok === undefined) delete process.env['REDIS_REST_TOKEN'];
+    else process.env['REDIS_REST_TOKEN'] = prevTok;
+  }
+});
+
+test('enforceNodeRedisRateLimit enforces RESP2 Redis, throws 429 on deny, skips Edge-stamped requests, and probes health', async () => {
+  const prevKeys = [
+    'RATE_LIMIT_BACKEND',
+    'RATE_LIMIT_FAILURE_MODE',
+    'REDIS_URL',
+    'REDIS_HOST',
+    'REDIS_PORT',
+    'REDIS_REST_URL',
+    'REDIS_REST_TOKEN',
+  ] as const;
+  const saved = new Map<string, string | undefined>();
+  for (const k of prevKeys) saved.set(k, process.env[k]);
+
+  let evalCalls = 0;
+  let allowNext = true;
+  const server = net.createServer((socket) => {
+    socket.on('data', (chunk) => {
+      const text = chunk.toString('utf8');
+      if (text.includes('PING')) {
+        socket.write('+PONG\r\n');
+      } else if (text.includes('AUTH')) {
+        socket.write('+OK\r\n');
+      } else if (text.includes('EVAL')) {
+        evalCalls += 1;
+        socket.write(allowNext ? '*2\r\n:1\r\n:4\r\n' : '*2\r\n:0\r\n:6\r\n');
+      }
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as net.AddressInfo;
+
+  try {
+    resetNodeRedisStoreForTests();
+    resetRateLimitStoreForTests();
+    delete process.env['REDIS_REST_URL'];
+    delete process.env['REDIS_REST_TOKEN'];
+    delete process.env['REDIS_HOST'];
+    delete process.env['REDIS_PORT'];
+    delete process.env['REDIS_URL'];
+    process.env['RATE_LIMIT_BACKEND'] = 'redis';
+    process.env['RATE_LIMIT_FAILURE_MODE'] = 'fail_closed';
+
+    // Missing URL reports redis_configured_unattached.
+    const unattached = await probeNodeRedisHealth();
+    assert.equal(unattached.reachable, false);
+    assert.equal(unattached.mode, 'redis_configured_unattached');
+
+    // Point at ephemeral RESP2 Redis server.
+    process.env['REDIS_URL'] = `redis://127.0.0.1:${addr.port}`;
+    resetNodeRedisStoreForTests();
+
+    const healthy = await probeNodeRedisHealth();
+    assert.equal(healthy.reachable, true);
+    assert.equal(healthy.mode, 'redis_distributed');
+
+    // Allowed request consumes Redis quota.
+    allowNext = true;
+    const allowedRes = await enforceNodeRedisRateLimit(
+      new Request('https://meridian.internal/api/v1/pipelines', { method: 'GET' }),
+    );
+    assert.ok(allowedRes);
+    assert.equal(allowedRes.allowed, true);
+    assert.equal(allowedRes.backend, 'redis_distributed');
+    assert.equal(evalCalls, 1);
+
+    // Request already enforced at Edge via HTTP Redis REST is not double-counted.
+    const skippedRes = await enforceNodeRedisRateLimit(
+      new Request('https://meridian.internal/api/v1/pipelines', {
+        method: 'GET',
+        headers: { [INTERNAL_RL_ENFORCED_HEADER]: 'redis_distributed' },
+      }),
+    );
+    assert.equal(skippedRes, null);
+    assert.equal(evalCalls, 1);
+
+    // Denied request throws RateLimitExceededError (HTTP 429 + Retry-After/Mode headers).
+    allowNext = false;
+    await assert.rejects(
+      () =>
+        enforceNodeRedisRateLimit(
+          new Request('https://meridian.internal/api/v1/pipelines', { method: 'POST' }),
+        ),
+      (err: unknown) => {
+        assert.ok(err instanceof RateLimitExceededError);
+        assert.equal(err.status, 429);
+        assert.ok(err.headers['Retry-After']);
+        assert.equal(err.headers['X-RateLimit-Bucket'], 'mutation');
+        assert.equal(err.headers['X-RateLimit-Mode'], 'redis_distributed');
+        return true;
+      },
+    );
+    assert.equal(evalCalls, 2);
+
+    // After server stops, probeNodeRedisHealth surfaces redis_degraded_fail_closed.
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    const down = await probeNodeRedisHealth();
+    assert.equal(down.reachable, false);
+    assert.equal(down.mode, 'redis_degraded_fail_closed');
+  } finally {
+    resetNodeRedisStoreForTests();
+    resetRateLimitStoreForTests();
+    for (const k of prevKeys) {
+      const val = saved.get(k);
+      if (val === undefined) delete process.env[k];
+      else process.env[k] = val;
+    }
+    if (server.listening) {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   }
 });

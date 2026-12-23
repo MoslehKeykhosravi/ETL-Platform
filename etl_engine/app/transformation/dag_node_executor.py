@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import operator
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from ..exceptions import PermanentConfigurationError
@@ -76,6 +77,9 @@ COMPONENT_OPERATION_MAP: dict[str, str] = {
     "range_filter": "range_filter",
     "sql_transform": "sql_transform",
     "sql_transformation": "sql_transform",
+    "timeline": "timeline",
+    "tr_timeline": "timeline",
+    "chronological_timeline": "timeline",
 }
 
 
@@ -285,6 +289,177 @@ def _execute_aggregate(
         output_rows=len(output),
         rejected_count=0,
         operation="aggregate",
+    )
+
+
+_TIMELINE_INTERVALS = ("none", "minute", "hour", "day", "week", "month", "quarter", "year")
+_TIMELINE_NULL_POLICIES = ("last", "first", "drop", "quarantine")
+
+
+def _parse_timeline_dt(value: Any) -> datetime | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+    text = str(value).strip()
+    if not text:
+        return None
+    normalized = text[:-1] + "+00:00" if text.endswith("Z") else text
+    try:
+        dt = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+
+def _format_timeline_bucket(dt: datetime, interval: str) -> str:
+    if interval == "minute":
+        return dt.strftime("%Y-%m-%dT%H:%M:00Z")
+    if interval == "hour":
+        return dt.strftime("%Y-%m-%dT%H:00:00Z")
+    if interval == "day":
+        return dt.strftime("%Y-%m-%d")
+    if interval == "week":
+        monday = dt - timedelta(days=dt.weekday())
+        return monday.strftime("%Y-%m-%d")
+    if interval == "month":
+        return dt.strftime("%Y-%m")
+    if interval == "quarter":
+        q = ((dt.month - 1) // 3) + 1
+        return f"{dt.year}-Q{q}"
+    if interval == "year":
+        return dt.strftime("%Y")
+    return dt.isoformat()
+
+
+def _validate_timeline_config(
+    node_id: str,
+    component_id: str,
+    config: dict[str, Any],
+) -> tuple[str, str, str, bool, datetime | None, datetime | None, str]:
+    date_col = str(config.get("dateColumn") or "").strip()
+    if not date_col:
+        raise PermanentConfigurationError(
+            f"Node '{node_id}' ({component_id}) requires 'dateColumn' in config."
+        )
+    sort_order = str(config.get("sortOrder") or "asc").strip().lower()
+    if sort_order not in ("asc", "desc"):
+        raise PermanentConfigurationError(
+            f"Node '{node_id}' ({component_id}) has unsupported sortOrder '{sort_order}'. Allowed: asc, desc."
+        )
+    interval = str(config.get("interval") or "none").strip().lower()
+    if interval not in _TIMELINE_INTERVALS:
+        raise PermanentConfigurationError(
+            f"Node '{node_id}' ({component_id}) has unsupported interval '{interval}'."
+        )
+    group_by_interval = bool(config.get("groupByInterval", False))
+    if group_by_interval and interval == "none":
+        raise PermanentConfigurationError(
+            f"Node '{node_id}' ({component_id}) requires an interval other than 'none' when groupByInterval is enabled."
+        )
+    null_handling = str(config.get("nullHandling") or "last").strip().lower()
+    if null_handling not in _TIMELINE_NULL_POLICIES:
+        raise PermanentConfigurationError(
+            f"Node '{node_id}' ({component_id}) has unsupported nullHandling '{null_handling}'."
+        )
+
+    start_raw = str(config.get("startDate") or "").strip()
+    end_raw = str(config.get("endDate") or "").strip()
+    start_dt = _parse_timeline_dt(start_raw) if start_raw else None
+    if start_raw and start_dt is None:
+        raise PermanentConfigurationError(
+            f"Node '{node_id}' ({component_id}) has invalid startDate '{start_raw}'."
+        )
+    end_dt = _parse_timeline_dt(end_raw) if end_raw else None
+    if end_raw and end_dt is None:
+        raise PermanentConfigurationError(
+            f"Node '{node_id}' ({component_id}) has invalid endDate '{end_raw}'."
+        )
+    # Treat bare YYYY-MM-DD end boundary as inclusive through end of day.
+    if end_dt is not None and len(end_raw) == 10:
+        end_dt = end_dt.replace(hour=23, minute=59, second=59, microsecond=999999)
+    if start_dt is not None and end_dt is not None and start_dt > end_dt:
+        raise PermanentConfigurationError(
+            f"Node '{node_id}' ({component_id}) startDate must not be after endDate."
+        )
+    return date_col, sort_order, interval, group_by_interval, start_dt, end_dt, null_handling
+
+
+def _execute_timeline(
+    node_id: str,
+    component_id: str,
+    config: dict[str, Any],
+    rows: list[dict[str, Any]],
+) -> DagNodeTransformResult:
+    date_col, sort_order, interval, group_by_interval, start_dt, end_dt, null_handling = _validate_timeline_config(
+        node_id, component_id, config
+    )
+    descending = sort_order == "desc"
+    valid_entries: list[tuple[datetime, dict[str, Any]]] = []
+    invalid_rows: list[dict[str, Any]] = []
+    rejected_rows: list[dict[str, Any]] = []
+
+    for row in rows:
+        dt = _parse_timeline_dt(row.get(date_col))
+        if dt is None:
+            if null_handling == "drop":
+                continue
+            if null_handling == "quarantine":
+                bad = dict(row)
+                bad["_reject_reason"] = f"invalid_or_null_date:{date_col}"
+                rejected_rows.append(bad)
+                continue
+            kept_invalid = dict(row)
+            if interval != "none":
+                kept_invalid["timeline_bucket"] = None
+            invalid_rows.append(kept_invalid)
+            continue
+
+        if start_dt is not None and dt < start_dt:
+            continue
+        if end_dt is not None and dt > end_dt:
+            continue
+
+        enriched = dict(row)
+        if interval != "none":
+            enriched["timeline_bucket"] = _format_timeline_bucket(dt, interval)
+        valid_entries.append((dt, enriched))
+
+    if group_by_interval:
+        buckets: dict[str, int] = {}
+        for _dt, r in valid_entries:
+            key = str(r["timeline_bucket"])
+            buckets[key] = buckets.get(key, 0) + 1
+        grouped_rows = [
+            {"timeline_bucket": bkey, "record_count": count}
+            for bkey, count in sorted(buckets.items(), key=lambda kv: kv[0], reverse=descending)
+        ]
+        if invalid_rows:
+            null_bucket = {"timeline_bucket": None, "record_count": len(invalid_rows)}
+            grouped_rows = [null_bucket, *grouped_rows] if null_handling == "first" else [*grouped_rows, null_bucket]
+        return DagNodeTransformResult(
+            rows=grouped_rows,
+            rejected_rows=rejected_rows,
+            input_rows=len(rows),
+            output_rows=len(grouped_rows),
+            rejected_count=len(rejected_rows),
+            operation=f"timeline:group:{interval}:{sort_order}",
+        )
+
+    valid_entries.sort(key=lambda item: item[0], reverse=descending)
+    ordered_valid = [r for _dt, r in valid_entries]
+    if null_handling == "first":
+        output = [*invalid_rows, *ordered_valid]
+    else:
+        output = [*ordered_valid, *invalid_rows]
+
+    return DagNodeTransformResult(
+        rows=output,
+        rejected_rows=rejected_rows,
+        input_rows=len(rows),
+        output_rows=len(output),
+        rejected_count=len(rejected_rows),
+        operation=f"timeline:{sort_order}" if interval == "none" else f"timeline:{interval}:{sort_order}",
     )
 
 
@@ -504,6 +679,9 @@ def execute_dag_transform_node(
 
     if op == "aggregate":
         return _execute_aggregate(node_id, component_id, config, combined)
+
+    if op == "timeline":
+        return _execute_timeline(node_id, component_id, config, combined)
 
     if op == "conditional":
         target = str(config.get("targetColumn") or "").strip()
@@ -834,6 +1012,130 @@ def execute_dag_transform_node_streaming(
             output_rows=out_count,
             rejected_count=0,
             operation="aggregate:streaming",
+        )
+
+    # 2b. Timeline (streaming bucket-group aggregation or external chronological sort).
+    if op == "timeline":
+        date_col, sort_order, interval, group_by_interval, start_dt, end_dt, null_handling = _validate_timeline_config(
+            node_id, component_id, config
+        )
+        descending = sort_order == "desc"
+        if group_by_interval:
+            buckets: dict[str, int] = {}
+            invalid_count = 0
+            input_rows = 0
+            rejected_count = 0
+            rej_buf: list[dict[str, Any]] = []
+            for src in upstream_sources:
+                for batch in _iter_source_batches(src):
+                    _cancel_guard()
+                    for row in batch:
+                        input_rows += 1
+                        dt = _parse_timeline_dt(row.get(date_col))
+                        if dt is None:
+                            if null_handling == "drop":
+                                continue
+                            if null_handling == "quarantine":
+                                bad = dict(row)
+                                bad["_reject_reason"] = f"invalid_or_null_date:{date_col}"
+                                rej_buf.append(bad)
+                                if len(rej_buf) >= safe_chunk:
+                                    output_writer.write_batch("rejected", rej_buf)
+                                    rejected_count += len(rej_buf)
+                                    rej_buf.clear()
+                                continue
+                            invalid_count += 1
+                            continue
+                        if start_dt is not None and dt < start_dt:
+                            continue
+                        if end_dt is not None and dt > end_dt:
+                            continue
+                        bkey = _format_timeline_bucket(dt, interval)
+                        buckets[bkey] = buckets.get(bkey, 0) + 1
+            if rej_buf:
+                output_writer.write_batch("rejected", rej_buf)
+                rejected_count += len(rej_buf)
+            grouped_rows = [
+                {"timeline_bucket": bkey, "record_count": count}
+                for bkey, count in sorted(buckets.items(), key=lambda kv: kv[0], reverse=descending)
+            ]
+            if invalid_count > 0:
+                null_row = {"timeline_bucket": None, "record_count": invalid_count}
+                grouped_rows = [null_row, *grouped_rows] if null_handling == "first" else [*grouped_rows, null_row]
+            if grouped_rows:
+                output_writer.write_batch(out_layer, grouped_rows)
+            return StreamingDagTransformResult(
+                staged_writer=output_writer,
+                staged_layer=out_layer,
+                input_rows=input_rows,
+                output_rows=len(grouped_rows),
+                rejected_count=rejected_count,
+                operation=f"timeline:group:{interval}:{sort_order}:streaming",
+            )
+
+        # Non-grouped timeline: materialize filtered/enriched rows in bounded runs and write in chronological order.
+        input_rows = 0
+        out_count = 0
+        rejected_count = 0
+        valid_entries: list[tuple[datetime, dict[str, Any]]] = []
+        invalid_rows: list[dict[str, Any]] = []
+        rej_buf = []
+        for src in upstream_sources:
+            for batch in _iter_source_batches(src):
+                _cancel_guard()
+                for row in batch:
+                    input_rows += 1
+                    dt = _parse_timeline_dt(row.get(date_col))
+                    if dt is None:
+                        if null_handling == "drop":
+                            continue
+                        if null_handling == "quarantine":
+                            bad = dict(row)
+                            bad["_reject_reason"] = f"invalid_or_null_date:{date_col}"
+                            rej_buf.append(bad)
+                            if len(rej_buf) >= safe_chunk:
+                                output_writer.write_batch("rejected", rej_buf)
+                                rejected_count += len(rej_buf)
+                                rej_buf.clear()
+                            continue
+                        kept = dict(row)
+                        if interval != "none":
+                            kept["timeline_bucket"] = None
+                        invalid_rows.append(kept)
+                        continue
+                    if start_dt is not None and dt < start_dt:
+                        continue
+                    if end_dt is not None and dt > end_dt:
+                        continue
+                    if len(valid_entries) + len(invalid_rows) >= max_in_memory_rows:
+                        raise PermanentConfigurationError(
+                            f"Timeline node '{node_id}' ({component_id}) exceeded max_in_memory_rows "
+                            f"({max_in_memory_rows}) for non-grouped ordering. Enable groupByInterval or narrow date bounds."
+                        )
+                    enriched = dict(row)
+                    if interval != "none":
+                        enriched["timeline_bucket"] = _format_timeline_bucket(dt, interval)
+                    valid_entries.append((dt, enriched))
+        if rej_buf:
+            output_writer.write_batch("rejected", rej_buf)
+            rejected_count += len(rej_buf)
+        valid_entries.sort(key=lambda item: item[0], reverse=descending)
+        ordered = (
+            [*invalid_rows, *(r for _dt, r in valid_entries)]
+            if null_handling == "first"
+            else [*(r for _dt, r in valid_entries), *invalid_rows]
+        )
+        for i in range(0, len(ordered), safe_chunk):
+            chunk = ordered[i : i + safe_chunk]
+            output_writer.write_batch(out_layer, chunk)
+            out_count += len(chunk)
+        return StreamingDagTransformResult(
+            staged_writer=output_writer,
+            staged_layer=out_layer,
+            input_rows=input_rows,
+            output_rows=out_count,
+            rejected_count=rejected_count,
+            operation=f"timeline:{sort_order}:streaming" if interval == "none" else f"timeline:{interval}:{sort_order}:streaming",
         )
 
     # 3. External disk-backed merge sort (bounded sorted run files merged with heapq.merge).

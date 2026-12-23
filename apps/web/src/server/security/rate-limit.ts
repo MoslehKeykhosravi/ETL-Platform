@@ -16,6 +16,7 @@ export type RateLimitFailureMode = 'fail_open_local' | 'fail_closed';
 export type RateLimitActiveMode =
   | 'memory_local'
   | 'redis_distributed'
+  | 'redis_node_handler'
   | 'redis_configured_unattached'
   | 'redis_degraded_local_fallback'
   | 'redis_degraded_fail_closed';
@@ -413,6 +414,12 @@ export function setDistributedRateLimitStore(store: DistributedRateLimitStore | 
     lastDegradedReason = null;
     lastDegradedAtMs = null;
   }
+}
+
+export function hasEdgeRestStore(): boolean {
+  const restUrl = process.env['REDIS_REST_URL']?.trim();
+  const restToken = process.env['REDIS_REST_TOKEN']?.trim();
+  return Boolean(restUrl && restToken);
 }
 
 function getOrInitEdgeRestStore(): DistributedRateLimitStore | null {

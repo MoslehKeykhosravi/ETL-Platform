@@ -121,9 +121,19 @@ function EtlNodeComponent({ data, selected }: NodeProps<DesignerFlowNode>) {
       ? 'Select connection & objects'
       : data.componentId === 'tr_join'
         ? `${String(data.config.joinType ?? 'INNER').toUpperCase()} JOIN`
-        : tableName
-          ? `${schemaName ? `${schemaName}.` : ''}${tableName}`
-          : data.shortDescription ?? data.componentId;
+        : data.componentId === 'tr_timeline'
+          ? (() => {
+              const col = String(data.config.dateColumn ?? '').trim();
+              if (!col) return 'Select date column';
+              const order = String(data.config.sortOrder ?? 'asc');
+              const interval = String(data.config.interval ?? 'none');
+              return interval !== 'none'
+                ? `${col} · ${order} · ${interval}${data.config.groupByInterval ? ' (grouped)' : ''}`
+                : `${col} · ${order}`;
+            })()
+          : tableName
+            ? `${schemaName ? `${schemaName}.` : ''}${tableName}`
+            : data.shortDescription ?? data.componentId;
 
   const driverOrRuntime =
     isSourceObjectNode && isStoredProcedure

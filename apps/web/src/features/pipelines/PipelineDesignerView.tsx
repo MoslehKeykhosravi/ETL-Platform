@@ -19,6 +19,7 @@ import {
   Database,
   Download,
   FileCode2,
+  GanttChart,
   Link2,
   Plus,
   Save,
@@ -91,6 +92,22 @@ const NODE_META: Record<
     defaultLabel: 'Polars Transform',
     defaultConfig: { operation: 'deduplicate_by_pk', engine: 'polars' },
   },
+  timeline: {
+    titleEn: 'Timeline',
+    titleFa: 'خط زمانی',
+    icon: GanttChart,
+    accentClass: 'text-violet-600 dark:text-violet-400',
+    defaultLabel: 'Timeline',
+    defaultConfig: {
+      dateColumn: '',
+      sortOrder: 'asc',
+      interval: 'none',
+      groupByInterval: false,
+      startDate: '',
+      endDate: '',
+      nullHandling: 'last',
+    },
+  },
   quality_gate: {
     titleEn: 'Quality Gate',
     titleFa: 'گیت کیفیت',
@@ -121,6 +138,7 @@ const PALETTE_ORDER: DesignerNodeKind[] = [
   'source',
   'extract',
   'transform',
+  'timeline',
   'quality_gate',
   'destination',
   'schedule',
@@ -134,6 +152,15 @@ function summarizeNode(node: DesignerNode): string {
       return `${String(node.config['strategy'] ?? 'full')} · ${Number(node.config['batchSize'] ?? 50000).toLocaleString()} rows`;
     case 'transform':
       return `${String(node.config['engine'] ?? 'polars')} · ${String(node.config['operation'] ?? 'transform')}`;
+    case 'timeline': {
+      const col = String(node.config['dateColumn'] ?? '').trim();
+      if (!col) return 'Select date column';
+      const order = String(node.config['sortOrder'] ?? 'asc');
+      const interval = String(node.config['interval'] ?? 'none');
+      return interval !== 'none'
+        ? `${col} · ${order} · ${interval}${node.config['groupByInterval'] ? ' (grouped)' : ''}`
+        : `${col} · ${order}`;
+    }
     case 'quality_gate':
       return String(node.config['rule'] ?? 'Validation rule');
     case 'destination':
@@ -370,7 +397,7 @@ export function PipelineDesignerView() {
     }
     setSaving(true);
     try {
-      const res = await apiRequest<{ pipeline: { code: string; currentVersion: number } }>(
+      const res = await apiRequest<{ pipeline: { id: number; code: string; currentVersion: number } }>(
         '/pipelines',
         {
           method: 'POST',
@@ -380,6 +407,16 @@ export function PipelineDesignerView() {
           }),
         },
       );
+      if (res.pipeline.id) {
+        await apiRequest(`/pipelines/${res.pipeline.id}/graph`, {
+          method: 'PUT',
+          body: JSON.stringify({
+            nodesJson: graph.nodes.map((n) => ({ ...n })),
+            edgesJson: graph.edges.map((e) => ({ ...e })),
+            validationJson: { errorCount, warningCount, diagnostics },
+          }),
+        });
+      }
       setNotice(`Saved draft ${res.pipeline.code} (v${res.pipeline.currentVersion}).`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to save pipeline draft.');
@@ -933,6 +970,112 @@ export function PipelineDesignerView() {
                         onChange={(e) => updateSelectedNodeConfig('operation', e.target.value)}
                         className={`${INPUT_CLASS} font-mono`}
                       />
+                    </div>
+                  </>
+                )}
+
+                {selectedNode.kind === 'timeline' && (
+                  <>
+                    <div>
+                      <label htmlFor="node-tl-date-col" className={LABEL_CLASS}>
+                        Date / Time Column
+                      </label>
+                      <input
+                        id="node-tl-date-col"
+                        value={String(selectedNode.config['dateColumn'] ?? '')}
+                        onChange={(e) => updateSelectedNodeConfig('dateColumn', e.target.value)}
+                        placeholder="created_at"
+                        className={`${INPUT_CLASS} font-mono`}
+                      />
+                    </div>
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label htmlFor="node-tl-order" className={LABEL_CLASS}>
+                          Chronological Order
+                        </label>
+                        <select
+                          id="node-tl-order"
+                          value={String(selectedNode.config['sortOrder'] ?? 'asc')}
+                          onChange={(e) => updateSelectedNodeConfig('sortOrder', e.target.value)}
+                          className={SELECT_CLASS}
+                        >
+                          <option value="asc">asc (oldest first)</option>
+                          <option value="desc">desc (newest first)</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label htmlFor="node-tl-interval" className={LABEL_CLASS}>
+                          Time Interval
+                        </label>
+                        <select
+                          id="node-tl-interval"
+                          value={String(selectedNode.config['interval'] ?? 'none')}
+                          onChange={(e) => updateSelectedNodeConfig('interval', e.target.value)}
+                          className={SELECT_CLASS}
+                        >
+                          <option value="none">none</option>
+                          <option value="minute">minute</option>
+                          <option value="hour">hour</option>
+                          <option value="day">day</option>
+                          <option value="week">week</option>
+                          <option value="month">month</option>
+                          <option value="quarter">quarter</option>
+                          <option value="year">year</option>
+                        </select>
+                      </div>
+                    </div>
+                    <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(selectedNode.config['groupByInterval'])}
+                        onChange={(e) =>
+                          updateSelectedNodeConfig('groupByInterval', e.target.checked)
+                        }
+                        className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 dark:border-slate-700"
+                      />
+                      <span>Group records by selected time interval</span>
+                    </label>
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label htmlFor="node-tl-start" className={LABEL_CLASS}>
+                          Start Date (inclusive)
+                        </label>
+                        <input
+                          id="node-tl-start"
+                          value={String(selectedNode.config['startDate'] ?? '')}
+                          onChange={(e) => updateSelectedNodeConfig('startDate', e.target.value)}
+                          placeholder="2026-01-01"
+                          className={`${INPUT_CLASS} font-mono`}
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="node-tl-end" className={LABEL_CLASS}>
+                          End Date (inclusive)
+                        </label>
+                        <input
+                          id="node-tl-end"
+                          value={String(selectedNode.config['endDate'] ?? '')}
+                          onChange={(e) => updateSelectedNodeConfig('endDate', e.target.value)}
+                          placeholder="2026-12-31"
+                          className={`${INPUT_CLASS} font-mono`}
+                        />
+                      </div>
+                    </div>
+                    <div>
+                      <label htmlFor="node-tl-nulls" className={LABEL_CLASS}>
+                        Null / Invalid Date Handling
+                      </label>
+                      <select
+                        id="node-tl-nulls"
+                        value={String(selectedNode.config['nullHandling'] ?? 'last')}
+                        onChange={(e) => updateSelectedNodeConfig('nullHandling', e.target.value)}
+                        className={SELECT_CLASS}
+                      >
+                        <option value="last">last (keep and place last)</option>
+                        <option value="first">first (keep and place first)</option>
+                        <option value="drop">drop (exclude records)</option>
+                        <option value="quarantine">quarantine (route to rejected)</option>
+                      </select>
                     </div>
                   </>
                 )}

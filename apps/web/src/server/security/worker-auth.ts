@@ -380,6 +380,10 @@ export async function requireAuthenticatedWorker(
   claimedWorkerId?: string | null,
   deps?: WorkerAuthDeps,
 ): Promise<AuthenticatedWorker> {
+  if (!deps) {
+    const { enforceNodeRedisRateLimit } = await import('./rate-limit-node');
+    await enforceNodeRedisRateLimit(request, 'worker');
+  }
   const authHeader = request.headers.get('authorization');
   const headerWorkerId = request.headers.get('x-worker-id')?.trim() || null;
   const effectiveClaimedId = claimedWorkerId?.trim() || headerWorkerId || null;

@@ -172,9 +172,28 @@ export async function buildLiveHealthReport(): Promise<{
     pgItem.detail = dbDetail;
   }
 
+  let redisHealthy = true;
+  if (report.securityReadiness.rateLimitBackend === 'redis') {
+    const { probeNodeRedisHealth } = await import('@/server/security/rate-limit-node');
+    const redisProbe = await probeNodeRedisHealth();
+    redisHealthy = redisProbe.reachable;
+    report.securityReadiness.rateLimitMode = redisProbe.mode as typeof report.securityReadiness.rateLimitMode;
+    const redisItem = report.infrastructure.find((item) => item.id === 'redis');
+    if (redisItem) {
+      redisItem.status = redisProbe.reachable ? 'connected' : 'degraded';
+      redisItem.detail = redisProbe.detail;
+    }
+  }
+
   if (!dbHealthy) {
     report.status = 'degraded';
     return { report, httpStatus: 503 };
+  }
+
+  if (!redisHealthy) {
+    report.status = 'degraded';
+  } else if (report.securityReadiness.rateLimitMode === 'redis_distributed') {
+    report.status = 'ok';
   }
 
   return { report, httpStatus: 200 };

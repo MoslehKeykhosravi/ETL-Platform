@@ -221,28 +221,62 @@ html.dark .gradian-card-glow-violet {
 
 .login-canvas-light {
   background:
-    radial-gradient(65% 55% at 12% 8%, rgba(237, 233, 254, 0.45) 0%, rgba(255, 255, 255, 0) 65%),
-    radial-gradient(55% 45% at 88% 92%, rgba(224, 242, 254, 0.35) 0%, rgba(255, 255, 255, 0) 65%),
-    #ffffff;
+    radial-gradient(62% 48% at 14% 0%, rgba(221, 214, 254, 0.42) 0%, rgba(245, 243, 255, 0.18) 46%, rgba(255, 255, 255, 0) 72%),
+    radial-gradient(45% 42% at 92% 96%, rgba(237, 233, 254, 0.3) 0%, rgba(255, 255, 255, 0) 68%),
+    #fcfcfe;
 }
 
 html.dark .login-canvas-dark {
   background:
-    radial-gradient(65% 55% at 15% 15%, rgba(109, 40, 217, 0.18) 0%, rgba(10, 6, 18, 0) 60%),
-    radial-gradient(55% 55% at 85% 90%, rgba(76, 29, 149, 0.16) 0%, rgba(10, 6, 18, 0) 62%),
-    linear-gradient(145deg, #0c0716 0%, #08060e 58%, #07080d 100%);
+    radial-gradient(60% 50% at 12% 4%, rgba(124, 58, 237, 0.22) 0%, rgba(76, 29, 149, 0.08) 48%, rgba(8, 7, 13, 0) 72%),
+    radial-gradient(50% 48% at 88% 94%, rgba(91, 33, 182, 0.16) 0%, rgba(8, 7, 13, 0) 66%),
+    linear-gradient(155deg, #0d0a16 0%, #08070d 58%, #06060b 100%);
 }
 
 .login-arcs-panel {
   background:
-    radial-gradient(75% 75% at 50% 42%, rgba(255, 255, 255, 0.96) 0%, rgba(243, 239, 255, 0.88) 42%, rgba(224, 215, 254, 0.65) 100%),
-    linear-gradient(160deg, #faf9ff 0%, #ede8ff 50%, #e4dcfe 100%);
+    radial-gradient(85% 70% at 50% 10%, rgba(237, 233, 254, 0.62) 0%, rgba(248, 246, 255, 0.5) 45%, rgba(255, 255, 255, 0.92) 100%),
+    linear-gradient(155deg, #f8f6ff 0%, #f1ecff 46%, #faf9ff 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.9),
+    0 24px 60px -32px rgba(76, 29, 149, 0.18);
 }
 
 html.dark .login-arcs-panel {
   background:
-    radial-gradient(72% 72% at 50% 44%, rgba(124, 58, 237, 0.24) 0%, rgba(46, 16, 101, 0.2) 45%, rgba(10, 7, 18, 0.98) 100%),
-    linear-gradient(160deg, #120a24 0%, #0b0716 55%, #07060d 100%);
+    radial-gradient(82% 72% at 50% 16%, rgba(124, 58, 237, 0.26) 0%, rgba(56, 24, 114, 0.18) 48%, rgba(10, 8, 18, 0.96) 100%),
+    linear-gradient(160deg, #130c25 0%, #0c0818 52%, #07060d 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.08),
+    0 28px 70px -30px rgba(0, 0, 0, 0.78);
+}
+
+.login-arc-sphere {
+  background: radial-gradient(
+    circle at 32% 28%,
+    rgba(255, 255, 255, 0.98) 0%,
+    rgba(252, 251, 255, 0.94) 56%,
+    rgba(233, 226, 254, 0.86) 86%,
+    rgba(209, 196, 252, 0.65) 100%
+  );
+  box-shadow:
+    0 0 0 1px rgba(167, 139, 250, 0.26),
+    inset 0 2px 32px rgba(255, 255, 255, 0.95),
+    -18px -12px 54px -22px rgba(124, 58, 237, 0.18);
+}
+
+html.dark .login-arc-sphere {
+  background: radial-gradient(
+    circle at 32% 28%,
+    rgba(46, 30, 84, 0.52) 0%,
+    rgba(22, 15, 42, 0.62) 56%,
+    rgba(13, 9, 26, 0.82) 86%,
+    rgba(124, 58, 237, 0.24) 100%
+  );
+  box-shadow:
+    0 0 0 1px rgba(167, 139, 250, 0.18),
+    inset 0 1px 28px rgba(196, 181, 253, 0.08),
+    -18px -12px 60px -24px rgba(124, 58, 237, 0.34);
 }
 
 .soft-surface-card {

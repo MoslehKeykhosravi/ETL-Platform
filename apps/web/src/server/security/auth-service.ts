@@ -9,6 +9,7 @@ import {
   resolveScopedTenantFilter,
 } from './rbac';
 import { listTenantIdsForUser, upsertUserFromVerifiedToken } from '@/server/modules/users/repository';
+import { enforceNodeRedisRateLimit } from './rate-limit-node';
 
 /**
  * Constant-time verification of `ETL_WORKER_API_TOKEN`.
@@ -48,6 +49,7 @@ export function matchesWorkerBearerToken(
  * and loads verified `tenant_users` memberships.
  */
 export async function requireActor(request: Request): Promise<ActorContext> {
+  await enforceNodeRedisRateLimit(request);
   const authHeader = request.headers.get('authorization');
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
     throw new UnauthorizedError('Unauthorized: Missing bearer token');

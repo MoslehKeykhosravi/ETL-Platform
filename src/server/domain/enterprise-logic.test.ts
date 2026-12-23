@@ -306,3 +306,107 @@ test('multi-schema and multi-source object nodes compile independently without d
   assert.equal(invalidMode.valid, false);
   assert.ok(invalidMode.issues.some((i) => i.code === 'UNSUPPORTED_EXTRACTION_MODE'));
 });
+
+test('timeline component registers in transformations and validates chronological configuration', () => {
+  const def = getComponentById('tr_timeline');
+  assert.ok(def);
+  assert.equal(def.name, 'Timeline');
+  assert.equal(def.category, 'transformations');
+  assert.equal(def.icon, 'GanttChart');
+  assert.equal(
+    def.shortDescription,
+    'Organize, filter, and process records based on chronological information.',
+  );
+
+  const validGraph = {
+    nodes: [
+      {
+        id: 's1',
+        componentId: 'src_sqlserver',
+        label: 'Orders',
+        category: 'sources' as const,
+        config: { connectionId: '1', database: 'ERP', schema: 'dbo', table: 'Orders', driver: 'adbc', extractionMode: 'full' },
+      },
+      {
+        id: 'tl1',
+        componentId: 'tr_timeline',
+        label: 'Order Timeline',
+        category: 'transformations' as const,
+        config: {
+          dateColumn: 'order_date',
+          sortOrder: 'desc',
+          interval: 'month',
+          groupByInterval: true,
+          startDate: '2026-01-01',
+          endDate: '2026-12-31',
+          nullHandling: 'quarantine',
+        },
+      },
+      {
+        id: 'd1',
+        componentId: 'dst_clickhouse',
+        label: 'DW',
+        category: 'destinations' as const,
+        config: { connectionId: '2', database: 'dw', table: 'orders_monthly' },
+      },
+    ],
+    edges: [
+      { id: 'e1', source: 's1', target: 'tl1' },
+      { id: 'e2', source: 'tl1', target: 'd1' },
+    ],
+  };
+
+  const validRes = validatePipelineGraph(validGraph);
+  assert.equal(validRes.valid, true);
+  assert.deepEqual(validRes.executionOrder, ['s1', 'tl1', 'd1']);
+  const plan = compileExecutionPlan(validGraph);
+  assert.equal(plan.valid, true);
+  assert.equal(plan.steps.length, 3);
+
+  const invalidRes = validatePipelineGraph({
+    nodes: [
+      {
+        id: 'tl_bad_1',
+        componentId: 'tr_timeline',
+        label: 'Bad Timeline 1',
+        category: 'transformations',
+        config: {
+          dateColumn: '   ',
+          sortOrder: 'sideways',
+          interval: 'none',
+          groupByInterval: true,
+          nullHandling: 'ignore',
+          startDate: 'not-a-date',
+          endDate: 'also-invalid',
+        },
+      },
+      {
+        id: 'tl_bad_2',
+        componentId: 'tr_timeline',
+        label: 'Bad Timeline 2',
+        category: 'transformations',
+        config: {
+          dateColumn: 'event_at',
+          sortOrder: 'asc',
+          interval: 'decade',
+          groupByInterval: false,
+          nullHandling: 'last',
+          startDate: '2026-12-31',
+          endDate: '2026-01-01',
+        },
+      },
+    ],
+    edges: [],
+  });
+  assert.equal(invalidRes.valid, false);
+  const codes = new Set(invalidRes.issues.map((i) => i.code));
+  assert.equal(codes.has('TIMELINE_MISSING_DATE_COLUMN'), true);
+  assert.equal(codes.has('TIMELINE_INVALID_SORT_ORDER'), true);
+  assert.equal(codes.has('TIMELINE_INVALID_INTERVAL'), true);
+  assert.equal(codes.has('TIMELINE_GROUP_REQUIRES_INTERVAL'), true);
+  assert.equal(codes.has('TIMELINE_INVALID_NULL_HANDLING'), true);
+  assert.equal(codes.has('TIMELINE_INVALID_START_DATE'), true);
+  assert.equal(codes.has('TIMELINE_INVALID_END_DATE'), true);
+  assert.equal(codes.has('TIMELINE_INVALID_DATE_RANGE'), true);
+});
+
