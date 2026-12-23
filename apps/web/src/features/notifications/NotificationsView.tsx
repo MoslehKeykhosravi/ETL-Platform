@@ -137,7 +137,7 @@ export function NotificationsView() {
                   className={INPUT_CLASS}
                   value={name}
                   onChange={(e) => setName(e.target.value)}
-                  placeholder="DataOps On-Call"
+                  placeholder="Platform On-Call"
                   required
                 />
               </div>

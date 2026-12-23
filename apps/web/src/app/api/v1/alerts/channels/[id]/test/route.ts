@@ -38,7 +38,7 @@ export async function POST(
       target: record.target,
       event: 'test_notification',
       severity: 'INFO',
-      title: 'Meridian DataOps Test Alert',
+      title: 'Meridian Test Alert',
       message: `Connectivity verification requested by ${actor.email} for channel "${record.channel.name}".`,
       resource: record.channel.name,
     });

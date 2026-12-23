@@ -1,17 +1,20 @@
-# Full-stack Meridian DataOps local / staging orchestration.
+# Full-stack Meridian local / staging orchestration.
 # Configure secrets via a local .env file (never commit real secrets).
+# All infrastructure ports bind to 127.0.0.1 by default to avoid public exposure.
 # Usage: docker compose up --build
 
 services:
   postgres:
-    image: postgres:16-alpine
+    image: postgres:16.6-alpine
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     environment:
       POSTGRES_DB: ${SQL_DB_NAME:-meridian_etl}
       POSTGRES_USER: ${SQL_USER:-meridian}
       POSTGRES_PASSWORD: ${SQL_PASSWORD:?Set SQL_PASSWORD in .env}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -21,15 +24,17 @@ services:
       retries: 5
 
   clickhouse:
-    image: clickhouse/clickhouse-server:24.8-alpine
+    image: clickhouse/clickhouse-server:24.8.8.17-alpine
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     environment:
       CLICKHOUSE_DB: ${CLICKHOUSE_DATABASE:-default}
       CLICKHOUSE_USER: ${CLICKHOUSE_USER:-default}
       CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-}
     ports:
-      - "8123:8123"
-      - "9000:9000"
+      - "127.0.0.1:8123:8123"
+      - "127.0.0.1:9000:9000"
     volumes:
       - clickhouse_data:/var/lib/clickhouse
     healthcheck:
@@ -39,11 +44,13 @@ services:
       retries: 5
 
   redis:
-    image: redis:7-alpine
+    image: redis:7.4.2-alpine
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     command: ["redis-server", "--appendonly", "yes"]
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     volumes:
       - redis_data:/data
     healthcheck:
@@ -59,9 +66,9 @@ services:
     volumes:
       - ./infra/otel/otel-collector-config.yaml:/etc/otelcol-contrib/config.yaml:ro
     ports:
-      - "4317:4317"
-      - "4318:4318"
-      - "8889:8889"
+      - "127.0.0.1:4317:4317"
+      - "127.0.0.1:4318:4318"
+      - "127.0.0.1:8889:8889"
     healthcheck:
       test: ["CMD", "wget", "--spider", "-q", "http://127.0.0.1:13133/"]
       interval: 15s
@@ -69,6 +76,61 @@ services:
       retries: 5
     security_opt:
       - no-new-privileges:true
+
+  web:
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      SQL_HOST: postgres
+      SQL_PORT: "5432"
+      SQL_DB_NAME: ${SQL_DB_NAME:-meridian_etl}
+      SQL_USER: ${SQL_USER:-meridian}
+      SQL_PASSWORD: ${SQL_PASSWORD:?Set SQL_PASSWORD in .env}
+      SECRET_ENCRYPTION_KEY: ${SECRET_ENCRYPTION_KEY:?Set SECRET_ENCRYPTION_KEY in .env}
+      SECRET_ENCRYPTION_KEY_VERSION: ${SECRET_ENCRYPTION_KEY_VERSION:-1}
+      SECRET_ENCRYPTION_PREVIOUS_KEYS: ${SECRET_ENCRYPTION_PREVIOUS_KEYS:-}
+      CREDENTIAL_ENVELOPE_KEY: ${CREDENTIAL_ENVELOPE_KEY:?Set CREDENTIAL_ENVELOPE_KEY in .env}
+      CREDENTIAL_ENVELOPE_PREVIOUS_KEYS: ${CREDENTIAL_ENVELOPE_PREVIOUS_KEYS:-}
+      ETL_WORKER_API_URL: ${ETL_WORKER_API_URL:-${ETL_WORKER_URL:-http://etl-worker:8080}}
+      ETL_WORKER_TOKENS_JSON: ${ETL_WORKER_TOKENS_JSON:?Set ETL_WORKER_TOKENS_JSON in .env (per-worker credentials JSON)}
+      ETL_ALLOW_LEGACY_SHARED_WORKER_TOKEN: "false"
+      ETL_WORKER_DISPATCH_MODE: ${ETL_WORKER_DISPATCH_MODE:-pull}
+      CLICKHOUSE_HOST: clickhouse
+      CLICKHOUSE_PORT: "8123"
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+      RATE_LIMIT_BACKEND: ${RATE_LIMIT_BACKEND:-redis}
+      RATE_LIMIT_FAILURE_MODE: ${RATE_LIMIT_FAILURE_MODE:-fail_open_local}
+      TRUST_PROXY_HEADERS: ${TRUST_PROXY_HEADERS:-false}
+      TRUSTED_PROXY_HOPS: ${TRUSTED_PROXY_HOPS:-1}
+      AIRFLOW_API_URL: ${AIRFLOW_API_URL:-${AIRFLOW_BASE_URL:-${AIRFLOW_URL:-}}}
+      PARQUET_STORAGE_ROOT: /data
+      FIREBASE_PROJECT_ID: ${FIREBASE_PROJECT_ID:-}
+      OTEL_SERVICE_NAME: meridian-control-plane
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4318}
+      RATE_LIMIT_MULTIPLIER: ${RATE_LIMIT_MULTIPLIER:-1}
+      DISABLE_HSTS: ${DISABLE_HSTS:-false}
+    ports:
+      - "3000:3000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      otel-collector:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/v1/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
 
   etl-worker:
     build:
@@ -99,58 +161,18 @@ services:
       CLICKHOUSE_SECURE: "false"
       SOURCE_SQLSERVER_ADBC_URI: ${SOURCE_SQLSERVER_ADBC_URI:-}
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     volumes:
       - etl_data:/data
     depends_on:
+      web:
+        condition: service_healthy
       clickhouse:
         condition: service_healthy
       otel-collector:
         condition: service_healthy
-
-  web:
-    build:
-      context: .
-      dockerfile: apps/web/Dockerfile
-    restart: unless-stopped
-    security_opt:
-      - no-new-privileges:true
-    environment:
-      NODE_ENV: production
-      PORT: "3000"
-      SQL_HOST: postgres
-      SQL_PORT: "5432"
-      SQL_DB_NAME: ${SQL_DB_NAME:-meridian_etl}
-      SQL_USER: ${SQL_USER:-meridian}
-      SQL_PASSWORD: ${SQL_PASSWORD:?Set SQL_PASSWORD in .env}
-      SECRET_ENCRYPTION_KEY: ${SECRET_ENCRYPTION_KEY:?Set SECRET_ENCRYPTION_KEY in .env}
-      CREDENTIAL_ENVELOPE_KEY: ${CREDENTIAL_ENVELOPE_KEY:?Set CREDENTIAL_ENVELOPE_KEY in .env}
-      ETL_WORKER_API_URL: ${ETL_WORKER_API_URL:-${ETL_WORKER_URL:-http://etl-worker:8080}}
-      ETL_WORKER_TOKENS_JSON: ${ETL_WORKER_TOKENS_JSON:?Set ETL_WORKER_TOKENS_JSON in .env (per-worker credentials JSON)}
-      ETL_ALLOW_LEGACY_SHARED_WORKER_TOKEN: "false"
-      ETL_WORKER_DISPATCH_MODE: ${ETL_WORKER_DISPATCH_MODE:-pull}
-      CLICKHOUSE_HOST: clickhouse
-      CLICKHOUSE_PORT: "8123"
-      REDIS_HOST: redis
-      REDIS_PORT: "6379"
-      AIRFLOW_API_URL: ${AIRFLOW_API_URL:-${AIRFLOW_BASE_URL:-${AIRFLOW_URL:-}}}
-      PARQUET_STORAGE_ROOT: /data
-      FIREBASE_PROJECT_ID: ${FIREBASE_PROJECT_ID:-}
-      OTEL_SERVICE_NAME: meridian-dataops-control-plane
-      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4318}
-      RATE_LIMIT_MULTIPLIER: ${RATE_LIMIT_MULTIPLIER:-1}
-      DISABLE_HSTS: ${DISABLE_HSTS:-false}
-    ports:
-      - "3000:3000"
-    depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-      otel-collector:
-        condition: service_healthy
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/v1/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      test: ["CMD", "python", "-c", "import urllib.request, sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3).status == 200 else 1)"]
       interval: 15s
       timeout: 5s
       retries: 5

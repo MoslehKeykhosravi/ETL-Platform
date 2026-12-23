@@ -73,7 +73,7 @@ export function getEnvReadiness() {
     isEnvPresent('OTEL_EXPORTER_OTLP_ENDPOINT') ||
     isEnvPresent('OTEL_EXPORTER_OTLP_TRACES_ENDPOINT');
   const otelServiceName =
-    process.env.OTEL_SERVICE_NAME?.trim() || 'meridian-dataops-control-plane';
+    process.env.OTEL_SERVICE_NAME?.trim() || 'meridian-control-plane';
   const hstsEnabled = process.env.DISABLE_HSTS !== 'true';
 
   return {

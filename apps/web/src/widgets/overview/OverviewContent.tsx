@@ -40,7 +40,7 @@ export function OverviewContent() {
           Phase 7 · Production Readiness, Security Hardening &amp; OpenTelemetry
         </div>
         <h1 className="text-3xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">
-          Meridian DataOps Control Plane
+          Meridian Control Plane
         </h1>
         <p className="max-w-3xl text-sm leading-relaxed text-slate-600 dark:text-slate-400">
           All 20 App Router views and 56 <code className="font-mono text-xs">/api/v1/*</code> route

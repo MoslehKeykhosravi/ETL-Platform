@@ -72,11 +72,11 @@ async function bootstrap() {
 
   const port = Number.parseInt(process.env['PORT'] ?? '3000', 10);
   httpServer.listen(port, '0.0.0.0', () => {
-    console.log(`Meridian DataOps Control Plane listening on http://0.0.0.0:${port}`);
+    console.log(`Meridian Control Plane listening on http://0.0.0.0:${port}`);
   });
 }
 
 bootstrap().catch((err) => {
-  console.error('Failed to start Meridian DataOps server:', err);
+  console.error('Failed to start Meridian server:', err);
   process.exit(1);
 });

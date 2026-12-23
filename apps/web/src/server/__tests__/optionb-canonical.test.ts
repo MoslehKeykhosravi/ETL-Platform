@@ -38,9 +38,9 @@ const SAMPLE_V2_SPEC: ExecutionSpecV2Payload = {
   callbackUrl: 'https://control.example.com/api/internal/v1/executions/exec-orders-20261221-ab12/events',
 };
 
-test('CANONICAL_TABLE_COUNT includes baseline, enterprise, phase11, tenant-scoped governance, and durable queue tables', () => {
-  assert.equal(CANONICAL_TABLE_COUNT, 40);
-  assert.equal(CANONICAL_TABLE_NAMES.length, 40);
+test('CANONICAL_TABLE_COUNT includes baseline, enterprise, phase11, tenant-scoped governance, durable queue, tags, and worker identities tables', () => {
+  assert.equal(CANONICAL_TABLE_COUNT, 43);
+  assert.equal(CANONICAL_TABLE_NAMES.length, 43);
   for (const required of [
     'alert_channels',
     'data_contracts',
@@ -51,6 +51,9 @@ test('CANONICAL_TABLE_COUNT includes baseline, enterprise, phase11, tenant-scope
     'extraction_checkpoints',
     'quarantined_records',
     'execution_jobs',
+    'worker_identities',
+    'tags',
+    'entity_tags',
   ] as const) {
     assert.ok(CANONICAL_TABLE_NAMES.includes(required), `missing ${required}`);
   }

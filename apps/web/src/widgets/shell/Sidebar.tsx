@@ -65,7 +65,7 @@ export function Sidebar() {
             <Layers className="h-5 w-5" />
           </div>
           <div className="min-w-0 leading-tight">
-            <div className="truncate text-sm font-semibold tracking-tight">Meridian DataOps</div>
+            <div className="truncate text-sm font-semibold tracking-tight">Meridian</div>
             <div className="truncate font-mono text-[11px] text-slate-500 dark:text-slate-400">
               Next.js Control Plane
             </div>

@@ -97,8 +97,10 @@ class TestEnterpriseModules(unittest.TestCase):
             compile_dag_stages(nodes, [DagEdge("a", "b"), DagEdge("b", "a")])
 
     def test_duckdb_sql_guardrails(self):
-        ok, _ = validate_duckdb_sql("SELECT * FROM read_parquet('a.parquet')")
+        ok, _ = validate_duckdb_sql("SELECT * FROM upstream_orders")
         self.assertTrue(ok)
+        ok_fs, _ = validate_duckdb_sql("SELECT * FROM read_parquet('a.parquet')")
+        self.assertFalse(ok_fs)
         ok_bad, _ = validate_duckdb_sql("DROP TABLE users")
         self.assertFalse(ok_bad)
 

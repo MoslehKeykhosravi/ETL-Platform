@@ -235,6 +235,7 @@ class ParquetBatchWriter:
             elif isinstance(batch, list) and batch and isinstance(batch[0], dict):
                 self.manifest.schema_signature = [str(k) for k in batch[0].keys()]
 
+        tmp_path: Path | None = None
         try:
             import pyarrow as pa  # type: ignore[import-not-found]
             import pyarrow.parquet as pq  # type: ignore[import-not-found]
@@ -243,7 +244,10 @@ class ParquetBatchWriter:
                 pa.Table.from_batches([batch]) if isinstance(batch, pa.RecordBatch) else batch
             )
             file_path = self._next_part_path(layer, "parquet")
-            pq.write_table(table, str(file_path), compression=None if self._compression == "none" else self._compression)
+            tmp_path = file_path.with_suffix(file_path.suffix + ".tmp")
+            pq.write_table(table, str(tmp_path), compression=None if self._compression == "none" else self._compression)
+            os.replace(tmp_path, file_path)
+            tmp_path = None
         except ImportError as exc:
             if self._require_pyarrow:
                 raise DependencyUnavailableError(
@@ -251,10 +255,21 @@ class ParquetBatchWriter:
                 ) from exc
             # Lightweight local-test serialization when running outside Docker image.
             file_path = self._next_part_path(layer, "ndjson")
+            tmp_path = file_path.with_suffix(file_path.suffix + ".tmp")
             rows = batch.to_pylist() if hasattr(batch, "to_pylist") else batch
-            with file_path.open("w", encoding="utf-8") as fh:
+            with tmp_path.open("w", encoding="utf-8") as fh:
                 for row in rows:
                     fh.write(json.dumps(row, default=str) + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, file_path)
+            tmp_path = None
+        finally:
+            if tmp_path is not None and tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
 
         size_bytes = file_path.stat().st_size
         self._layer_bytes[layer] += size_bytes
@@ -268,6 +283,19 @@ class ParquetBatchWriter:
         )
         self.manifest.add_file(entry)
         return entry
+
+    def cleanup_temp_files(self) -> int:
+        """Remove orphaned `.tmp` staging files left behind by interrupted writes."""
+        removed = 0
+        base = self.paths["base"]
+        if not base.exists():
+            return 0
+        for tmp in base.rglob("*.tmp"):
+            if tmp.is_file():
+                ensure_within_root(Path(self._storage_root), tmp)
+                tmp.unlink()
+                removed += 1
+        return removed
 
     def finalize_manifest(self) -> Path:
         manifest_file = self.paths["manifests"] / "manifest.json"

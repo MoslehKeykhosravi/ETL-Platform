@@ -1,4 +1,6 @@
 import { getEnvReadiness } from '@/shared/lib/env';
+import { validateEncryptionKeyReadiness } from '@/server/security/credential-envelope';
+import { getRateLimitDiagnostics } from '@/server/security/rate-limit';
 import type { HealthReport, ServiceHealthItem } from '@/shared/types/api';
 
 /**
@@ -8,6 +10,8 @@ import type { HealthReport, ServiceHealthItem } from '@/shared/types/api';
  */
 export function buildHealthReport(): HealthReport {
   const env = getEnvReadiness();
+  const keyReadiness = validateEncryptionKeyReadiness();
+  const rlDiagnostics = getRateLimitDiagnostics();
 
   const infrastructure: ServiceHealthItem[] = [
     {
@@ -100,11 +104,16 @@ export function buildHealthReport(): HealthReport {
     postgresConfigured: env.postgresConfigured,
     infrastructure,
     securityReadiness: {
-      secretEncryptionKeyConfigured: env.secretEncryptionKeyConfigured,
+      secretEncryptionKeyConfigured: keyReadiness.secretEncryptionKeyConfigured,
       workerApiTokenConfigured: env.workerApiTokenConfigured,
       firebaseAdminConfigured: env.firebaseAdminConfigured,
       hstsEnabled: env.hstsEnabled,
       rateLimitBucketCount: 6,
+      rateLimitBackend: rlDiagnostics.configuredBackend,
+      rateLimitMode: rlDiagnostics.activeMode,
+      trustProxyHeaders: rlDiagnostics.trustProxyHeaders,
+      credentialEnvelopeKeyConfigured: keyReadiness.credentialEnvelopeKeyConfigured,
+      credentialEnvelopeKeyIndependent: keyReadiness.credentialEnvelopeKeyIndependent,
     },
     observabilityReadiness: {
       otelConfigured: env.otelConfigured,

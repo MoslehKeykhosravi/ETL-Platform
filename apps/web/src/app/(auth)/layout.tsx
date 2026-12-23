@@ -14,7 +14,7 @@ export default function AuthLayout({ children }: { children: ReactNode }) {
             <Layers className="h-5 w-5" />
           </div>
           <div className="leading-tight">
-            <div className="text-base font-semibold tracking-tight">Meridian DataOps</div>
+            <div className="text-base font-semibold tracking-tight">Meridian</div>
             <div className="font-mono text-xs text-slate-500 dark:text-slate-400">
               Enterprise ETL Control Plane
             </div>

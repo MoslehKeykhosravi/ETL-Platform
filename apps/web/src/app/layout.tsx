@@ -3,11 +3,11 @@ import type { ReactNode } from 'react';
 import './globals.css';
 
 export const metadata: Metadata = {
-  title: 'Meridian DataOps — Enterprise ETL & Data Integration Platform',
+  title: 'Meridian — Enterprise ETL & Data Integration Platform',
   description:
     'Enterprise multi-tenant ETL and data integration control plane built with Next.js App Router, PostgreSQL operational persistence, and decoupled Python data plane contracts.',
   openGraph: {
-    title: 'Meridian DataOps — Enterprise ETL & Data Integration Platform',
+    title: 'Meridian — Enterprise ETL & Data Integration Platform',
     description:
       'Enterprise multi-tenant ETL and data integration control plane built with Next.js App Router, PostgreSQL operational persistence, and decoupled Python data plane contracts.',
     type: 'website',

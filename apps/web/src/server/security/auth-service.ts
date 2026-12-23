@@ -118,14 +118,20 @@ export async function requireWorkerOrActor(request: Request): Promise<{
     const worker = await requireAuthenticatedWorker(request, 'jobs:heartbeat');
     return { mode: 'worker', workerId: worker.workerId, actor: null };
   }
-  const { verifyWorkerCredentialSync } = await import('./worker-auth');
+  const { requireAuthenticatedWorker, verifyWorkerCredentialSync } = await import('./worker-auth');
   const envWorker = verifyWorkerCredentialSync({
     authHeader,
     claimedWorkerId: request.headers.get('x-worker-id'),
     requiredScope: 'jobs:heartbeat',
   });
   if (envWorker) {
-    return { mode: 'worker', workerId: envWorker.workerId, actor: null };
+    // Re-check DB revocation status whenever a claimed worker ID or worker token matched env registry.
+    const verified = await requireAuthenticatedWorker(
+      request,
+      'jobs:heartbeat',
+      request.headers.get('x-worker-id'),
+    );
+    return { mode: 'worker', workerId: verified.workerId, actor: null };
   }
   const actor = await requireActor(request);
   return { mode: 'user', workerId: null, actor };

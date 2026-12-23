@@ -1,7 +1,7 @@
-# Multi-stage production Dockerfile for Meridian DataOps Next.js Control Plane.
+# Multi-stage production Dockerfile for Meridian Next.js Control Plane.
 # Build from the repository root context: docker build -f apps/web/Dockerfile .
 
-FROM node:22-alpine AS base
+FROM node:22.14.0-alpine AS base
 WORKDIR /app
 ENV NEXT_TELEMETRY_DISABLED=1
 
@@ -35,5 +35,8 @@ COPY --chown=nextjs:nodejs scripts ./scripts
 
 USER nextjs
 EXPOSE 3000
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=20s --retries=5 \
+  CMD node -e "fetch('http://127.0.0.1:3000/api/v1/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
 
 CMD ["node", "apps/web/scripts/dev-launcher.mjs", "start", "--port", "3000", "--host", "0.0.0.0"]

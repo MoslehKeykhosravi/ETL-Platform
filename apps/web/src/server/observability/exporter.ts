@@ -75,7 +75,7 @@ function getState(): TelemetryState {
     globalForTelemetry.__meridianOtelState = {
       initialized: false,
       bootTimestamp: new Date().toISOString(),
-      serviceName: process.env.OTEL_SERVICE_NAME?.trim() || 'meridian-dataops-control-plane',
+      serviceName: process.env.OTEL_SERVICE_NAME?.trim() || 'meridian-control-plane',
       serviceVersion: process.env.npm_package_version?.trim() || '0.1.0',
       environment: process.env.NODE_ENV || 'development',
       pendingSpans: [],

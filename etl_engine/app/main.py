@@ -181,7 +181,7 @@ async def _lifespan(_app: FastAPI):
 
 
 app = FastAPI(
-    title="Meridian DataOps — Python ETL Engine API",
+    title="Meridian — Python ETL Engine API",
     version="0.3.0",
     lifespan=_lifespan,
 )

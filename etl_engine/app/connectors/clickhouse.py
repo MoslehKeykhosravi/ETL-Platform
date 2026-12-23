@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 from dataclasses import dataclass, field
@@ -7,6 +8,7 @@ from typing import Any, Callable, Iterator
 
 from ..exceptions import (
     DependencyUnavailableError,
+    ExecutionCancelledError,
     PermanentConfigurationError,
     TransientConnectorError,
 )
@@ -31,7 +33,15 @@ _TRANSIENT_CH_MARKERS = (
 
 
 def _classify_ch_error(exc: Exception) -> Exception:
-    if isinstance(exc, (PermanentConfigurationError, DependencyUnavailableError, TransientConnectorError)):
+    if isinstance(
+        exc,
+        (
+            ExecutionCancelledError,
+            PermanentConfigurationError,
+            DependencyUnavailableError,
+            TransientConnectorError,
+        ),
+    ):
         return exc
     msg = str(exc)
     if any(marker in msg.lower() for marker in _TRANSIENT_CH_MARKERS):
@@ -112,6 +122,32 @@ class ClickHouseLoadPlan:
     cleanup_statements: list[str] = field(default_factory=list)
     requires_replacing_merge_tree: bool = False
     semantic_notes: list[str] = field(default_factory=list)
+
+
+DELIVERY_GUARANTEES: dict[str, str] = {
+    "append": "at_least_once_with_dedup_token",
+    "truncate_reload": "effectively_once_atomic_swap",
+    "replace": "effectively_once_atomic_swap",
+    "partition_replace": "effectively_once_partition_replace",
+    "time_window_replace": "effectively_once_partition_replace",
+    "upsert": "at_least_once_write_effectively_once_read_replacing_merge_tree",
+    "merge": "at_least_once_write_effectively_once_read_replacing_merge_tree",
+    "scd1": "at_least_once_write_effectively_once_read_replacing_merge_tree",
+    "scd2": "at_least_once_versioned_history_append",
+}
+
+
+def compute_destination_idempotency_key(
+    *,
+    execution_code: str,
+    pipeline_version: int = 1,
+    target_table: str,
+    batch_index: int,
+    partition_or_checkpoint: str = "",
+) -> str:
+    """Derive a deterministic ClickHouse insert_deduplication_token for safe retries."""
+    raw = f"{execution_code}|v{int(pipeline_version)}|{target_table}|b{int(batch_index)}|{partition_or_checkpoint}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:48]
 
 
 def _derive_partition_id(window_start: str) -> str:
@@ -341,29 +377,51 @@ class ClickHouseLoader:
         except Exception as exc:
             raise _classify_ch_error(exc) from exc
 
-    def _insert_batch(self, table: str, batch: Any) -> int:
+    def _insert_batch(
+        self,
+        table: str,
+        batch: Any,
+        *,
+        deduplication_token: str | None = None,
+    ) -> int:
         client = self._require_client()
+        settings = {"insert_deduplication_token": deduplication_token} if deduplication_token else None
         if hasattr(batch, "num_rows"):
             row_count = int(batch.num_rows)
             if row_count == 0:
                 return 0
             if hasattr(client, "insert_arrow"):
-                client.insert_arrow(table, batch)
+                try:
+                    if settings:
+                        client.insert_arrow(table, batch, settings=settings)
+                    else:
+                        client.insert_arrow(table, batch)
+                except TypeError:
+                    client.insert_arrow(table, batch)
             else:
                 columns = list(batch.column_names)
                 rows = batch.to_pylist()
-                client.insert(table, [[r[c] for c in columns] for r in rows], column_names=columns)
+                try:
+                    if settings:
+                        client.insert(table, [[r[c] for c in columns] for r in rows], column_names=columns, settings=settings)
+                    else:
+                        client.insert(table, [[r[c] for c in columns] for r in rows], column_names=columns)
+                except TypeError:
+                    client.insert(table, [[r[c] for c in columns] for r in rows], column_names=columns)
             return row_count
         if isinstance(batch, list):
             if not batch:
                 return 0
             if isinstance(batch[0], dict):
                 columns = list(batch[0].keys())
-                client.insert(
-                    table,
-                    [[row.get(c) for c in columns] for row in batch],
-                    column_names=columns,
-                )
+                payload = [[row.get(c) for c in columns] for row in batch]
+                try:
+                    if settings:
+                        client.insert(table, payload, column_names=columns, settings=settings)
+                    else:
+                        client.insert(table, payload, column_names=columns)
+                except TypeError:
+                    client.insert(table, payload, column_names=columns)
                 return len(batch)
             raise PermanentConfigurationError("Unsupported list batch item type for ClickHouseLoader.")
         raise PermanentConfigurationError(f"Unsupported batch type for ClickHouseLoader: {type(batch).__name__}.")
@@ -375,10 +433,13 @@ class ClickHouseLoader:
         *,
         strategy: str,
         execution_code: str,
+        pipeline_version: int = 1,
         partition_column: str | None = None,
         window_start: str | None = None,
         window_end: str | None = None,
         key_columns: list[str] | None = None,
+        checkpoint_id: str = "",
+        cancel_check: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         _ = key_columns  # Preserved for ReplacingMergeTree validation extensions.
         plan = build_load_plan(
@@ -391,11 +452,26 @@ class ClickHouseLoader:
         )
         client = self._require_client()
         inserted = 0
+        dedup_tokens: list[str] = []
         try:
             for stmt in plan.pre_statements:
+                if cancel_check:
+                    cancel_check()
                 client.command(stmt)
-            for batch in batches:
-                inserted += self._insert_batch(plan.insert_target, batch)
+            for batch_idx, batch in enumerate(batches):
+                if cancel_check:
+                    cancel_check()
+                token = compute_destination_idempotency_key(
+                    execution_code=execution_code,
+                    pipeline_version=pipeline_version,
+                    target_table=plan.target_table,
+                    batch_index=batch_idx,
+                    partition_or_checkpoint=checkpoint_id or window_start or "",
+                )
+                inserted += self._insert_batch(plan.insert_target, batch, deduplication_token=token)
+                dedup_tokens.append(token)
+            if cancel_check:
+                cancel_check()
             for stmt in plan.post_statements:
                 client.command(stmt)
             return {
@@ -403,6 +479,9 @@ class ClickHouseLoader:
                 "target_table": plan.target_table,
                 "staging_table": plan.staging_table,
                 "rows_loaded": inserted,
+                "batches_loaded": len(dedup_tokens),
+                "delivery_guarantee": DELIVERY_GUARANTEES.get(plan.strategy, "at_least_once"),
+                "deduplication_tokens_count": len(dedup_tokens),
                 "requires_replacing_merge_tree": plan.requires_replacing_merge_tree,
                 "semantic_notes": plan.semantic_notes,
             }

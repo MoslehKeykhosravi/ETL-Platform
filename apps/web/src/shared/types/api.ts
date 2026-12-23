@@ -43,6 +43,11 @@ export interface HealthReport {
     firebaseAdminConfigured: boolean;
     hstsEnabled: boolean;
     rateLimitBucketCount: number;
+    rateLimitBackend?: 'memory' | 'redis';
+    rateLimitMode?: string;
+    trustProxyHeaders?: boolean;
+    credentialEnvelopeKeyConfigured?: boolean;
+    credentialEnvelopeKeyIndependent?: boolean;
   };
   observabilityReadiness: {
     otelConfigured: boolean;

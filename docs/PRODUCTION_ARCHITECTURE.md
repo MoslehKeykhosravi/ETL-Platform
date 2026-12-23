@@ -14,7 +14,7 @@ Meridian has one canonical production architecture and one clearly bounded previ
 | **Data Plane / ETL Worker** | `etl_engine/` (Python 3.11+, FastAPI, Polars, PyArrow, ADBC, ClickHouse) | Pull-based consumer of the PostgreSQL durable execution queue (`ETL_WORKER_DISPATCH_MODE=pull` default). Executes DAG nodes, streams/spills Parquet batches, writes to ClickHouse, and reports fenced events. |
 | **Control Database** | PostgreSQL 16 (`pg` + Drizzle ORM) | System of record for tenants, users, RBAC, connections, pipelines, immutable `pipeline_versions`, `pipeline_executions`, `execution_jobs`, `worker_identities`, audit logs, and metadata. |
 | **Analytical Warehouse** | ClickHouse 24.8 | Target analytical storage for ingested datasets. |
-| **Telemetry & Cache** | OpenTelemetry Collector + Redis 7 | OTLP trace export (`otel-collector`) and Redis infrastructure provisioned in Compose (note: application-level rate limiting is currently in-memory per instance; Redis-backed limiter migration is tracked in `PRODUCTION_READINESS_REPORT.md`). |
+| **Telemetry & Cache** | OpenTelemetry Collector + Redis 7 | OTLP trace export (`otel-collector`) and Redis 7.4.2-alpine backing distributed sliding-window rate limiting (`RATE_LIMIT_BACKEND=redis`). |
 
 ## 2. Authentication & Authorization Model
 
@@ -23,15 +23,37 @@ Every authenticated request passes through `apps/web/src/server/security/auth-se
 1. Verifies the Firebase identity token.
 2. Resolves the user record from PostgreSQL (`users`) and enforces `assertUserAccountActive(user.status)` — suspended, disabled, or inactive accounts are denied even with a valid external token. `lastLoginAt` is not mutated for non-active users.
 3. Resolves tenant memberships and effective role permissions (`rbac.ts`).
-4. Calls `assertTenantScope(actor, tenantId)` on tenant-scoped reads and writes so caller-supplied tenant IDs can never bypass membership boundaries.
+4. Calls `assertTenantScope(actor, tenantId)` on tenant-scoped reads and writes so caller-supplied tenant IDs can never bypass membership boundaries. All 92 tenant/protected `/api/v1/*` route handlers enforce `requireActor` or `requireWorkerOrActor`; only `/api/v1/health` is unauthenticated.
 5. Enforces `assertRoleChangeAuthorized()` on role mutations: blocks self-role changes, blocks non-`platform_admin` actors from assigning or altering `platform_admin`, and enforces shared tenant membership for `tenant_admin` updates.
 
 ### 2.2 Internal Worker Requests (`/api/internal/v1/*`)
-Worker authentication (`apps/web/src/server/security/worker-auth.ts`) replaces blind reliance on a shared token plus caller-supplied `workerId`:
-- **Primary mode (PostgreSQL `worker_identities`)**: Per-worker bearer tokens formatted as `mwrk_<workerId>_<secret>` are hashed with SHA-256 and verified in constant time against active, non-revoked, non-expired rows in `worker_identities`. A mismatched `workerId` in the payload or `X-Worker-Id` header returns `403`. Scopes (`jobs:claim`, `jobs:heartbeat`, `jobs:complete`, `executions:credentials`, `executions:events`, `logs:purge`) are enforced per route.
-- **Registry fallback (`ETL_WORKER_TOKENS_JSON`)**: JSON map of worker IDs to scoped credentials for deployments before seeding `worker_identities`.
-- **Legacy compatibility (`ETL_WORKER_API_TOKEN`)**: Disabled **by default in production** (`NODE_ENV === 'production'` requires explicit `ETL_ALLOW_LEGACY_SHARED_WORKER_TOKEN=true`). Not set in `docker-compose.yml`. Credentials and bearer tokens are never logged.
+Worker authentication (`apps/web/src/server/security/worker-auth.ts`) enforces a single unambiguous **precedence policy** (`WORKER_AUTH_PRECEDENCE_POLICY`):
+
+1. **PostgreSQL `worker_identities` (`db_identity`) — always authoritative when a record exists**:
+   - Tokens formatted as `mwrk_<workerId>_<secret>` are SHA-256 hashed and compared in constant time against PostgreSQL.
+   - Validates identity binding (token worker ID vs. header/payload `workerId`; mismatches return `403`), active/revoked status, optional expiration metadata, and required scopes (`jobs:claim`, `jobs:heartbeat`, `jobs:complete`, `executions:credentials`, `executions:events`, `logs:purge`).
+   - **Revocation dominance**: If a database record exists for a worker ID and is revoked, inactive, or expired, authentication immediately fails with `401` and **never** falls back to `ETL_WORKER_TOKENS_JSON` or `ETL_WORKER_API_TOKEN` — even if the same worker ID is configured elsewhere.
+   - When a database row is simply absent (unregistered worker ID), `mwrk_` tokens still never fall back to the legacy shared token; an explicitly registered environment entry for that exact worker ID may be evaluated next.
+2. **Environment Registry (`env_registry` via `ETL_WORKER_TOKENS_JSON`)**:
+   - Supports string values or scoped objects (`{ "token": "...", "scopes": [...] }`).
+   - Rejects duplicate tokens configured across multiple worker IDs to prevent ambiguous identity attribution.
+   - Enforces identity binding and scopes.
+   - Even when an environment token matches, `requireWorkerOrActor()` re-checks PostgreSQL revocation status so a revoked DB identity cannot regain access through `ETL_WORKER_TOKENS_JSON`.
+3. **Legacy Shared Token (`legacy_shared` via `ETL_WORKER_API_TOKEN`)**:
+   - Disabled **by default in production** (`NODE_ENV === 'production'` requires explicit `ETL_ALLOW_LEGACY_SHARED_WORKER_TOKEN=true`). Not set in `docker-compose.yml`.
+   - Emits a clear security warning when enabled/used.
+   - Never overrides a revoked registered identity, never accepts failed `mwrk_` credentials, and is never escalated to during a PostgreSQL outage in production.
+4. **PostgreSQL Unavailable**:
+   - Logs a warning; only matching `ETL_WORKER_TOKENS_JSON` entries may authenticate during a transient DB outage (legacy shared fallback remains disabled in production).
+
 - **Worker provisioning**: Managed via `platform_admin`-only endpoints (`GET/POST /api/v1/workers/identities`, `POST /api/v1/workers/identities/[workerId]/rotate`, `POST /api/v1/workers/identities/[workerId]/revoke`) and CLI `npx tsx scripts/provision-worker.ts` (`create`, `rotate`, `revoke`, `list`, `generate-env`).
+
+### 2.3 Credential Envelope Key Separation & Rotation
+`apps/web/src/server/security/credential-envelope.ts` enforces:
+- In production, `CREDENTIAL_ENVELOPE_KEY` must be configured, at least 24 characters long, and **distinct** from `ETL_WORKER_API_TOKEN`.
+- Key rotation is supported via comma-separated `CREDENTIAL_ENVELOPE_PREVIOUS_KEYS`: new envelopes are encrypted with the primary key while decryption attempts previous keys in order.
+- Cross-runtime decryption compatibility between Node.js (`credential-envelope.ts`) and Python (`etl_engine/app/security_envelopes.py`) preserves the HKDF salt wire constant (`meridian-dataops-credential-envelope-salt`).
+- `GET /api/v1/health` exposes non-sensitive readiness booleans (`credentialEnvelopeKeyConfigured`, `credentialEnvelopeKeyIndependent`) without revealing secret material.
 
 ## 3. Durable Execution Queue & Lease Fencing Lifecycle
 
@@ -60,12 +82,19 @@ Default dispatch mode is **pull** (`ETL_WORKER_DISPATCH_MODE=pull`) to prevent p
    - Cancellation locks `execution_jobs FOR UPDATE` -> `pipeline_executions FOR UPDATE`, atomically transitions both rows to `cancelled`, and clears `lease_token`/`lease_expires_at`.
    - Completion locks `execution_jobs FOR UPDATE`, verifies lease ownership/generation, handles idempotent duplicate completion safely, computes bounded exponential retry backoff when retries remain, or dead-letters on budget exhaustion.
 
-## 4. Python ETL Engine Execution Flow
+## 4. Python ETL Engine Execution Flow & Guarantees
 
 - `spec_from_job_payload()` forwards `transforms`, watermark boundaries, partition column, overlap window, custom query metadata, `leaseToken`, and `leaseGeneration`.
 - `_build_source_connector()` and `_build_destination_loader()` consume in-memory `direct_uri` (`SqlServerAdbcConfig`) and `override_params` (`ClickHouseConfig`) derived from decrypted credential envelopes.
-- `_default_node_runner()` streams/spills extracted batches to `ParquetBatchWriter` (safe dynamic `dag_<nodeId>` layer directories) once row counts exceed `max_in_memory_rows` (default `250000`).
-- Declarative transform nodes execute through `etl_engine/app/transformation/dag_node_executor.py` — both in-memory and batch-streaming via `execute_dag_transform_node_streaming()` (batch-streaming row-wise ops, streaming dedup/union_distinct, incremental aggregate accumulators, smart build-side hash join, and disk-backed external merge sort using `heapq.merge`). `ExecutionCancelledError` is propagated as `status="cancelled"` (not swallowed as `failed`), and destination loading checks cancellation between batches. Unknown/unsupported components fail closed with `PermanentConfigurationError`.
+- **Atomic Parquet staging** (`etl_engine/app/storage/parquet_store.py`): writes to `.tmp` files, calls `fsync`, and atomically promotes with `os.replace()`. Exposes `cleanup_temp_files()` for abandoned temporary artifact cleanup.
+- **Streaming DAG transforms** (`etl_engine/app/transformation/dag_node_executor.py`): `_default_node_runner()` streams/spills extracted batches to `ParquetBatchWriter` (`dag_<nodeId>` directories) once row counts exceed `max_in_memory_rows` (default `250000`). `execute_dag_transform_node_streaming()` provides batch-streaming row-wise ops, streaming dedup/union_distinct, incremental aggregate accumulators, smart build-side hash join, and disk-backed external merge sort (`heapq.merge`). `ExecutionCancelledError` propagates as `status="cancelled"` (not swallowed as `failed`). Unknown/unsupported components fail closed with `PermanentConfigurationError`.
+- **Hardened DuckDB SQL Sandbox** (`etl_engine/app/transformation/duckdb_runner.py`): restricts SQL transform nodes to a single read-only statement against registered upstream relations. Blocks stacked statements (`;`), file/table-scanning readers (`read_csv`, `read_parquet`, `read_json`, `glob`), network URIs, `ATTACH`/`DETACH`/`PRAGMA`/`COPY`/`EXPORT`, DDL, and DML. Applies `SET enable_external_access = false` and `SET lock_configuration = true` before execution.
+- **ClickHouse Delivery Guarantees** (`etl_engine/app/connectors/clickhouse.py`, exported as `DELIVERY_GUARANTEES`):
+  - `truncate_reload` / `replace`: `effectively_once_atomic_swap` (`EXCHANGE TABLES`).
+  - `partition_replace` / `time_window_replace`: `effectively_once_partition_replace` (staging table + `REPLACE PARTITION`).
+  - `upsert` / `merge` / `scd1`: `at_least_once_write_effectively_once_read_replacing_merge_tree` (`ReplacingMergeTree`; read with `FINAL` or `argMax()`).
+  - `append`: `at_least_once_with_dedup_token` (deterministic `insert_deduplication_token` derived via `compute_destination_idempotency_key()`).
+  - `load_batches()` checks `cancel_check` before each pre-statement and batch write, re-raising `ExecutionCancelledError` untouched without misclassifying it as a configuration error.
 
 ## 5. AI Integration Boundary
 
@@ -79,11 +108,22 @@ Default dispatch mode is **pull** (`ETL_WORKER_DISPATCH_MODE=pull`) to prevent p
 - Sequential forward SQL migrations: `drizzle/0000` through `drizzle/0006` (**7 migrations**), all registered in `drizzle/meta/_journal.json`.
 - Offline integrity check: `npx tsx scripts/verify-migrations.ts --strict-journal`.
 - Authoritative runner: `scripts/apply-migrations.ts`, wrapped in a PostgreSQL session advisory lock (`pg_advisory_lock(7483920192837465)` / `pg_advisory_unlock`) to prevent concurrent container startup races.
-- Container packaging: `apps/web/Dockerfile` bundles both `drizzle/` and `scripts/` so production containers can run verified migrations.
-- **Defense-in-depth note**: Application-layer tenant scoping is primary. Optional PostgreSQL Row-Level Security (RLS) policies can be layered on tenant-owned tables once connection pooling sets session `app.current_tenant_id` per transaction.
+- Container packaging: `apps/web/Dockerfile` (pinned `node:22.14.0-alpine`) bundles `drizzle/`, `scripts/`, and `src/server/domain`. `etl_engine/Dockerfile` uses a multi-stage pinned `python:3.12.8-slim` build copying a virtualenv to a non-root `nobody` runtime stage with an HTTP `/health` check.
+- **PostgreSQL Row-Level Security (RLS) evaluation**: RLS is intentionally **deferred** rather than partially enabled. The current connection pool executes queries across tenants without setting a per-transaction `app.current_tenant_id` GUC; enabling RLS prematurely without `SET LOCAL app.current_tenant_id` plumbing in every repository transaction would risk cross-request context leaks or broken background worker queries. Primary isolation is enforced today at the application/repository layer (`assertTenantScope` + scoped queries across 92/93 `/api/v1/*` routes and verified against live PostgreSQL in `scripts/integration-recovery-isolation.test.ts`).
 
-## 7. Proxy & Network Security
+## 7. Distributed Rate Limiting, Proxy & Network Security
 
-- `apps/web/src/server/security/rate-limit.ts` ignores `X-Forwarded-For` and `X-Real-IP` unless `TRUST_PROXY_HEADERS=true` is explicitly set behind a trusted reverse proxy.
-- `docker-compose.yml` configures `no-new-privileges:true`, fail-fast secret references (`SQL_PASSWORD`, `SECRET_ENCRYPTION_KEY`, `CREDENTIAL_ENVELOPE_KEY`, `ETL_WORKER_TOKEN`, `ETL_WORKER_TOKENS_JSON`), `ETL_ALLOW_LEGACY_SHARED_WORKER_TOKEN: "false"`, and service healthchecks.
-- Node version alignment is enforced via `.nvmrc` (`22`) and `engines` (`>=22.12.0`). `apps/web/Dockerfile` and `.github/workflows/ci.yml` run strict `npm ci` (no `--legacy-peer-deps`), and the Dockerfile copies `src/server/domain` alongside `drizzle/` and `scripts/`.
+- **Distributed sliding-window limiter** (`apps/web/src/server/security/rate-limit.ts` + zero-dependency Node.js RESP2 TCP/TLS client `rate-limit-redis-node.ts`):
+  - Configured via `RATE_LIMIT_BACKEND` (`memory` | `redis` | `upstash`), `REDIS_URL`, `RATE_LIMIT_MULTIPLIER`, `TRUST_PROXY_HEADERS`, and `TRUSTED_PROXY_HOPS`.
+  - Preserves isolated categories (`health`, `read`, `mutation`, `probe`, `worker`, `metrics`) so interactive user limits never throttle worker execution traffic.
+  - Executes atomic sliding-window operations (`EVAL` Lua script on self-hosted Redis; pipelined `ZREMRANGEBYSCORE`/`ZADD`/`ZCARD`/`PEXPIRE` on HTTP Redis).
+  - Never silently claims distributed protection when falling back locally: exposes active `rateLimitBackend` and `rateLimitMode` (e.g., `distributed_redis`, `process_local_memory`, `degraded_local_fallback`, `fail_closed`) in `X-RateLimit-Mode` response headers and `HealthReport.securityReadiness`.
+- **Trusted proxy IP extraction**:
+  - `X-Forwarded-For` and `X-Real-IP` are ignored unless `TRUST_PROXY_HEADERS=true`.
+  - When enabled, extracts the client IP from the right side of `X-Forwarded-For` indexed by `TRUSTED_PROXY_HOPS` so spoofed leading client headers cannot bypass limits.
+- **Container & Compose hardening**:
+  - Pinned image tags (`postgres:16.6-alpine`, `clickhouse/clickhouse-server:24.8.8.17-alpine`, `redis:7.4.2-alpine`, `otel/opentelemetry-collector-contrib:0.114.0`).
+  - Loopback-only host port bindings (`127.0.0.1:...`) for PostgreSQL, ClickHouse, Redis, and OTel collector.
+  - `no-new-privileges:true`, fail-fast secret references, `ETL_ALLOW_LEGACY_SHARED_WORKER_TOKEN: "false"`, healthchecks on all services, and `etl-worker` startup dependency on healthy `web`.
+  - Node version alignment enforced via `.nvmrc` (`22`) and `engines` (`>=22.12.0`). `apps/web/Dockerfile` and `.github/workflows/ci.yml` run strict `npm ci` (no `--legacy-peer-deps`).
+

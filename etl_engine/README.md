@@ -1,4 +1,4 @@
-# Meridian DataOps — Python ETL Engine (`/etl_engine`)
+# Meridian — Python ETL Engine (`/etl_engine`)
 
 Independent Data Plane worker service built with **FastAPI**, **ADBC**, **PyArrow**, **Polars**, **Parquet**, and **ClickHouse**.
 
