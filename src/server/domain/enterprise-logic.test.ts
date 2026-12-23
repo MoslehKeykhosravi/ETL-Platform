@@ -5,6 +5,8 @@ import {
   RUNTIME_PACKAGES,
   compareSemver,
   getComponentById,
+  getSupportedDriversForComponent,
+  getSupportedExtractionModesForComponent,
   isUpdateAvailable,
 } from './component-registry.ts';
 import {
@@ -157,4 +159,150 @@ test('schedule compiler and validator handle daily, interval, weekly, monthly, a
     validateScheduleConfig({ ...base, startDate: '2026-12-20', endDate: '2026-12-01' }).valid,
     false,
   );
+});
+
+test('source connectors expose only compatible drivers and extraction modes', () => {
+  const sqlDrivers = getSupportedDriversForComponent('src_sqlserver').map((d) => d.value);
+  assert.deepEqual(sqlDrivers, ['adbc', 'pyodbc']);
+
+  const pgDrivers = getSupportedDriversForComponent('src_postgresql').map((d) => d.value);
+  assert.deepEqual(pgDrivers, ['adbc', 'psycopg']);
+  assert.equal(pgDrivers.includes('pyodbc'), false);
+
+  const mysqlDrivers = getSupportedDriversForComponent('src_mysql').map((d) => d.value);
+  assert.deepEqual(mysqlDrivers, ['pymysql', 'pyodbc']);
+
+  const chDrivers = getSupportedDriversForComponent('src_clickhouse').map((d) => d.value);
+  assert.deepEqual(chDrivers, ['clickhouse-connect']);
+  const chModes = getSupportedExtractionModesForComponent('src_clickhouse').map((m) => m.value);
+  assert.equal(chModes.includes('incremental'), false);
+
+  const duckDrivers = getSupportedDriversForComponent('src_duckdb').map((d) => d.value);
+  assert.deepEqual(duckDrivers, ['duckdb']);
+});
+
+test('multi-schema and multi-source object nodes compile independently without duplicating credentials', () => {
+  const draftNode = {
+    id: 'draft',
+    componentId: 'src_sqlserver',
+    label: 'SQL Server',
+    category: 'sources' as const,
+    config: { connectionId: '1', database: 'ERP', _sourceSetup: true },
+  };
+  assert.equal(isNodeConfigured(draftNode), false);
+
+  const plan = compileExecutionPlan({
+    nodes: [
+      {
+        id: 's1',
+        componentId: 'src_sqlserver',
+        label: 'Customers',
+        category: 'sources',
+        config: {
+          connectionId: '1',
+          database: 'ERP',
+          schema: 'dbo',
+          table: 'Customers',
+          objectType: 'table',
+          driver: 'adbc',
+          extractionMode: 'full',
+          columns: 'CustomerID, Name',
+        },
+      },
+      {
+        id: 's2',
+        componentId: 'src_sqlserver',
+        label: 'FactSales',
+        category: 'sources',
+        config: {
+          connectionId: '1',
+          database: 'ERP',
+          schema: 'Sales',
+          table: 'FactSales',
+          objectType: 'table',
+          driver: 'pyodbc',
+          extractionMode: 'incremental',
+          watermarkColumn: 'UpdatedAt',
+        },
+      },
+      {
+        id: 's3',
+        componentId: 'src_postgresql',
+        label: 'vwPayments',
+        category: 'sources',
+        config: {
+          connectionId: '2',
+          database: 'Billing',
+          schema: 'public',
+          table: 'vwPayments',
+          objectType: 'view',
+          driver: 'psycopg',
+          extractionMode: 'full',
+        },
+      },
+      {
+        id: 'u1',
+        componentId: 'tr_union',
+        label: 'Combine',
+        category: 'transformations',
+        config: { mode: 'all' },
+      },
+      {
+        id: 'd1',
+        componentId: 'dst_clickhouse',
+        label: 'DW',
+        category: 'destinations',
+        config: { connectionId: '3', database: 'dw', table: 'fact_all' },
+      },
+    ],
+    edges: [
+      { id: 'e1', source: 's1', target: 'u1' },
+      { id: 'e2', source: 's2', target: 'u1' },
+      { id: 'e3', source: 's3', target: 'u1' },
+      { id: 'e4', source: 'u1', target: 'd1' },
+    ],
+  });
+
+  assert.equal(plan.valid, true);
+  assert.equal(plan.sourceObjects.length, 3);
+  assert.equal(plan.sourceObjects[0].schema, 'dbo');
+  assert.equal(plan.sourceObjects[0].driver, 'adbc');
+  assert.deepEqual(plan.sourceObjects[0].selectedColumns, ['CustomerID', 'Name']);
+  assert.equal(plan.sourceObjects[1].schema, 'Sales');
+  assert.equal(plan.sourceObjects[1].connectionId, 1);
+  assert.equal(plan.sourceObjects[1].driver, 'pyodbc');
+  assert.equal(plan.sourceObjects[2].sourceType, 'postgresql');
+  assert.equal(plan.sourceObjects[2].objectType, 'view');
+  assert.equal(plan.sourceObjects[2].connectionId, 2);
+
+  // Unsupported driver and extraction mode should fail validation
+  const invalidDriver = validatePipelineGraph({
+    nodes: [
+      {
+        id: 'bad_drv',
+        componentId: 'src_postgresql',
+        label: 'Bad Driver',
+        category: 'sources',
+        config: { connectionId: '2', database: 'Billing', schema: 'public', table: 'Payments', driver: 'pyodbc', extractionMode: 'full' },
+      },
+    ],
+    edges: [],
+  });
+  assert.equal(invalidDriver.valid, false);
+  assert.ok(invalidDriver.issues.some((i) => i.code === 'UNSUPPORTED_DRIVER'));
+
+  const invalidMode = validatePipelineGraph({
+    nodes: [
+      {
+        id: 'bad_mode',
+        componentId: 'src_clickhouse',
+        label: 'Bad Mode',
+        category: 'sources',
+        config: { connectionId: '3', database: 'dw', schema: 'default', table: 'events', driver: 'clickhouse-connect', extractionMode: 'incremental' },
+      },
+    ],
+    edges: [],
+  });
+  assert.equal(invalidMode.valid, false);
+  assert.ok(invalidMode.issues.some((i) => i.code === 'UNSUPPORTED_EXTRACTION_MODE'));
 });

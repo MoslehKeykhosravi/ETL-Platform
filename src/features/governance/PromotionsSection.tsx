@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { ArrowRight, CheckCircle2, Plus, Rocket, ShieldAlert, XCircle } from 'lucide-react';
+import { ArrowRight, CheckCircle2, Plus, RefreshCw, Rocket, ShieldAlert, XCircle } from 'lucide-react';
 import { apiRequest } from '../../shared/api/client';
 import { DEMO_PIPELINES, DEMO_PROMOTIONS } from '../../shared/api/demo-seed';
 import { useApp } from '../../shared/lib/app-context';
@@ -14,6 +14,17 @@ import type { PipelineDTO } from '../../shared/types/platform';
 import { Button } from '../../shared/ui/Button';
 import { Dialog } from '../../shared/ui/Dialog';
 import { Field, inputClass } from '../../shared/ui/FormPrimitives';
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableContainer,
+  TableHead,
+  TableHeaderCell,
+  TableIdCell,
+  TableRow,
+  TableToolbar,
+} from '../../shared/ui/DataTable';
 import { Panel } from '../../shared/ui/Panel';
 import { StatusLabel } from '../../shared/ui/StatusLabel';
 
@@ -31,13 +42,15 @@ export function PromotionsSection({
   onPromoted?: () => void;
 }) {
   const { isLiveMode, locale, notify, user } = useApp();
-  const [promotions, setPromotions] = useState<PromotionRequestDTO[]>(DEMO_PROMOTIONS);
+  const [promotions, setPromotions] = useState<PromotionRequestDTO[]>(() =>
+    isLiveMode ? [] : DEMO_PROMOTIONS,
+  );
   const [dialogOpen, setDialogOpen] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
-  const pipelines = parentPipelines.length > 0 ? parentPipelines : DEMO_PIPELINES;
+  const pipelines = isLiveMode ? parentPipelines : parentPipelines.length > 0 ? parentPipelines : DEMO_PIPELINES;
   const firstPromotable = pipelines.find((p) => p.environment !== 'production') ?? pipelines[0];
 
   const [form, setForm] = useState({
@@ -231,113 +244,127 @@ export function PromotionsSection({
         </span>
       </div>
 
-      <Panel
-        title="Environment Promotion Approvals"
-        subtitle="Audit-logged release gates between deployment environments."
-        action={
-          <Button variant="primary" onClick={() => setDialogOpen(true)}>
-            <Plus className="w-4 h-4" />
-            Request Promotion
-          </Button>
+      <TableContainer
+        toolbar={
+          <TableToolbar
+            className="!border-0 !rounded-none !shadow-none !bg-transparent !p-0"
+            title="Environment Promotion Approvals"
+            subtitle="Audit-logged release gates between deployment environments."
+            actions={
+              <div className="flex items-center gap-2">
+                <Button size="sm" variant="secondary" onClick={() => void load()}>
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  Refresh
+                </Button>
+                <Button size="sm" variant="primary" onClick={() => setDialogOpen(true)}>
+                  <Plus className="w-3.5 h-3.5" />
+                  Request Promotion
+                </Button>
+              </div>
+            }
+          />
         }
       >
-        <div className="overflow-x-auto">
-          <table className="w-full text-sm">
-            <thead>
-              <tr className="border-b border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
-                <th className="text-start font-medium px-5 py-3">Pipeline / Summary</th>
-                <th className="text-start font-medium px-3 py-3">Promotion Path</th>
-                <th className="text-start font-medium px-3 py-3">Requester / Reviewer</th>
-                <th className="text-start font-medium px-3 py-3">Status</th>
-                <th className="text-end font-medium px-5 py-3">Actions</th>
+        <Table>
+          <TableHead>
+            <tr>
+              <TableHeaderCell className="w-[96px]">ID</TableHeaderCell>
+              <TableHeaderCell>Pipeline / Summary</TableHeaderCell>
+              <TableHeaderCell>Promotion Path</TableHeaderCell>
+              <TableHeaderCell>Requester / Reviewer</TableHeaderCell>
+              <TableHeaderCell>Status</TableHeaderCell>
+              <TableHeaderCell align="end">Actions</TableHeaderCell>
+            </tr>
+          </TableHead>
+          <TableBody>
+            {promotions.length === 0 ? (
+              <tr>
+                <td colSpan={6} className="px-5 py-10 text-center text-xs text-ink-muted">
+                  No environment promotion requests recorded yet.
+                </td>
               </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
-              {promotions.length === 0 ? (
-                <tr>
-                  <td colSpan={5} className="px-5 py-10 text-center text-xs text-slate-500">
-                    No environment promotion requests recorded yet.
-                  </td>
-                </tr>
-              ) : (
-                promotions.map((p) => (
-                  <tr key={p.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                    <td className="px-5 py-3.5 min-w-[220px]">
-                      <p className="text-xs font-medium text-slate-900 dark:text-slate-100">
-                        {p.pipelineName}{' '}
-                        <span className="font-mono text-[11px] text-slate-500">v{p.versionNumber}</span>
+            ) : (
+              promotions.map((p) => (
+                <TableRow key={p.id}>
+                  <TableIdCell id={p.id} prefix="" className="max-w-[116px] truncate" />
+                  <TableCell className="min-w-[220px] max-w-[340px]">
+                    <p className="text-xs font-medium text-ink truncate">
+                      {p.pipelineName}{' '}
+                      <span className="font-mono text-[11px] text-ink-muted">v{p.versionNumber}</span>
+                    </p>
+                    <p className="text-[11px] text-ink-muted mt-0.5 line-clamp-2">{p.summary}</p>
+                    {p.reviewNote && (
+                      <p className="text-[11px] text-ink-secondary italic mt-1 line-clamp-2">
+                        Note: {p.reviewNote}
                       </p>
-                      <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">{p.summary}</p>
-                      {p.reviewNote && (
-                        <p className="text-[11px] text-slate-600 dark:text-slate-300 italic mt-1">
-                          Note: {p.reviewNote}
-                        </p>
-                      )}
-                    </td>
-                    <td className="px-3 py-3.5 whitespace-nowrap">
-                      <span className="inline-flex items-center gap-1.5 font-mono text-xs text-slate-800 dark:text-slate-200">
-                        {p.fromEnvironment}
-                        <ArrowRight className="w-3.5 h-3.5 text-slate-400" />
-                        <span className="font-semibold">{p.toEnvironment}</span>
-                      </span>
-                    </td>
-                    <td className="px-3 py-3.5 text-[11px] text-slate-600 dark:text-slate-400">
-                      <p className="truncate max-w-[220px]">Req: {p.requestedBy}</p>
-                      <p className="truncate max-w-[220px] mt-0.5">
-                        {p.reviewedBy ? `Rev: ${p.reviewedBy}` : `Requested ${formatDateTime(p.requestedAt, locale)}`}
-                      </p>
-                    </td>
-                    <td className="px-3 py-3.5 whitespace-nowrap">
-                      <StatusLabel status={p.status} />
-                    </td>
-                    <td className="px-5 py-3.5 text-end whitespace-nowrap">
-                      {p.status === 'pending_approval' && (
-                        <div className="inline-flex items-center gap-1.5">
-                          <Button
-                            variant="secondary"
-                            onClick={() => handleReview(p, 'approve')}
-                            disabled={busyId === p.id}
-                          >
-                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
-                            Approve
-                          </Button>
-                          <Button
-                            variant="ghost"
-                            onClick={() => handleReview(p, 'reject')}
-                            disabled={busyId === p.id}
-                          >
-                            <XCircle className="w-3.5 h-3.5 text-red-600" />
-                            Reject
-                          </Button>
-                        </div>
-                      )}
-                      {p.status === 'approved' && (
+                    )}
+                  </TableCell>
+                  <TableCell className="whitespace-nowrap">
+                    <span className="inline-flex items-center gap-1.5 font-mono text-xs text-ink">
+                      {p.fromEnvironment}
+                      <ArrowRight className="w-3.5 h-3.5 text-ink-subtle" />
+                      <span className="font-semibold">{p.toEnvironment}</span>
+                    </span>
+                  </TableCell>
+                  <TableCell className="text-[11px] text-ink-muted">
+                    <p className="truncate max-w-[200px]">Req: {p.requestedBy}</p>
+                    <p className="truncate max-w-[200px] mt-0.5">
+                      {p.reviewedBy ? `Rev: ${p.reviewedBy}` : `Requested ${formatDateTime(p.requestedAt, locale)}`}
+                    </p>
+                  </TableCell>
+                  <TableCell className="whitespace-nowrap">
+                    <StatusLabel status={p.status} />
+                  </TableCell>
+                  <TableCell align="end" className="whitespace-nowrap">
+                    {p.status === 'pending_approval' && (
+                      <div className="inline-flex items-center gap-1.5">
                         <Button
-                          variant="primary"
-                          onClick={() => handlePromote(p)}
+                          size="sm"
+                          variant="secondary"
+                          onClick={() => handleReview(p, 'approve')}
                           disabled={busyId === p.id}
                         >
-                          <Rocket className="w-3.5 h-3.5" />
-                          Promote
+                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                          Approve
                         </Button>
-                      )}
-                      {(p.status === 'promoted' || p.status === 'rejected') && (
-                        <span className="text-[11px] text-slate-400 font-mono">
-                          {p.promotedAt
-                            ? formatDateTime(p.promotedAt, locale)
-                            : p.reviewedAt
-                              ? formatDateTime(p.reviewedAt, locale)
-                              : '—'}
-                        </span>
-                      )}
-                    </td>
-                  </tr>
-                ))
-              )}
-            </tbody>
-          </table>
-        </div>
-      </Panel>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          onClick={() => handleReview(p, 'reject')}
+                          disabled={busyId === p.id}
+                        >
+                          <XCircle className="w-3.5 h-3.5 text-red-600" />
+                          Reject
+                        </Button>
+                      </div>
+                    )}
+                    {p.status === 'approved' && (
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        onClick={() => handlePromote(p)}
+                        disabled={busyId === p.id}
+                      >
+                        <Rocket className="w-3.5 h-3.5" />
+                        Promote
+                      </Button>
+                    )}
+                    {(p.status === 'promoted' || p.status === 'rejected') && (
+                      <span className="text-[11px] text-ink-subtle font-mono">
+                        {p.promotedAt
+                          ? formatDateTime(p.promotedAt, locale)
+                          : p.reviewedAt
+                            ? formatDateTime(p.reviewedAt, locale)
+                            : '—'}
+                      </span>
+                    )}
+                  </TableCell>
+                </TableRow>
+              ))
+            )}
+          </TableBody>
+        </Table>
+      </TableContainer>
 
       <Dialog
         open={dialogOpen}

@@ -1,4 +1,19 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
+import {
+  Activity,
+  AlertTriangle,
+  Bookmark,
+  Building2,
+  ChevronRight,
+  Clock,
+  Database,
+  Download,
+  FolderSearch,
+  GitBranch,
+  RotateCcw,
+  ShieldCheck,
+  Upload,
+} from 'lucide-react';
 import {
   Bar,
   BarChart,
@@ -11,158 +26,476 @@ import {
   AreaChart,
 } from 'recharts';
 import { apiRequest } from '../../shared/api/client';
-import {
-  DEMO_AUDIT,
-  DEMO_CONNECTIONS,
-  DEMO_EXECUTION_TREND,
-  DEMO_EXECUTIONS,
-  DEMO_PIPELINES,
-  DEMO_SCHEMA_CHANGES,
-  DEMO_TENANTS,
-  DEMO_VOLUME_TREND,
-} from '../../shared/api/demo-seed';
 import { useApp } from '../../shared/lib/app-context';
 import { formatCompactNumber, formatDateTime, formatDuration, formatNumber } from '../../shared/lib/format';
-import type { DashboardSummaryDTO } from '../../shared/types/platform';
+import type { DashboardSummaryDTO, PipelineDTO } from '../../shared/types/platform';
+import { Button } from '../../shared/ui/Button';
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeaderCell,
+  TableIdCell,
+  TableRow,
+} from '../../shared/ui/DataTable';
 import { KpiCard } from '../../shared/ui/KpiCard';
 import { Panel } from '../../shared/ui/Panel';
+import { SelectDropdown } from '../../shared/ui/SelectDropdown';
+import { SEMANTIC_TONES } from '../../shared/ui/semantic-colors';
+import { Skeleton } from '../../shared/ui/Skeleton';
 import { StatusLabel } from '../../shared/ui/StatusLabel';
 
 export function DashboardPage() {
-  const { t, locale, navigate, isLiveMode, infrastructure, theme } = useApp();
+  const {
+    t,
+    locale,
+    navigate,
+    infrastructure,
+    theme,
+    user,
+    profile,
+    isPlatformAdmin,
+    accessibleTenants,
+    activeTenantId,
+    setActiveTenantId,
+  } = useApp();
+
+  const [pipelines, setPipelines] = useState<PipelineDTO[]>([]);
+  const [selectedPipelineId, setSelectedPipelineId] = useState<string>('all');
   const [liveSummary, setLiveSummary] = useState<DashboardSummaryDTO | null>(null);
+  const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!isLiveMode) {
-      setLiveSummary(null);
-      setError(null);
-      return;
-    }
     let active = true;
-    apiRequest<DashboardSummaryDTO>('/dashboard/summary')
-      .then((data) => {
-        if (active) {
-          setLiveSummary(data);
-          setError(null);
-        }
+    const tenantQuery = typeof activeTenantId === 'number' ? `?tenantId=${activeTenantId}` : '';
+    apiRequest<{ pipelines: PipelineDTO[] }>(`/pipelines${tenantQuery}`)
+      .then((res) => {
+        if (!active) return;
+        setPipelines(res.pipelines ?? []);
+        setSelectedPipelineId((prev) => {
+          if (prev === 'all') return 'all';
+          return res.pipelines.some((p) => String(p.id) === prev) ? prev : 'all';
+        });
       })
-      .catch((err) => {
-        if (active) setError(err instanceof Error ? err.message : 'Failed to load dashboard.');
+      .catch(() => {
+        if (active) setPipelines([]);
       });
     return () => {
       active = false;
     };
-  }, [isLiveMode]);
+  }, [activeTenantId]);
 
-  const kpis = isLiveMode && liveSummary
-    ? liveSummary.kpis
-    : {
-        totalTenants: DEMO_TENANTS.length,
-        activeTenants: DEMO_TENANTS.filter((x) => x.status === 'active').length,
-        totalConnections: DEMO_CONNECTIONS.length,
-        healthyConnections: DEMO_CONNECTIONS.filter((x) => x.status === 'healthy').length,
-        totalPipelines: DEMO_PIPELINES.length,
-        activePipelines: DEMO_PIPELINES.filter((x) => x.status === 'published' || x.status === 'scheduled').length,
-        runningExecutions: DEMO_EXECUTIONS.filter((x) => x.status === 'running').length,
-        succeededExecutions: DEMO_EXECUTIONS.filter((x) => x.status === 'succeeded').length,
-        failedExecutions: DEMO_EXECUTIONS.filter((x) => x.status === 'failed').length,
-        queuedExecutions: DEMO_EXECUTIONS.filter((x) => x.status === 'queued').length,
-        recordsExtracted: DEMO_EXECUTIONS.reduce((s, e) => s + e.rowsExtracted, 0),
-        recordsLoaded: DEMO_EXECUTIONS.reduce((s, e) => s + e.rowsLoaded, 0),
-        recordsRejected: DEMO_EXECUTIONS.reduce((s, e) => s + e.rowsRejected, 0),
-        avgDurationMs: 60606,
-        avgFreshnessMinutes: 18,
-      };
+  useEffect(() => {
+    let active = true;
+    setLoading(true);
+    const params = new URLSearchParams();
+    if (typeof activeTenantId === 'number') params.set('tenantId', String(activeTenantId));
+    if (selectedPipelineId !== 'all') params.set('pipelineId', selectedPipelineId);
+    const query = params.toString() ? `?${params.toString()}` : '';
 
-  const recentExecutions = isLiveMode && liveSummary ? liveSummary.recentExecutions : DEMO_EXECUTIONS;
-  const recentChanges = isLiveMode && liveSummary ? liveSummary.recentSchemaChanges : DEMO_SCHEMA_CHANGES;
-  const recentAudit = isLiveMode && liveSummary ? liveSummary.recentAudit : DEMO_AUDIT;
+    apiRequest<DashboardSummaryDTO>(`/dashboard/summary${query}`)
+      .then((data) => {
+        if (!active) return;
+        setLiveSummary(data);
+        setError(null);
+      })
+      .catch((err) => {
+        if (active) setError(err instanceof Error ? err.message : 'Failed to load dashboard.');
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [activeTenantId, selectedPipelineId]);
+
+  const kpis = liveSummary?.kpis ?? {
+    totalTenants: 0,
+    activeTenants: 0,
+    totalConnections: 0,
+    healthyConnections: 0,
+    totalPipelines: 0,
+    activePipelines: 0,
+    runningExecutions: 0,
+    succeededExecutions: 0,
+    failedExecutions: 0,
+    queuedExecutions: 0,
+    recordsExtracted: 0,
+    recordsLoaded: 0,
+    recordsRejected: 0,
+    avgDurationMs: 0,
+    avgFreshnessMinutes: null,
+  };
+
+  const trends = useMemo(() => liveSummary?.trends ?? [], [liveSummary?.trends]);
+  const hasTrendData = trends.some(
+    (pt) => pt.succeeded > 0 || pt.failed > 0 || pt.extracted > 0 || pt.loaded > 0,
+  );
+
+  const recentExecutions = liveSummary?.recentExecutions ?? [];
+  const recentChanges = liveSummary?.recentSchemaChanges ?? [];
+  const recentAudit = liveSummary?.recentAudit ?? [];
   const infraRows = liveSummary?.infrastructure ?? infrastructure;
 
   const axisColor = theme === 'dark' ? '#94A3B8' : '#64748B';
-  const gridColor = theme === 'dark' ? '#1E293B' : '#E2E8F0';
-  const tooltipBg = theme === 'dark' ? '#0F172A' : '#FFFFFF';
-  const tooltipBorder = theme === 'dark' ? '#334155' : '#E2E8F0';
+  const gridColor = theme === 'dark' ? '#1D2230' : '#E2E8F0';
+  const tooltipBg = theme === 'dark' ? '#0F1118' : '#FFFFFF';
+  const tooltipBorder = theme === 'dark' ? '#262D40' : '#E2E8F0';
+
+  const canFilterTenant = isPlatformAdmin || accessibleTenants.length > 1;
+  const hasActiveFilter =
+    (isPlatformAdmin && activeTenantId !== 'all') || selectedPipelineId !== 'all';
+
+  const rawName = profile?.displayName || profile?.username || user?.username || 'Operator';
+  const firstName = rawName.trim().split(/\s+/)[0] || rawName;
+  const activeTenantLabel =
+    activeTenantId === 'all' && isPlatformAdmin
+      ? 'All Tenants'
+      : accessibleTenants.find((item) => item.id === activeTenantId)?.name ?? 'Workspace';
+  const totalRuns =
+    kpis.succeededExecutions +
+    kpis.failedExecutions +
+    kpis.queuedExecutions +
+    kpis.runningExecutions;
+  const showInitialSkeleton = loading && !liveSummary;
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-2">
-        <div>
-          <h1 className="text-xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">
-            {t.dashboard.title}
-          </h1>
-          <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">{t.dashboard.subtitle}</p>
+    <div className="space-y-5">
+      {/* Dark Obsidian Welcome Hero Banner */}
+      <section className="dashboard-hero-obsidian rounded-[28px] p-6 sm:p-8 text-white soft-surface-card border border-white/[0.06] overflow-hidden">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-center">
+          <div className="lg:col-span-7 xl:col-span-8 space-y-5 min-w-0">
+            <div className="space-y-2">
+              <p className="text-[11px] font-medium uppercase tracking-[0.2em] text-white/55 tabular-nums">
+                {locale === 'fa' ? 'فضای کاری شما' : 'YOUR WORKSPACE'} ·{' '}
+                {formatNumber(kpis.totalPipelines, locale)} {locale === 'fa' ? 'پایپ‌لاین' : 'pipelines'} ·{' '}
+                {formatNumber(kpis.totalConnections, locale)} {locale === 'fa' ? 'اتصال' : 'connections'}
+              </p>
+              <h2 className="text-2xl sm:text-3xl font-semibold tracking-tight text-white leading-tight">
+                {locale === 'fa' ? `خوش آمدید، ${firstName}` : `Welcome back, ${firstName}`}
+              </h2>
+              <p className="text-xs sm:text-sm text-white/65 max-w-xl leading-relaxed">
+                {t.dashboard.subtitle}
+              </p>
+            </div>
+
+            {/* Translucent Dark Quick-Action Pill Buttons */}
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => navigate('pipelines')}
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-white/10 hover:bg-white/18 border border-white/12 text-xs font-medium text-white transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <GitBranch className="w-3.5 h-3.5 text-emerald-300" strokeWidth={1.7} />
+                <span>{t.nav.pipelines}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => navigate('connections')}
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-white/10 hover:bg-white/18 border border-white/12 text-xs font-medium text-white transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <Database className="w-3.5 h-3.5 text-violet-300" strokeWidth={1.7} />
+                <span>{t.nav.connections}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => navigate('catalog')}
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-white/10 hover:bg-white/18 border border-white/12 text-xs font-medium text-white transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <FolderSearch className="w-3.5 h-3.5 text-cyan-300" strokeWidth={1.7} />
+                <span>{t.nav.catalog}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => navigate('executions')}
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-white/10 hover:bg-white/18 border border-white/12 text-xs font-medium text-white transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <Activity className="w-3.5 h-3.5 text-amber-300" strokeWidth={1.7} />
+                <span>{t.nav.executions}</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Right Frosted Inset Snapshot Panel (real PostgreSQL data) */}
+          <div className="lg:col-span-5 xl:col-span-4">
+            <div className="rounded-2xl bg-white/[0.06] backdrop-blur-md border border-white/10 p-4 sm:p-5 space-y-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-medium uppercase tracking-[0.16em] text-white/55">
+                  {locale === 'fa' ? 'وضعیت زنده' : 'Live Snapshot'}
+                </span>
+                <span className="text-[11px] font-medium text-white/80 truncate max-w-[140px]">
+                  {activeTenantLabel}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div className="rounded-xl bg-black/25 border border-white/[0.06] p-3">
+                  <p className="text-[11px] text-white/55">Healthy Links</p>
+                  <p className="mt-1 text-lg font-semibold font-mono tabular-nums text-white">
+                    {formatNumber(kpis.healthyConnections, locale)}
+                    <span className="text-xs font-normal text-white/45">
+                      /{formatNumber(kpis.totalConnections, locale)}
+                    </span>
+                  </p>
+                </div>
+                <div className="rounded-xl bg-black/25 border border-white/[0.06] p-3">
+                  <p className="text-[11px] text-white/55">Active Runs</p>
+                  <p className="mt-1 text-lg font-semibold font-mono tabular-nums text-white">
+                    {formatNumber(kpis.runningExecutions, locale)}
+                    <span className="text-xs font-normal text-white/45">
+                      {' '}of {formatNumber(totalRuns, locale)}
+                    </span>
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between text-xs pt-1 border-t border-white/[0.08] text-white/70">
+                <span className="tabular-nums">
+                  {formatNumber(kpis.succeededExecutions, locale)} succeeded ·{' '}
+                  {formatNumber(kpis.failedExecutions, locale)} failed
+                </span>
+                <span className="font-mono text-white/50 text-[11px]">
+                  {formatDuration(kpis.avgDurationMs)}
+                </span>
+              </div>
+            </div>
+          </div>
         </div>
-        <p className="text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap">
-          {isLiveMode ? t.liveMode : `${t.previewMode} · Sample metrics`}
-        </p>
+      </section>
+
+      {/* Featured Gradian Workspace Row (Active Executions amber-glow card + Shortcuts card) */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        <button
+          type="button"
+          onClick={() => navigate('executions')}
+          className="lg:col-span-4 gradian-card-glow-amber border border-line/85 rounded-[var(--gradian-radius-card)] p-5 soft-surface-card soft-surface-card-hover text-start flex flex-col justify-between gap-4 cursor-pointer group hover:border-amber-300/80 dark:hover:border-amber-500/40"
+        >
+          <div className={`w-10 h-10 rounded-full flex items-center justify-center ${SEMANTIC_TONES.amber.iconCircle} ${SEMANTIC_TONES.amber.iconColor}`}>
+            <Activity className="w-[18px] h-[18px]" strokeWidth={1.75} aria-hidden="true" />
+          </div>
+          <div className="space-y-1">
+            <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-ink-muted">
+              {locale === 'fa' ? 'اجراهای فعال' : 'ACTIVE RUNS'}
+            </p>
+            <div className="flex items-end justify-between gap-2">
+              <div className="flex items-baseline gap-2">
+                <span className="text-[36px] font-light tracking-tight text-ink tabular-nums leading-none">
+                  {formatNumber(kpis.runningExecutions + kpis.queuedExecutions, locale)}
+                </span>
+                <span className="text-xs text-ink-muted">
+                  {locale === 'fa' ? 'در حال پردازش' : 'in queue / running'}
+                </span>
+              </div>
+              <ChevronRight
+                className="w-4 h-4 text-ink-subtle group-hover:text-amber-600 dark:group-hover:text-amber-300 transition-colors shrink-0 rtl:rotate-180"
+                strokeWidth={1.8}
+                aria-hidden="true"
+              />
+            </div>
+          </div>
+        </button>
+
+        <div className="lg:col-span-8 bg-surface border border-line/85 rounded-[var(--gradian-radius-card)] p-5 soft-surface-card flex flex-col justify-between gap-4">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5">
+              <Bookmark className="w-4 h-4 text-ink-muted" strokeWidth={1.7} aria-hidden="true" />
+              <div className="leading-tight">
+                <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-ink-subtle">
+                  {locale === 'fa' ? 'میانبرها' : 'SHORTCUTS'}
+                </p>
+                <p className="text-[13.5px] font-semibold text-ink">
+                  {locale === 'fa' ? 'دسترسی سریع ماژول‌ها' : 'Workspace Bookmarks'}
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            {[
+              { id: 'pipelines' as const, label: t.nav.pipelines, meta: `${formatNumber(kpis.totalPipelines, locale)} total`, icon: GitBranch, tone: SEMANTIC_TONES.violet },
+              { id: 'connections' as const, label: t.nav.connections, meta: `${formatNumber(kpis.healthyConnections, locale)} healthy`, icon: Database, tone: SEMANTIC_TONES.blue },
+              { id: 'quality' as const, label: t.nav.quality, meta: `${formatCompactNumber(kpis.recordsRejected, locale)} rejected`, icon: ShieldCheck, tone: SEMANTIC_TONES.teal },
+              { id: 'catalog' as const, label: t.nav.catalog, meta: `${formatNumber(recentChanges.length, locale)} drift items`, icon: FolderSearch, tone: SEMANTIC_TONES.cyan },
+            ].map((item) => {
+              const Icon = item.icon;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => navigate(item.id)}
+                  className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-[14px] border border-line-subtle bg-surface-subtle hover:bg-surface-hover hover:border-[var(--gradian-primary-border)] transition-all duration-150 cursor-pointer group text-start"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <span className={`w-9 h-9 rounded-full flex items-center justify-center shrink-0 ${item.tone.iconCircle}`}>
+                      <Icon className={`w-4 h-4 ${item.tone.iconColor}`} strokeWidth={1.8} aria-hidden="true" />
+                    </span>
+                    <div className="min-w-0 leading-tight">
+                      <p className="text-[13px] font-medium text-ink truncate">{item.label}</p>
+                      <p className="text-[11px] text-ink-muted tabular-nums truncate mt-0.5">{item.meta}</p>
+                    </div>
+                  </div>
+                  <ChevronRight
+                    className="w-3.5 h-3.5 text-ink-subtle group-hover:text-violet-600 dark:group-hover:text-violet-400 shrink-0 transition-colors rtl:rotate-180"
+                    strokeWidth={1.8}
+                    aria-hidden="true"
+                  />
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+
+      {/* Compact Filter Toolbar with Custom Gradian Popover Dropdowns */}
+      <div className="bg-surface border border-line/85 rounded-[var(--gradian-radius-card)] soft-surface-card px-5 py-3 flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0">
+          <h3 className="text-[13.5px] font-semibold tracking-tight text-ink">
+            {t.dashboard.title}
+          </h3>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {canFilterTenant && (
+            <SelectDropdown
+              size="sm"
+              ariaLabel="Filter dashboard by tenant"
+              value={activeTenantId === 'all' ? 'all' : String(activeTenantId ?? 'all')}
+              onChange={(val) => {
+                setActiveTenantId(val === 'all' ? 'all' : Number(val));
+                setSelectedPipelineId('all');
+              }}
+              options={[
+                ...(isPlatformAdmin ? [{ value: 'all', label: 'All Tenants' }] : []),
+                ...accessibleTenants.map((tenant) => ({
+                  value: String(tenant.id),
+                  label: tenant.name,
+                })),
+              ]}
+              className="min-w-[160px]"
+            />
+          )}
+          <SelectDropdown
+            size="sm"
+            ariaLabel="Filter dashboard by pipeline"
+            value={selectedPipelineId}
+            onChange={(val) => setSelectedPipelineId(val)}
+            options={[
+              { value: 'all', label: 'All Pipelines' },
+              ...pipelines.map((p) => ({ value: String(p.id), label: p.name })),
+            ]}
+            className="min-w-[170px]"
+          />
+          {hasActiveFilter && (
+            <Button
+              size="sm"
+              variant="outlineAccent"
+              onClick={() => {
+                if (isPlatformAdmin) setActiveTenantId('all');
+                setSelectedPipelineId('all');
+              }}
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              Reset
+            </Button>
+          )}
+        </div>
       </div>
 
       {error && (
-        <div className="rounded-xl border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 px-4 py-3 text-sm text-red-700 dark:text-red-300">
+        <div className="rounded-2xl border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 px-4 py-3 text-sm text-red-700 dark:text-red-300">
           {error}
         </div>
       )}
 
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-        <KpiCard
-          label={t.dashboard.kpiTenants}
-          value={formatNumber(kpis.totalTenants, locale)}
-          detail={`${formatNumber(kpis.activeTenants, locale)} active`}
-          onClick={() => navigate('tenants')}
-        />
-        <KpiCard
-          label={t.dashboard.kpiConnections}
-          value={formatNumber(kpis.totalConnections, locale)}
-          detail={`${formatNumber(kpis.healthyConnections, locale)} healthy`}
-          onClick={() => navigate('connections')}
-        />
-        <KpiCard
-          label={t.dashboard.kpiPipelines}
-          value={formatNumber(kpis.totalPipelines, locale)}
-          detail={`${formatNumber(kpis.activePipelines, locale)} published / scheduled`}
-          onClick={() => navigate('pipelines')}
-        />
-        <KpiCard
-          label={t.dashboard.kpiExecutions}
-          value={formatNumber(
-            kpis.succeededExecutions + kpis.failedExecutions + kpis.queuedExecutions + kpis.runningExecutions,
-            locale,
-          )}
-          detail={`${kpis.succeededExecutions} ok · ${kpis.failedExecutions} failed · ${kpis.queuedExecutions} queued`}
-          onClick={() => navigate('executions')}
-        />
-        <KpiCard
-          label={t.dashboard.kpiExtracted}
-          value={formatCompactNumber(kpis.recordsExtracted, locale)}
-          detail={`${formatNumber(kpis.recordsExtracted, locale)} rows`}
-          onClick={() => navigate('executions')}
-        />
-        <KpiCard
-          label={t.dashboard.kpiLoaded}
-          value={formatCompactNumber(kpis.recordsLoaded, locale)}
-          detail={`${formatNumber(kpis.recordsLoaded, locale)} rows`}
-          onClick={() => navigate('executions')}
-        />
-        <KpiCard
-          label={t.dashboard.kpiRejected}
-          value={formatCompactNumber(kpis.recordsRejected, locale)}
-          detail="Quarantined by quality rules"
-          onClick={() => navigate('quality')}
-        />
-        <KpiCard
-          label={t.dashboard.kpiDuration}
-          value={formatDuration(kpis.avgDurationMs)}
-          detail={kpis.avgFreshnessMinutes ? `~${kpis.avgFreshnessMinutes}m freshness` : 'Awaiting worker runs'}
-          onClick={() => navigate('monitoring')}
-        />
-      </div>
+      {showInitialSkeleton ? (
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4" aria-label="Loading metrics">
+          {Array.from({ length: 8 }).map((_, idx) => (
+            <div
+              key={idx}
+              className="bg-white dark:bg-[#0F1118] border border-slate-200/75 dark:border-[#1D2230] rounded-[20px] p-4.5 space-y-3 soft-surface-card"
+            >
+              <Skeleton className="h-3.5 w-24" />
+              <Skeleton className="h-7 w-16" />
+              <Skeleton className="h-3 w-32" />
+            </div>
+          ))}
+        </div>
+      ) : (
+        <div className={`grid grid-cols-2 lg:grid-cols-4 gap-4 ${loading ? 'opacity-70 transition-opacity' : ''}`}>
+          <KpiCard
+            label={t.dashboard.kpiTenants}
+            value={formatNumber(kpis.totalTenants, locale)}
+            detail={`${formatNumber(kpis.activeTenants, locale)} active`}
+            icon={Building2}
+            tone="indigo"
+            onClick={() => navigate('tenants')}
+          />
+          <KpiCard
+            label={t.dashboard.kpiConnections}
+            value={formatNumber(kpis.totalConnections, locale)}
+            detail={`${formatNumber(kpis.healthyConnections, locale)} healthy`}
+            icon={Database}
+            tone="blue"
+            onClick={() => navigate('connections')}
+          />
+          <KpiCard
+            label={t.dashboard.kpiPipelines}
+            value={formatNumber(kpis.totalPipelines, locale)}
+            detail={`${formatNumber(kpis.activePipelines, locale)} published / scheduled`}
+            icon={GitBranch}
+            tone="violet"
+            onClick={() => navigate('designer')}
+          />
+          <KpiCard
+            label={t.dashboard.kpiExecutions}
+            value={formatNumber(totalRuns, locale)}
+            detail={`${kpis.succeededExecutions} ok · ${kpis.failedExecutions} failed · ${kpis.queuedExecutions} queued`}
+            icon={Activity}
+            tone="green"
+            onClick={() => navigate('executions')}
+          />
+          <KpiCard
+            label={t.dashboard.kpiExtracted}
+            value={formatCompactNumber(kpis.recordsExtracted, locale)}
+            detail={`${formatNumber(kpis.recordsExtracted, locale)} rows`}
+            icon={Download}
+            tone="sky"
+            onClick={() => navigate('executions')}
+          />
+          <KpiCard
+            label={t.dashboard.kpiLoaded}
+            value={formatCompactNumber(kpis.recordsLoaded, locale)}
+            detail={`${formatNumber(kpis.recordsLoaded, locale)} rows`}
+            icon={Upload}
+            tone="teal"
+            onClick={() => navigate('executions')}
+          />
+          <KpiCard
+            label={t.dashboard.kpiRejected}
+            value={formatCompactNumber(kpis.recordsRejected, locale)}
+            detail="Quarantined by quality rules"
+            icon={AlertTriangle}
+            tone="red"
+            onClick={() => navigate('quality')}
+          />
+          <KpiCard
+            label={t.dashboard.kpiDuration}
+            value={formatDuration(kpis.avgDurationMs)}
+            detail={kpis.avgFreshnessMinutes ? `~${kpis.avgFreshnessMinutes}m freshness` : 'Awaiting worker runs'}
+            icon={Clock}
+            tone="cyan"
+            onClick={() => navigate('monitoring')}
+          />
+        </div>
+      )}
 
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
         <Panel
           title={t.dashboard.trendsTitle}
-          subtitle={isLiveMode ? 'Historical 7-day sample chart until worker metrics populate' : 'Illustrative 7-day sample distribution'}
+          subtitle="Aggregated 7-day execution outcomes from PostgreSQL"
           action={
             <div className="flex items-center gap-3 text-[11px] text-slate-500 dark:text-slate-400">
               <span className="inline-flex items-center gap-1.5">
@@ -173,38 +506,39 @@ export function DashboardPage() {
                 <span className="w-2.5 h-2.5 rounded-xs bg-red-600" aria-hidden="true" />
                 Failed
               </span>
-              <span className="inline-flex items-center gap-1.5">
-                <span className="w-2.5 h-2.5 rounded-xs bg-slate-400" aria-hidden="true" />
-                Queued
-              </span>
             </div>
           }
         >
-          <div className="p-5 h-64" dir="ltr">
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={DEMO_EXECUTION_TREND}>
-                <CartesianGrid strokeDasharray="3 3" stroke={gridColor} vertical={false} />
-                <XAxis dataKey="day" tick={{ fill: axisColor, fontSize: 12 }} axisLine={false} tickLine={false} />
-                <YAxis tick={{ fill: axisColor, fontSize: 12 }} axisLine={false} tickLine={false} />
-                <Tooltip
-                  contentStyle={{
-                    backgroundColor: tooltipBg,
-                    border: `1px solid ${tooltipBorder}`,
-                    borderRadius: '8px',
-                    fontSize: '12px',
-                  }}
-                />
-                <Bar dataKey="succeeded" name="Succeeded" fill="#6D28D9" radius={[4, 4, 0, 0]} />
-                <Bar dataKey="failed" name="Failed" fill="#DC2626" radius={[4, 4, 0, 0]} />
-                <Bar dataKey="queued" name="Queued" fill="#94A3B8" radius={[4, 4, 0, 0]} />
-              </BarChart>
-            </ResponsiveContainer>
+          <div className="p-5 h-64 flex items-center justify-center" dir="ltr">
+            {hasTrendData ? (
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={trends}>
+                  <CartesianGrid strokeDasharray="3 3" stroke={gridColor} vertical={false} />
+                  <XAxis dataKey="bucket" tick={{ fill: axisColor, fontSize: 12 }} axisLine={false} tickLine={false} />
+                  <YAxis tick={{ fill: axisColor, fontSize: 12 }} axisLine={false} tickLine={false} />
+                  <Tooltip
+                    contentStyle={{
+                      backgroundColor: tooltipBg,
+                      border: `1px solid ${tooltipBorder}`,
+                      borderRadius: '8px',
+                      fontSize: '12px',
+                    }}
+                  />
+                  <Bar dataKey="succeeded" name="Succeeded" fill="#7C3AED" radius={[6, 6, 0, 0]} />
+                  <Bar dataKey="failed" name="Failed" fill="#E11D48" radius={[6, 6, 0, 0]} />
+                </BarChart>
+              </ResponsiveContainer>
+            ) : (
+              <p className="text-xs text-slate-500 text-center">
+                No execution outcomes recorded in the last 7 days for this filter.
+              </p>
+            )}
           </div>
         </Panel>
 
         <Panel
           title={t.dashboard.throughputTitle}
-          subtitle={isLiveMode ? 'Sample throughput profile (millions of rows)' : 'Illustrative volume extracted vs. loaded (M rows)'}
+          subtitle="Live extracted vs. loaded rows from PostgreSQL"
           action={
             <div className="flex items-center gap-3 text-[11px] text-slate-500 dark:text-slate-400">
               <span className="inline-flex items-center gap-1.5">
@@ -218,91 +552,99 @@ export function DashboardPage() {
             </div>
           }
         >
-          <div className="p-5 h-64" dir="ltr">
-            <ResponsiveContainer width="100%" height="100%">
-              <AreaChart data={DEMO_VOLUME_TREND}>
-                <CartesianGrid strokeDasharray="3 3" stroke={gridColor} vertical={false} />
-                <XAxis dataKey="day" tick={{ fill: axisColor, fontSize: 12 }} axisLine={false} tickLine={false} />
-                <YAxis tick={{ fill: axisColor, fontSize: 12 }} axisLine={false} tickLine={false} />
-                <Tooltip
-                  contentStyle={{
-                    backgroundColor: tooltipBg,
-                    border: `1px solid ${tooltipBorder}`,
-                    borderRadius: '8px',
-                    fontSize: '12px',
-                  }}
-                />
-                <Area
-                  type="monotone"
-                  dataKey="extracted"
-                  name="Extracted (M)"
-                  stroke="#6D28D9"
-                  fill="#6D28D9"
-                  fillOpacity={0.14}
-                  strokeWidth={2}
-                />
-                <Area
-                  type="monotone"
-                  dataKey="loaded"
-                  name="Loaded (M)"
-                  stroke="#059669"
-                  fill="none"
-                  strokeDasharray="5 4"
-                  strokeWidth={2}
-                />
-              </AreaChart>
-            </ResponsiveContainer>
+          <div className="p-5 h-64 flex items-center justify-center" dir="ltr">
+            {hasTrendData ? (
+              <ResponsiveContainer width="100%" height="100%">
+                <AreaChart data={trends}>
+                  <CartesianGrid strokeDasharray="3 3" stroke={gridColor} vertical={false} />
+                  <XAxis dataKey="bucket" tick={{ fill: axisColor, fontSize: 12 }} axisLine={false} tickLine={false} />
+                  <YAxis tick={{ fill: axisColor, fontSize: 12 }} axisLine={false} tickLine={false} />
+                  <Tooltip
+                    contentStyle={{
+                      backgroundColor: tooltipBg,
+                      border: `1px solid ${tooltipBorder}`,
+                      borderRadius: '8px',
+                      fontSize: '12px',
+                    }}
+                  />
+                  <Area
+                    type="monotone"
+                    dataKey="extracted"
+                    name="Extracted Rows"
+                    stroke="#7C3AED"
+                    fill="#7C3AED"
+                    fillOpacity={0.14}
+                    strokeWidth={2}
+                  />
+                  <Area
+                    type="monotone"
+                    dataKey="loaded"
+                    name="Loaded Rows"
+                    stroke="#06B6D4"
+                    fill="none"
+                    strokeDasharray="5 4"
+                    strokeWidth={2}
+                  />
+                </AreaChart>
+              </ResponsiveContainer>
+            ) : (
+              <p className="text-xs text-slate-500 text-center">
+                No row volume metrics recorded in the last 7 days for this filter.
+              </p>
+            )}
           </div>
         </Panel>
       </div>
 
       <div className="grid grid-cols-1 xl:grid-cols-3 gap-6">
         <Panel title={t.dashboard.recentExecutions} className="xl:col-span-2">
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead>
-                <tr className="border-b border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
-                  <th className="text-start font-medium px-5 py-3">Execution</th>
-                  <th className="text-start font-medium px-3 py-3">Pipeline</th>
-                  <th className="text-start font-medium px-3 py-3">Status</th>
-                  <th className="text-end font-medium px-3 py-3">Rows Loaded</th>
-                  <th className="text-end font-medium px-5 py-3">Duration</th>
+          <div className="w-full min-w-0 overflow-x-auto">
+            <Table>
+              <TableHead>
+                <tr>
+                  <TableHeaderCell className="w-[76px]">ID</TableHeaderCell>
+                  <TableHeaderCell>Execution</TableHeaderCell>
+                  <TableHeaderCell>Pipeline</TableHeaderCell>
+                  <TableHeaderCell>Status</TableHeaderCell>
+                  <TableHeaderCell align="end">Rows Loaded</TableHeaderCell>
+                  <TableHeaderCell align="end">Duration</TableHeaderCell>
                 </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+              </TableHead>
+              <TableBody>
                 {recentExecutions.length === 0 ? (
                   <tr>
-                    <td colSpan={5} className="px-5 py-8 text-center text-xs text-slate-500">
-                      No executions recorded in PostgreSQL yet. Queue a pipeline execution to begin.
+                    <td colSpan={6} className="px-5 py-10 text-center text-xs text-ink-muted">
+                      No executions recorded in PostgreSQL yet for this filter.
                     </td>
                   </tr>
                 ) : (
                   recentExecutions.map((exe) => (
-                    <tr
+                    <TableRow
                       key={exe.id}
+                      interactive
                       onClick={() => navigate('executions')}
-                      className="hover:bg-slate-50 dark:hover:bg-slate-800/40 cursor-pointer transition-colors"
                     >
-                      <td className="px-5 py-3 font-mono text-xs text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                      <TableIdCell id={exe.id} />
+                      <TableCell mono className="text-ink whitespace-nowrap">
                         {exe.executionCode}
-                      </td>
-                      <td className="px-3 py-3 text-slate-700 dark:text-slate-300 truncate max-w-[200px]">
+                      </TableCell>
+                      <TableCell className="truncate max-w-[200px]">
                         {exe.pipelineName ?? exe.pipelineCode ?? `#${exe.pipelineId}`}
-                      </td>
-                      <td className="px-3 py-3">
+                      </TableCell>
+                      <TableCell>
                         <StatusLabel status={exe.status} />
-                      </td>
-                      <td className="px-3 py-3 text-end font-mono text-xs tabular-nums text-slate-700 dark:text-slate-300">
+                      </TableCell>
+                      <TableCell align="end" mono>
                         {formatNumber(exe.rowsLoaded, locale)}
-                      </td>
-                      <td className="px-5 py-3 text-end font-mono text-xs tabular-nums text-slate-500 dark:text-slate-400">
+                      </TableCell>
+                      <TableCell align="end" mono className="text-ink-muted">
                         {formatDuration(exe.durationMs)}
-                      </td>
-                    </tr>
+                      </TableCell>
+                    </TableRow>
                   ))
                 )}
-              </tbody>
-            </table>
+              </TableBody>
+            </Table>
           </div>
         </Panel>
 

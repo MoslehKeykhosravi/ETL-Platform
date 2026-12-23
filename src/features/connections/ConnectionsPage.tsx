@@ -1,15 +1,34 @@
 import { useEffect, useState } from 'react';
-import { Pencil, Plus, PlugZap, Trash2, AlertTriangle, ShieldCheck } from 'lucide-react';
+import {
+  AlertTriangle,
+  Database,
+  LayoutGrid,
+  Loader2,
+  Pencil,
+  PlugZap,
+  Plus,
+  RefreshCw,
+  Search,
+  ShieldCheck,
+  Table2,
+  Trash2,
+} from 'lucide-react';
 import { apiRequest } from '../../shared/api/client';
 import { DEMO_CONNECTIONS, DEMO_PIPELINES, DEMO_TENANTS } from '../../shared/api/demo-seed';
 import { useApp } from '../../shared/lib/app-context';
 import { formatDateTime, maskSecretReference } from '../../shared/lib/format';
+import { useEntityTags } from '../../shared/lib/use-entity-tags';
 import type { ConnectionDTO, ConnectionType, TenantDTO } from '../../shared/types/platform';
 import { Button } from '../../shared/ui/Button';
+import { ConnectorIcon } from '../../shared/ui/ConnectorIcon';
+import { SegmentedTabs } from '../../shared/ui/DataTable';
 import { Dialog } from '../../shared/ui/Dialog';
 import { EmptyState, Field, inputClass } from '../../shared/ui/FormPrimitives';
 import { Panel } from '../../shared/ui/Panel';
+import { SectionHero } from '../../shared/ui/SectionHero';
+import { Skeleton } from '../../shared/ui/Skeleton';
 import { StatusLabel } from '../../shared/ui/StatusLabel';
+import { TagFilterBar, TagList, TagPicker } from '../../shared/ui/TagManager';
 
 interface ConnectorOption {
   value: ConnectionType;
@@ -30,7 +49,9 @@ const CONNECTOR_TYPES: ConnectorOption[] = [
   { value: 'mariadb', label: 'MariaDB', port: 3306, supportsSsl: true, supportsAuth: true, supportsPool: true, endpointLabel: 'Host / Server', endpointPlaceholder: 'maria.corp.example.com' },
   { value: 'clickhouse', label: 'ClickHouse', port: 8443, supportsSsl: true, supportsAuth: true, supportsPool: true, endpointLabel: 'Host / Endpoint', endpointPlaceholder: 'ch.analytics.example.com' },
   { value: 'oracle', label: 'Oracle', port: 1521, supportsSsl: true, supportsAuth: true, supportsPool: true, endpointLabel: 'Host / Listener', endpointPlaceholder: 'ora.corp.example.com' },
+  { value: 'sqlite', label: 'SQLite (File)', port: 0, isFileOrEmbedded: true, endpointLabel: 'SQLite Database Path', endpointPlaceholder: '/data/sqlite/app.db' },
   { value: 'duckdb', label: 'DuckDB (Embedded / File)', port: 0, isFileOrEmbedded: true, endpointLabel: 'Database File Path (or :memory:)', endpointPlaceholder: '/data/duckdb/analytics.duckdb' },
+  { value: 'sharepoint', label: 'SharePoint Online', port: 443, supportsSsl: true, supportsAuth: true, endpointLabel: 'SharePoint Site Host', endpointPlaceholder: 'tenant.sharepoint.com' },
   { value: 's3', label: 'S3-Compatible Object Storage', port: 443, supportsSsl: true, supportsAuth: true, endpointLabel: 'Endpoint Host', endpointPlaceholder: 's3.amazonaws.com' },
   { value: 'rest_api', label: 'REST API Endpoint', port: 443, supportsSsl: true, supportsAuth: true, endpointLabel: 'API Base Host', endpointPlaceholder: 'api.partner.example.com' },
   { value: 'parquet', label: 'Parquet Storage Path', port: 0, isFileOrEmbedded: true, endpointLabel: 'Directory / Storage Path', endpointPlaceholder: '/data/staging/parquet/' },
@@ -45,7 +66,6 @@ function getConnectorMeta(type: string): ConnectorOption {
 
 interface ConnectionFormState {
   tenantId: number;
-  code: string;
   name: string;
   type: ConnectionType;
   role: 'source' | 'destination' | 'both';
@@ -60,13 +80,10 @@ interface ConnectionFormState {
   poolSize: number;
   environment: 'development' | 'test' | 'staging' | 'production';
   owner: string;
-  description: string;
-  extraParamsText: string;
 }
 
 const emptyForm: ConnectionFormState = {
   tenantId: 1,
-  code: '',
   name: '',
   type: 'sqlserver',
   role: 'source',
@@ -81,33 +98,15 @@ const emptyForm: ConnectionFormState = {
   poolSize: 5,
   environment: 'production',
   owner: 'Data Engineering',
-  description: '',
-  extraParamsText: '',
 };
 
-function parseExtraParams(text: string): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const line of text.split('\n')) {
-    const idx = line.indexOf('=');
-    if (idx <= 0) continue;
-    const key = line.slice(0, idx).trim();
-    const val = line.slice(idx + 1).trim();
-    if (key) out[key] = val;
-  }
-  return out;
-}
-
-function serializeExtraParams(params?: Record<string, string>): string {
-  if (!params) return '';
-  return Object.entries(params)
-    .map(([k, v]) => `${k}=${v}`)
-    .join('\n');
-}
-
 export function ConnectionsPage() {
-  const { isLiveMode, globalSearch, notify, t } = useApp();
+  const { isLiveMode, globalSearch, setGlobalSearch, notify, t } = useApp();
   const [connections, setConnections] = useState<ConnectionDTO[]>([]);
   const [tenants, setTenants] = useState<TenantDTO[]>([]);
+  const [roleFilter, setRoleFilter] = useState<'all' | 'source' | 'destination' | 'both'>('all');
+  const [viewMode, setViewMode] = useState<'table' | 'grid'>('table');
+  const [loading, setLoading] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
   const [editTarget, setEditTarget] = useState<ConnectionDTO | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ConnectionDTO | null>(null);
@@ -129,6 +128,7 @@ export function ConnectionsPage() {
       setTenants(DEMO_TENANTS);
       return;
     }
+    setLoading(true);
     try {
       const [cRes, tRes] = await Promise.all([
         apiRequest<{ connections: ConnectionDTO[] }>('/connections'),
@@ -141,6 +141,8 @@ export function ConnectionsPage() {
       }
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Failed to load connections.', 'error');
+    } finally {
+      setLoading(false);
     }
   };
 
@@ -148,10 +150,18 @@ export function ConnectionsPage() {
     void load();
   }, [isLiveMode]);
 
+  const tagState = useEntityTags(
+    'connection',
+    connections.map((c) => c.id),
+  );
+
   const filtered = connections.filter((c) => {
+    if (roleFilter !== 'all' && c.role !== roleFilter) return false;
+    if (!tagState.matchesTagFilter(c.id)) return false;
     const q = globalSearch.trim().toLowerCase();
     if (!q) return true;
     return (
+      String(c.id).includes(q) ||
       c.name.toLowerCase().includes(q) ||
       c.code.toLowerCase().includes(q) ||
       c.type.toLowerCase().includes(q) ||
@@ -172,7 +182,6 @@ export function ConnectionsPage() {
     setDraftTestResult(null);
     setForm({
       tenantId: conn.tenantId,
-      code: conn.code,
       name: conn.name,
       type: conn.type,
       role: conn.role,
@@ -187,8 +196,6 @@ export function ConnectionsPage() {
       poolSize: conn.poolSize,
       environment: (conn.environment as ConnectionFormState['environment']) || 'production',
       owner: conn.owner,
-      description: conn.description ?? '',
-      extraParamsText: serializeExtraParams(conn.extraParams),
     });
     setCreateOpen(true);
   };
@@ -262,7 +269,6 @@ export function ConnectionsPage() {
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     const meta = getConnectorMeta(form.type);
-    const extraParams = parseExtraParams(form.extraParamsText);
 
     if (!isLiveMode) {
       if (editTarget) {
@@ -284,8 +290,6 @@ export function ConnectionsPage() {
                   poolSize: Number(form.poolSize),
                   environment: form.environment,
                   owner: form.owner,
-                  description: form.description,
-                  extraParams,
                   updatedBy: 'preview-user',
                   updatedAt: new Date().toISOString(),
                 }
@@ -295,12 +299,13 @@ export function ConnectionsPage() {
         notify(`Updated connection ${editTarget.code} (preview state; pipeline ID preserved).`, 'success');
       } else {
         const nextId = Math.max(0, ...connections.map((c) => c.id)) + 1;
+        const previewCode = `CONN-${Math.random().toString(16).slice(2, 10).toUpperCase()}`;
         setConnections((prev) => [
           {
             id: nextId,
             tenantId: form.tenantId,
             tenantName: tenants.find((x) => x.id === form.tenantId)?.name,
-            code: form.code.toUpperCase(),
+            code: previewCode,
             name: form.name,
             type: form.type,
             role: form.role,
@@ -308,12 +313,12 @@ export function ConnectionsPage() {
             port: meta.isFileOrEmbedded ? 0 : Number(form.port),
             databaseName: '',
             defaultSchema: '',
-            description: form.description,
-            extraParams,
+            description: '',
+            extraParams: {},
             authType: form.authType,
             username: form.username,
             hasSecret: Boolean(form.password),
-            secretRefKey: form.password ? `vault://preview/${form.code.toLowerCase()}` : null,
+            secretRefKey: form.password ? `vault://preview/${previewCode.toLowerCase()}` : null,
             sslEnabled: form.sslEnabled,
             timeoutSeconds: Number(form.timeoutSeconds),
             poolSize: Number(form.poolSize),
@@ -330,7 +335,7 @@ export function ConnectionsPage() {
           },
           ...prev,
         ]);
-        notify(`Registered ${form.code.toUpperCase()} (preview mode). Database and schema are selected per pipeline node.`, 'success');
+        notify(`Registered ${previewCode} (preview mode). Database and schema are selected per pipeline node.`, 'success');
       }
       setCreateOpen(false);
       setEditTarget(null);
@@ -352,8 +357,6 @@ export function ConnectionsPage() {
           poolSize: Number(form.poolSize),
           environment: form.environment,
           owner: form.owner,
-          description: form.description,
-          extraParams,
           clearPassword: form.clearPassword,
         };
         if (form.password.trim()) payload.password = form.password;
@@ -363,11 +366,10 @@ export function ConnectionsPage() {
         });
         notify(`Updated connection ${editTarget.code}. Pipeline references preserved.`, 'success');
       } else {
-        await apiRequest('/connections', {
+        const res = await apiRequest<{ connection: ConnectionDTO }>('/connections', {
           method: 'POST',
           body: JSON.stringify({
             tenantId: Number(form.tenantId),
-            code: form.code,
             name: form.name,
             type: form.type,
             role: form.role,
@@ -375,8 +377,6 @@ export function ConnectionsPage() {
             port: meta.isFileOrEmbedded ? 0 : Number(form.port),
             databaseName: '',
             defaultSchema: '',
-            description: form.description,
-            extraParams,
             authType: form.authType,
             username: form.username,
             password: form.password || undefined,
@@ -387,7 +387,12 @@ export function ConnectionsPage() {
             owner: form.owner,
           }),
         });
-        notify(`Connection ${form.code.toUpperCase()} registered with encrypted secret reference.`, 'success');
+        notify(
+          res.connection.hasSecret
+            ? `Connection ${res.connection.code} registered with encrypted secret reference.`
+            : `Connection ${res.connection.code} registered (no password stored).`,
+          'success',
+        );
       }
       setCreateOpen(false);
       setEditTarget(null);
@@ -440,24 +445,138 @@ export function ConnectionsPage() {
   const meta = getConnectorMeta(form.type);
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <h1 className="text-xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">
-            {t.nav.connections}
-          </h1>
-          <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
-            Register endpoint &amp; authentication only. Database, schema, and table selection happen inside individual pipeline nodes.
-          </p>
-        </div>
-        <Button variant="primary" onClick={openCreate}>
-          <Plus className="w-4 h-4" />
-          New Connection
-        </Button>
-      </div>
+    <div className="space-y-5">
+      <SectionHero
+        eyebrow="DATA INTEGRATIONS"
+        title="Connections"
+        description="Registered database engines, cloud object storage, and API endpoints with encrypted secret references."
+        countLabel={`${connections.length} connections`}
+        icon={Database}
+      />
 
       <Panel>
-        {filtered.length === 0 ? (
+        <div className="p-4 sm:p-5 space-y-4 border-b border-line-subtle">
+          {/* Segmented Filter Bar */}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <SegmentedTabs
+              ariaLabel="Filter connections by role"
+              value={roleFilter}
+              onChange={(val) => setRoleFilter(val)}
+              options={[
+                { id: 'all', label: 'All connections', count: connections.length },
+                { id: 'source', label: 'Sources', count: connections.filter((c) => c.role === 'source').length },
+                { id: 'destination', label: 'Destinations', count: connections.filter((c) => c.role === 'destination').length },
+                { id: 'both', label: 'Source & Dest', count: connections.filter((c) => c.role === 'both').length },
+              ]}
+            />
+          </div>
+
+          {/* Search & Actions Row */}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="relative flex-1 min-w-[220px] max-w-md">
+              <Search
+                className="w-4 h-4 text-slate-400 absolute start-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                strokeWidth={1.7}
+                aria-hidden="true"
+              />
+              <input
+                type="search"
+                value={globalSearch}
+                onChange={(e) => setGlobalSearch(e.target.value)}
+                placeholder="Search connections..."
+                aria-label="Search connections"
+                className="w-full rounded-full border border-slate-200/90 dark:border-[#1D2230] bg-white dark:bg-[#090B11] ps-10 pe-4 py-2 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-violet-500 focus:ring-2 focus:ring-violet-500/20"
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <Button variant="primary" size="sm" onClick={openCreate}>
+                <Plus className="w-3.5 h-3.5" strokeWidth={1.9} />
+                New Connection
+              </Button>
+              <button
+                type="button"
+                onClick={() => void load()}
+                title="Refresh connections"
+                aria-label="Refresh connections"
+                className="w-9 h-9 rounded-full border border-slate-200/90 dark:border-[#1D2230] bg-white dark:bg-[#141824] flex items-center justify-center text-slate-600 dark:text-slate-300 hover:border-violet-300 dark:hover:border-violet-500/50 hover:text-violet-700 dark:hover:text-violet-300 transition-colors cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} strokeWidth={1.7} />
+              </button>
+
+              {/* Segmented View Toggle with Gradian Violet Active State */}
+              <div
+                role="group"
+                aria-label="Connections layout view"
+                className="inline-flex items-center gap-1 p-1 rounded-[var(--gradian-radius-control)] bg-surface-muted border border-line/80"
+              >
+                <button
+                  type="button"
+                  onClick={() => setViewMode('table')}
+                  aria-pressed={viewMode === 'table'}
+                  title="Table view"
+                  aria-label="Table view"
+                  className={`w-8 h-8 rounded-[9px] flex items-center justify-center transition-all cursor-pointer ${
+                    viewMode === 'table'
+                      ? 'bg-violet-600 text-white shadow-[var(--gradian-shadow-primary)]'
+                      : 'text-ink-muted hover:text-ink hover:bg-surface/70'
+                  }`}
+                >
+                  <Table2 className="w-3.5 h-3.5" strokeWidth={1.75} />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setViewMode('grid')}
+                  aria-pressed={viewMode === 'grid'}
+                  title="Grid view"
+                  aria-label="Grid view"
+                  className={`w-8 h-8 rounded-[9px] flex items-center justify-center transition-all cursor-pointer ${
+                    viewMode === 'grid'
+                      ? 'bg-violet-600 text-white shadow-[var(--gradian-shadow-primary)]'
+                      : 'text-ink-muted hover:text-ink hover:bg-surface/70'
+                  }`}
+                >
+                  <LayoutGrid className="w-3.5 h-3.5" strokeWidth={1.75} />
+                </button>
+              </div>
+
+              <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap ps-1">
+                {filtered.length} shown
+              </span>
+            </div>
+          </div>
+
+          <TagFilterBar
+            tags={tagState.availableTags}
+            selectedTagId={tagState.selectedTagId}
+            onSelect={tagState.setSelectedTagId}
+          />
+        </div>
+
+        {loading && connections.length === 0 ? (
+          <div className="p-5 space-y-3" aria-label="Loading connections">
+            {Array.from({ length: 4 }).map((_, idx) => (
+              <div
+                key={idx}
+                className="flex items-center justify-between gap-4 p-3 rounded-2xl border border-slate-100 dark:border-[#1D2230]"
+              >
+                <div className="flex items-center gap-3 min-w-0 flex-1">
+                  <Skeleton className="w-8 h-8 rounded-xl shrink-0" />
+                  <div className="space-y-2 flex-1 max-w-xs">
+                    <Skeleton className="h-3.5 w-40" />
+                    <Skeleton className="h-3 w-28" />
+                  </div>
+                </div>
+                <Skeleton className="h-6 w-20 rounded-full" />
+                <div className="flex items-center gap-1.5">
+                  <Skeleton className="w-8 h-8 rounded-full" />
+                  <Skeleton className="w-8 h-8 rounded-full" />
+                  <Skeleton className="w-8 h-8 rounded-full" />
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : filtered.length === 0 ? (
           <EmptyState
             title="No connections registered"
             description="Register a SQL Server, PostgreSQL, MySQL, ClickHouse, DuckDB, or file-storage endpoint. Credentials are encrypted before storage and never exposed."
@@ -467,95 +586,295 @@ export function ConnectionsPage() {
               </Button>
             }
           />
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead>
-                <tr className="border-b border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
-                  <th className="text-start font-medium px-5 py-3">Connection</th>
-                  <th className="text-start font-medium px-3 py-3">Engine / Role</th>
-                  <th className="text-start font-medium px-3 py-3">Endpoint</th>
-                  <th className="text-start font-medium px-3 py-3">Status &amp; Last Test</th>
-                  <th className="text-start font-medium px-3 py-3">Audit</th>
-                  <th className="text-end font-medium px-5 py-3">Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
-                {filtered.map((conn) => {
-                  const isFile = getConnectorMeta(conn.type).isFileOrEmbedded;
-                  return (
-                    <tr key={conn.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                      <td className="px-5 py-3.5">
-                        <p className="font-medium text-slate-900 dark:text-slate-100">{conn.name}</p>
-                        <p className="text-xs text-slate-500 dark:text-slate-400 font-mono">
-                          {conn.code} · {conn.tenantName ?? `Tenant #${conn.tenantId}`}
-                          {(conn.dependentPipelineCount ?? 0) > 0 && (
-                            <span className="ms-2 text-violet-700 dark:text-violet-400 font-sans">
-                              {conn.dependentPipelineCount} linked pipeline{conn.dependentPipelineCount === 1 ? '' : 's'}
-                            </span>
-                          )}
+        ) : viewMode === 'grid' ? (
+          <div className="p-5 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+            {filtered.map((conn) => {
+              const isFile = getConnectorMeta(conn.type).isFileOrEmbedded;
+              return (
+                <div
+                  key={conn.id}
+                  className="rounded-2xl border border-slate-200/80 dark:border-[#1D2230] bg-white dark:bg-[#090B11]/60 p-4 space-y-3.5 hover:border-violet-300 dark:hover:border-violet-500/45 transition-all hover:shadow-[0_10px_24px_-12px_rgba(124,58,237,0.18)] flex flex-col justify-between"
+                >
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      <ConnectorIcon type={conn.type} className="w-8 h-8 mt-0.5 shrink-0" />
+                      <div className="min-w-0">
+                        <p className="text-sm font-semibold text-slate-900 dark:text-white truncate">
+                          {conn.name}
                         </p>
-                        {conn.description && (
-                          <p className="text-xs text-slate-400 mt-0.5 line-clamp-1">{conn.description}</p>
+                        <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                          {conn.code} · {conn.type.toUpperCase()}
+                        </p>
+                      </div>
+                    </div>
+                    <StatusLabel status={conn.status} />
+                  </div>
+
+                  <div className="space-y-1 text-xs border-t border-slate-100 dark:border-[#1D2230] pt-3">
+                    <p className="font-mono text-slate-600 dark:text-slate-300 truncate" dir="ltr">
+                      {isFile ? conn.host || ':memory:' : `${conn.host}:${conn.port}`}
+                    </p>
+                    <p className="text-[11px] text-slate-400">
+                      {conn.role} · {conn.tenantName ?? `Tenant #${conn.tenantId}`}
+                      {(conn.dependentPipelineCount ?? 0) > 0 && (
+                        <span className="ms-1.5 text-violet-600 dark:text-violet-400">
+                          · {conn.dependentPipelineCount} linked
+                        </span>
+                      )}
+                    </p>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-[#1D2230]">
+                    <span className="text-[11px] font-mono tabular-nums text-slate-400 truncate">
+                      {conn.lastTestedAt ? formatDateTime(conn.lastTestedAt) : 'Not tested'}
+                    </span>
+                    <div className="inline-flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        aria-label={`Edit ${conn.name}`}
+                        title="Edit connection"
+                        onClick={() => openEdit(conn)}
+                        className="w-8 h-8 rounded-full flex items-center justify-center bg-slate-100 dark:bg-white/8 text-slate-600 hover:text-violet-700 hover:bg-violet-100 dark:text-slate-300 dark:hover:text-violet-200 dark:hover:bg-violet-500/25 transition-colors cursor-pointer"
+                      >
+                        <Pencil className="w-3.5 h-3.5" strokeWidth={1.75} />
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`Test ${conn.name}`}
+                        title="Test connection"
+                        disabled={testingId === conn.id}
+                        onClick={() => handleTest(conn)}
+                        className="w-8 h-8 rounded-full flex items-center justify-center bg-violet-600 hover:bg-violet-700 text-white shadow-[0_2px_8px_-2px_rgba(124,58,237,0.5)] transition-colors cursor-pointer disabled:opacity-60"
+                      >
+                        {testingId === conn.id ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <PlugZap className="w-3.5 h-3.5" strokeWidth={1.85} />
                         )}
-                      </td>
-                      <td className="px-3 py-3 text-xs text-slate-700 dark:text-slate-300">
-                        <span className="uppercase font-medium">{conn.type}</span> · {conn.role}
-                        <p className="text-[11px] font-mono text-slate-400 mt-0.5 truncate max-w-[130px]">
-                          {maskSecretReference(conn.secretRefKey)}
-                        </p>
-                      </td>
-                      <td className="px-3 py-3 font-mono text-xs text-slate-600 dark:text-slate-400 break-all max-w-[200px]" dir="ltr">
-                        {isFile ? conn.host || ':memory:' : `${conn.host}:${conn.port}`}
-                      </td>
-                      <td className="px-3 py-3 whitespace-nowrap">
-                        <StatusLabel status={conn.status} />
-                        <p className="text-[11px] font-mono tabular-nums text-slate-400 mt-0.5">
-                          {conn.lastTestedAt ? formatDateTime(conn.lastTestedAt) : 'Not tested'}
-                          {conn.latencyMs != null ? ` · ${conn.latencyMs}ms` : ''}
-                        </p>
-                      </td>
-                      <td className="px-2 py-3 text-[11px] text-slate-500 dark:text-slate-400 max-w-[140px]">
-                        <p className="truncate"><span className="text-slate-400">New:</span> <span className="font-mono">{formatDateTime(conn.createdAt)}</span></p>
-                        <p className="truncate"><span className="text-slate-400">Mod:</span> <span className="font-mono">{formatDateTime(conn.updatedAt)}</span></p>
-                        {conn.updatedBy && <p className="text-slate-400 truncate">by {conn.updatedBy}</p>}
-                      </td>
-                      <td className="px-5 py-3.5 text-end">
-                        <div className="inline-flex items-center gap-1">
-                          <button
-                            type="button"
-                            aria-label={`Edit ${conn.name}`}
-                            title="Edit connection"
-                            onClick={() => openEdit(conn)}
-                            className="p-2 rounded-lg text-slate-500 hover:text-violet-700 hover:bg-violet-50 dark:text-slate-400 dark:hover:text-violet-300 dark:hover:bg-violet-950/40 cursor-pointer"
-                          >
-                            <Pencil className="w-4 h-4" />
-                          </button>
-                          <Button
-                            size="sm"
-                            variant="secondary"
-                            disabled={testingId === conn.id}
-                            onClick={() => handleTest(conn)}
-                          >
-                            <PlugZap className="w-3.5 h-3.5" />
-                            {testingId === conn.id ? 'Testing...' : 'Test'}
-                          </Button>
-                          <button
-                            type="button"
-                            aria-label={`Delete ${conn.name}`}
-                            title="Delete connection"
-                            onClick={() => void requestDelete(conn)}
-                            className="p-2 rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40 cursor-pointer"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
-                        </div>
-                      </td>
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`Delete ${conn.name}`}
+                        title="Delete connection"
+                        onClick={() => void requestDelete(conn)}
+                        className="w-8 h-8 rounded-full flex items-center justify-center bg-slate-100 dark:bg-white/8 text-slate-500 hover:text-rose-600 hover:bg-rose-50 dark:text-slate-400 dark:hover:text-rose-400 dark:hover:bg-rose-950/45 transition-colors cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" strokeWidth={1.75} />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="p-4 sm:p-5 min-w-0 max-w-full">
+            <div className="w-full min-w-0 max-w-full rounded-2xl border border-line bg-surface overflow-hidden">
+              <div className="w-full min-w-0 overflow-x-auto">
+                <table className="w-full min-w-[920px] table-fixed text-[length:var(--gradian-fs-table-body)] border-collapse">
+                  <colgroup>
+                    <col className="w-[72px]" />
+                    <col className="w-[23%]" />
+                    <col className="w-[14%]" />
+                    <col className="w-[15%]" />
+                    <col className="w-[13%]" />
+                    <col className="w-[13%]" />
+                    <col className="w-[12%]" />
+                    <col className="w-[116px]" />
+                  </colgroup>
+                  <thead className="bg-surface-subtle border-b border-line text-[length:var(--gradian-fs-table-head)] font-semibold uppercase tracking-[0.04em] text-ink-muted">
+                    <tr>
+                      <th className="text-start font-semibold h-[var(--gradian-table-head-h)] px-3 ps-4 border-e border-line-subtle/80 whitespace-nowrap">
+                        ID
+                      </th>
+                      <th className="text-start font-semibold h-[var(--gradian-table-head-h)] px-3.5 border-e border-line-subtle/80 whitespace-nowrap">
+                        Connection
+                      </th>
+                      <th className="text-start font-semibold h-[var(--gradian-table-head-h)] px-3 border-e border-line-subtle/80 whitespace-nowrap">
+                        Engine / Role
+                      </th>
+                      <th className="text-start font-semibold h-[var(--gradian-table-head-h)] px-3 border-e border-line-subtle/80 whitespace-nowrap">
+                        Endpoint
+                      </th>
+                      <th className="text-start font-semibold h-[var(--gradian-table-head-h)] px-3 border-e border-line-subtle/80 whitespace-nowrap">
+                        Tags
+                      </th>
+                      <th className="text-start font-semibold h-[var(--gradian-table-head-h)] px-3 border-e border-line-subtle/80 whitespace-nowrap">
+                        Status &amp; Test
+                      </th>
+                      <th className="text-start font-semibold h-[var(--gradian-table-head-h)] px-3 border-e border-line-subtle/80 whitespace-nowrap">
+                        Audit
+                      </th>
+                      <th className="text-end font-semibold h-[var(--gradian-table-head-h)] px-3.5 pe-4 whitespace-nowrap">
+                        Actions
+                      </th>
                     </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+                  </thead>
+                  <tbody className="divide-y divide-line-subtle">
+                    {filtered.map((conn) => {
+                      const isFile = getConnectorMeta(conn.type).isFileOrEmbedded;
+                      const endpointText = isFile ? conn.host || ':memory:' : `${conn.host}:${conn.port}`;
+                      const secretText = maskSecretReference(conn.secretRefKey);
+                      const tenantText = conn.tenantName ?? `Tenant #${conn.tenantId}`;
+                      const connTags = tagState.getTagsFor(conn.id);
+                      return (
+                        <tr
+                          key={conn.id}
+                          className="hover:bg-surface-hover transition-colors duration-150"
+                        >
+                          <td className="px-3 ps-4 py-2.5 border-e border-line-subtle/60 align-middle font-mono text-[length:var(--gradian-fs-meta)] text-ink-muted tabular-nums whitespace-nowrap">
+                            #{conn.id}
+                          </td>
+                          <td className="px-3.5 py-2.5 border-e border-line-subtle/60 align-middle">
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <ConnectorIcon type={conn.type} className="w-7 h-7 shrink-0" />
+                              <div className="min-w-0 flex-1">
+                                <p
+                                  className="font-semibold text-ink truncate"
+                                  title={conn.name}
+                                >
+                                  {conn.name}
+                                </p>
+                                <p
+                                  className="text-[length:var(--gradian-fs-badge)] text-ink-muted font-mono truncate mt-0.5"
+                                  title={`${conn.code} · ${tenantText}`}
+                                >
+                                  {conn.code} · {tenantText}
+                                  {(conn.dependentPipelineCount ?? 0) > 0 && (
+                                    <span className="ms-1.5 text-violet-600 dark:text-violet-400 font-sans">
+                                      · {conn.dependentPipelineCount} linked
+                                    </span>
+                                  )}
+                                </p>
+                                {conn.description && (
+                                  <p
+                                    className="text-[length:var(--gradian-fs-badge)] text-ink-subtle mt-0.5 truncate"
+                                    title={conn.description}
+                                  >
+                                    {conn.description}
+                                  </p>
+                                )}
+                              </div>
+                            </div>
+                          </td>
+                          <td className="px-3 py-2.5 border-e border-line-subtle/60 align-middle">
+                            <p className="text-[length:var(--gradian-fs-meta)] text-ink-secondary truncate" title={`${conn.type.toUpperCase()} · ${conn.role}`}>
+                              <span className="uppercase font-medium">{conn.type}</span> · {conn.role}
+                            </p>
+                            <p
+                              className="text-[length:var(--gradian-fs-badge)] font-mono text-ink-subtle mt-0.5 truncate"
+                              title={secretText}
+                            >
+                              {secretText}
+                            </p>
+                          </td>
+                          <td className="px-3 py-2.5 border-e border-line-subtle/60 align-middle">
+                            <p
+                              className="font-mono text-[length:var(--gradian-fs-meta)] text-ink-secondary truncate"
+                              dir="ltr"
+                              title={endpointText}
+                            >
+                              {endpointText}
+                            </p>
+                          </td>
+                          <td className="px-3 py-2.5 border-e border-line-subtle/60 align-middle">
+                            <div className="flex items-center gap-1 min-w-0">
+                              <TagList
+                                tags={connTags}
+                                maxVisible={2}
+                                emptyLabel=""
+                                onRemove={(tg) => void tagState.unassignTag(tg.id, 'connection', conn.id)}
+                              />
+                              <TagPicker
+                                entityType="connection"
+                                entityId={conn.id}
+                                availableTags={tagState.availableTags}
+                                assignedTags={connTags}
+                                onAssign={tagState.assignTag}
+                                onUnassign={tagState.unassignTag}
+                                onCreateTag={tagState.createTag}
+                                align="start"
+                              />
+                            </div>
+                          </td>
+                          <td className="px-3 py-2.5 border-e border-line-subtle/60 align-middle">
+                            <div className="min-w-0">
+                              <StatusLabel status={conn.status} />
+                              <p
+                                className="text-[length:var(--gradian-fs-badge)] font-mono tabular-nums text-ink-subtle mt-0.5 truncate"
+                                title={conn.lastTestedAt ? formatDateTime(conn.lastTestedAt) : 'Not tested'}
+                              >
+                                {conn.lastTestedAt ? formatDateTime(conn.lastTestedAt) : 'Not tested'}
+                                {conn.latencyMs != null ? ` · ${conn.latencyMs}ms` : ''}
+                              </p>
+                            </div>
+                          </td>
+                          <td className="px-3 py-2.5 border-e border-line-subtle/60 align-middle text-[length:var(--gradian-fs-badge)] text-ink-muted">
+                            <p className="truncate" title={`Created ${formatDateTime(conn.createdAt)}`}>
+                              <span className="text-ink-subtle">New:</span>{' '}
+                              <span className="font-mono tabular-nums">{formatDateTime(conn.createdAt)}</span>
+                            </p>
+                            <p className="truncate" title={`Modified ${formatDateTime(conn.updatedAt)}`}>
+                              <span className="text-ink-subtle">Mod:</span>{' '}
+                              <span className="font-mono tabular-nums">{formatDateTime(conn.updatedAt)}</span>
+                            </p>
+                            {conn.updatedBy && (
+                              <p className="text-ink-subtle truncate" title={`by ${conn.updatedBy}`}>
+                                by {conn.updatedBy}
+                              </p>
+                            )}
+                          </td>
+                          <td className="px-3 pe-4 py-2.5 text-end align-middle">
+                            <div className="inline-flex items-center justify-end gap-1 shrink-0">
+                              <button
+                                type="button"
+                                aria-label={`Edit ${conn.name}`}
+                                title="Edit connection"
+                                onClick={() => openEdit(conn)}
+                                className="w-7 h-7 rounded-full flex items-center justify-center bg-surface-muted text-ink-muted hover:text-accent-ink hover:bg-accent-soft transition-colors cursor-pointer shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500/30"
+                              >
+                                <Pencil className="w-3.5 h-3.5" strokeWidth={1.65} />
+                              </button>
+                              <button
+                                type="button"
+                                aria-label={`Test ${conn.name}`}
+                                title="Test connection"
+                                disabled={testingId === conn.id}
+                                onClick={() => handleTest(conn)}
+                                className="w-7 h-7 rounded-full flex items-center justify-center bg-violet-600 hover:bg-violet-700 text-white shadow-[0_2px_8px_-2px_rgba(124,58,237,0.45)] transition-colors cursor-pointer disabled:opacity-60 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500/40"
+                              >
+                                {testingId === conn.id ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={1.75} />
+                                ) : (
+                                  <PlugZap className="w-3.5 h-3.5" strokeWidth={1.75} />
+                                )}
+                              </button>
+                              <button
+                                type="button"
+                                aria-label={`Delete ${conn.name}`}
+                                title="Delete connection"
+                                onClick={() => void requestDelete(conn)}
+                                className="w-7 h-7 rounded-full flex items-center justify-center bg-surface-muted text-ink-muted hover:text-rose-600 hover:bg-rose-50 dark:hover:text-rose-400 dark:hover:bg-rose-950/45 transition-colors cursor-pointer shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500/30"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" strokeWidth={1.65} />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+              <div className="flex items-center justify-between px-4 py-2 border-t border-line-subtle bg-surface-subtle/60 text-[length:var(--gradian-fs-meta)] text-ink-muted">
+                <span className="tabular-nums">
+                  {filtered.length === 0 ? '0' : `1–${filtered.length}`} of {connections.length} connections
+                </span>
+                <span className="text-[length:var(--gradian-fs-badge)] text-ink-subtle">
+                  Encrypted credentials hidden
+                </span>
+              </div>
+            </div>
           </div>
         )}
       </Panel>
@@ -615,18 +934,6 @@ export function ConnectionsPage() {
                 ))}
               </select>
             </Field>
-            {!editTarget && (
-              <Field label="Connection Code" htmlFor="conn-code">
-                <input
-                  id="conn-code"
-                  required
-                  className={inputClass}
-                  value={form.code}
-                  onChange={(e) => setForm({ ...form, code: e.target.value.toUpperCase() })}
-                  placeholder="SQL_ERP_READONLY"
-                />
-              </Field>
-            )}
             <Field label="Connection Name" htmlFor="conn-name">
               <input
                 id="conn-name"
@@ -756,27 +1063,6 @@ export function ConnectionsPage() {
               </div>
             )}
 
-            <Field label="Description" htmlFor="conn-desc">
-              <input
-                id="conn-desc"
-                className={inputClass}
-                value={form.description}
-                onChange={(e) => setForm({ ...form, description: e.target.value })}
-                placeholder="Primary read-only ERP replica for daily batch loads"
-              />
-            </Field>
-
-            <Field label="Additional Parameters (key=value per line)" htmlFor="conn-extra">
-              <textarea
-                id="conn-extra"
-                rows={2}
-                dir="ltr"
-                className={`${inputClass} font-mono text-xs`}
-                value={form.extraParamsText}
-                onChange={(e) => setForm({ ...form, extraParamsText: e.target.value })}
-                placeholder={'TrustServerCertificate=no\nApplicationIntent=ReadOnly'}
-              />
-            </Field>
           </div>
 
           {draftTestResult && (

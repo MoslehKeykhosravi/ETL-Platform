@@ -1,4 +1,4 @@
-import { authFetch } from '../../lib/firebase';
+import { authFetch } from '../lib/auth-token';
 
 export async function apiRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
   const res = await authFetch(`/api/v1${path}`, init);

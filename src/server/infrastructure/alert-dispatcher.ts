@@ -42,7 +42,7 @@ export async function dispatchAlertNotification(params: {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           to: params.target,
-          subject: `[Meridian DataOps] ${params.severity}: ${params.title}`,
+          subject: `[Meridian] ${params.severity}: ${params.title}`,
           ...formatAlertPayload('email', params),
         }),
         signal: AbortSignal.timeout(5000),

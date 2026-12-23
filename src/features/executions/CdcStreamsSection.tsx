@@ -7,8 +7,19 @@ import { formatDateTime, formatNumber } from '../../shared/lib/format';
 import type { CdcEngine, CdcStreamDTO } from '../../shared/lib/phase6-release';
 import type { ConnectionDTO, PipelineDTO } from '../../shared/types/platform';
 import { Button } from '../../shared/ui/Button';
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableContainer,
+  TableHead,
+  TableHeaderCell,
+  TableIdCell,
+  TableRow,
+  TableToolbar,
+} from '../../shared/ui/DataTable';
 import { Dialog } from '../../shared/ui/Dialog';
-import { Field, inputClass } from '../../shared/ui/FormPrimitives';
+import { EmptyState, Field, inputClass } from '../../shared/ui/FormPrimitives';
 import { Panel } from '../../shared/ui/Panel';
 import { StatusLabel } from '../../shared/ui/StatusLabel';
 
@@ -20,15 +31,19 @@ const ENGINE_LABEL: Record<CdcEngine, string> = {
 
 export function CdcStreamsSection({ pipelines: parentPipelines }: { pipelines: PipelineDTO[] }) {
   const { isLiveMode, locale, notify } = useApp();
-  const [streams, setStreams] = useState<CdcStreamDTO[]>(DEMO_CDC_STREAMS);
-  const [connections, setConnections] = useState<ConnectionDTO[]>(DEMO_CONNECTIONS);
+  const [streams, setStreams] = useState<CdcStreamDTO[]>(() =>
+    isLiveMode ? [] : DEMO_CDC_STREAMS,
+  );
+  const [connections, setConnections] = useState<ConnectionDTO[]>(() =>
+    isLiveMode ? [] : DEMO_CONNECTIONS,
+  );
   const [workerConfigured, setWorkerConfigured] = useState(false);
   const [pollingId, setPollingId] = useState<string | null>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
-  const pipelines = parentPipelines.length > 0 ? parentPipelines : DEMO_PIPELINES;
+  const pipelines = isLiveMode ? parentPipelines : parentPipelines.length > 0 ? parentPipelines : DEMO_PIPELINES;
 
   const [form, setForm] = useState({
     name: '',
@@ -218,91 +233,104 @@ export function CdcStreamsSection({ pipelines: parentPipelines }: { pipelines: P
         </div>
       )}
 
-      <Panel
-        title="CDC Log Reader Streams"
-        subtitle="Atomic forward-only LSN offset tracking with hard-delete tombstone compaction."
-        action={
-          <Button variant="primary" onClick={() => setDialogOpen(true)}>
-            <Plus className="w-4 h-4" />
-            Register CDC Stream
-          </Button>
+      <TableContainer
+        toolbar={
+          <TableToolbar
+            className="!border-0 !rounded-none !shadow-none !bg-transparent !p-0"
+            title="CDC Log Reader Streams"
+            subtitle="Atomic forward-only LSN offset tracking with hard-delete tombstone compaction."
+            actions={
+              <>
+                <Button size="sm" variant="secondary" onClick={() => void load()}>
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  Refresh
+                </Button>
+                <Button size="sm" variant="primary" onClick={() => setDialogOpen(true)}>
+                  <Plus className="w-3.5 h-3.5" />
+                  Register CDC Stream
+                </Button>
+              </>
+            }
+          />
         }
       >
-        <div className="overflow-x-auto">
-          <table className="w-full text-sm">
-            <thead>
-              <tr className="border-b border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
-                <th className="text-start font-medium px-5 py-3">Stream / Source Table</th>
-                <th className="text-start font-medium px-3 py-3">Engine / Slot</th>
-                <th className="text-start font-medium px-3 py-3">Committed LSN</th>
-                <th className="text-end font-medium px-3 py-3">Lag</th>
-                <th className="text-start font-medium px-3 py-3">Status</th>
-                <th className="text-end font-medium px-5 py-3">Actions</th>
+        {streams.length === 0 ? (
+          <EmptyState
+            title="No CDC log reader streams registered"
+            description="Register a WAL or transaction log capture stream to track forward-only LSN offsets."
+            icon={Activity}
+          />
+        ) : (
+          <Table>
+            <TableHead>
+              <tr>
+                <TableHeaderCell className="w-[120px]">ID</TableHeaderCell>
+                <TableHeaderCell>Stream / Source Table</TableHeaderCell>
+                <TableHeaderCell>Engine / Slot</TableHeaderCell>
+                <TableHeaderCell>Committed LSN</TableHeaderCell>
+                <TableHeaderCell align="end">Lag</TableHeaderCell>
+                <TableHeaderCell>Status</TableHeaderCell>
+                <TableHeaderCell align="end">Actions</TableHeaderCell>
               </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
-              {streams.length === 0 ? (
-                <tr>
-                  <td colSpan={6} className="px-5 py-10 text-center text-xs text-slate-500">
-                    No CDC log reader streams registered yet.
-                  </td>
-                </tr>
-              ) : (
-                streams.map((s) => (
-                  <tr key={s.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                    <td className="px-5 py-3.5 min-w-[200px]">
-                      <p className="text-xs font-medium text-slate-900 dark:text-slate-100">{s.name}</p>
-                      <p className="text-[11px] font-mono text-slate-500 break-all mt-0.5">{s.sourceTable}</p>
-                      {s.lastError && (
-                        <p className="text-[11px] text-amber-700 dark:text-amber-400 mt-1">{s.lastError}</p>
-                      )}
-                    </td>
-                    <td className="px-3 py-3.5">
-                      <p className="text-xs text-slate-800 dark:text-slate-200">{ENGINE_LABEL[s.sourceEngine]}</p>
-                      <p className="text-[11px] font-mono text-slate-500 mt-0.5">
-                        {s.slotOrInstance} · pk:{s.primaryKeyColumn}
+            </TableHead>
+            <TableBody>
+              {streams.map((s) => (
+                <TableRow key={s.id}>
+                  <TableIdCell id={s.id} prefix="" className="w-[120px] max-w-[140px] truncate" />
+                  <TableCell className="max-w-[240px]">
+                    <p className="font-medium text-ink truncate" title={s.name}>{s.name}</p>
+                    <p className="text-[11px] font-mono text-ink-muted truncate mt-0.5" title={s.sourceTable}>{s.sourceTable}</p>
+                    {s.lastError && (
+                      <p className="text-[11px] text-amber-700 dark:text-amber-400 mt-1 line-clamp-2">{s.lastError}</p>
+                    )}
+                  </TableCell>
+                  <TableCell className="whitespace-nowrap">
+                    <p className="text-ink-secondary text-xs">{ENGINE_LABEL[s.sourceEngine]}</p>
+                    <p className="text-[11px] font-mono text-ink-muted mt-0.5">
+                      {s.slotOrInstance} · pk:{s.primaryKeyColumn}
+                    </p>
+                  </TableCell>
+                  <TableCell mono className="text-ink-secondary whitespace-nowrap">
+                    {s.lastCommittedLsn ?? '—'}
+                    {s.lastPolledAt && (
+                      <p className="text-[10px] text-ink-subtle font-sans mt-0.5">
+                        {formatDateTime(s.lastPolledAt, locale)}
                       </p>
-                    </td>
-                    <td className="px-3 py-3.5 font-mono text-xs text-slate-700 dark:text-slate-300 whitespace-nowrap">
-                      {s.lastCommittedLsn ?? '—'}
-                      {s.lastPolledAt && (
-                        <p className="text-[10px] text-slate-400 font-sans mt-0.5">
-                          {formatDateTime(s.lastPolledAt, locale)}
-                        </p>
-                      )}
-                    </td>
-                    <td className="px-3 py-3.5 text-end font-mono text-xs tabular-nums text-slate-700 dark:text-slate-300 whitespace-nowrap">
-                      {s.lagSeconds !== null ? `${s.lagSeconds}s` : '—'}
-                    </td>
-                    <td className="px-3 py-3.5 whitespace-nowrap">
-                      <StatusLabel status={s.status} />
-                    </td>
-                    <td className="px-5 py-3.5 text-end whitespace-nowrap">
-                      <div className="inline-flex items-center gap-1.5">
-                        <Button
-                          variant="secondary"
-                          onClick={() => handlePoll(s)}
-                          disabled={pollingId === s.id}
-                        >
-                          <RefreshCw className={`w-3.5 h-3.5 ${pollingId === s.id ? 'animate-spin' : ''}`} />
-                          Poll
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          onClick={() => handleDelete(s)}
-                          aria-label={`Delete ${s.name}`}
-                        >
-                          <Trash2 className="w-3.5 h-3.5 text-slate-500 hover:text-red-600" />
-                        </Button>
-                      </div>
-                    </td>
-                  </tr>
-                ))
-              )}
-            </tbody>
-          </table>
-        </div>
-      </Panel>
+                    )}
+                  </TableCell>
+                  <TableCell align="end" mono className="text-ink-secondary whitespace-nowrap">
+                    {s.lagSeconds !== null ? `${s.lagSeconds}s` : '—'}
+                  </TableCell>
+                  <TableCell className="whitespace-nowrap">
+                    <StatusLabel status={s.status} />
+                  </TableCell>
+                  <TableCell align="end" className="whitespace-nowrap">
+                    <div className="inline-flex items-center gap-1.5">
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        onClick={() => handlePoll(s)}
+                        disabled={pollingId === s.id}
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${pollingId === s.id ? 'animate-spin' : ''}`} strokeWidth={1.65} />
+                        Poll
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => handleDelete(s)}
+                        aria-label={`Delete ${s.name}`}
+                      >
+                        <Trash2 className="w-3.5 h-3.5 text-ink-muted hover:text-rose-600" strokeWidth={1.65} />
+                      </Button>
+                    </div>
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        )}
+      </TableContainer>
 
       <Dialog
         open={dialogOpen}

@@ -4,11 +4,19 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createServer as createViteServer } from 'vite';
 import { v1Router } from './src/server/api/v1-router.ts';
+import { isPostgresConfigured } from './src/db/index.ts';
+import { ensureAuthSchema } from './src/server/auth/schema-ensure.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 async function bootstrap() {
+  if (isPostgresConfigured()) {
+    ensureAuthSchema().catch((err) => {
+      console.warn('Auth schema initialization deferred until DB is reachable:', err instanceof Error ? err.message : err);
+    });
+  }
+
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '2mb' }));

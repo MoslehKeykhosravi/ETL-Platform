@@ -1,4 +1,5 @@
 import type { Locale } from '../types/platform';
+import { PLATFORM_TIMEZONE } from '../config/platform-defaults';
 
 export function formatNumber(value: number, locale: Locale = 'en'): string {
   return new Intl.NumberFormat(locale === 'fa' ? 'fa-IR' : 'en-US').format(value);
@@ -29,15 +30,20 @@ export function formatDuration(ms: number | null | undefined): string {
   return `${hours}h ${minutes % 60}m`;
 }
 
+/**
+ * Formats an ISO UTC timestamp consistently in the platform timezone (Asia/Tehran).
+ */
 export function formatDateTime(iso: string | null | undefined, locale: Locale = 'en'): string {
   if (!iso) return '—';
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return '—';
   return new Intl.DateTimeFormat(locale === 'fa' ? 'fa-IR' : 'en-US', {
+    timeZone: PLATFORM_TIMEZONE,
     month: 'short',
     day: 'numeric',
     hour: '2-digit',
     minute: '2-digit',
+    hour12: false,
   }).format(date);
 }
 

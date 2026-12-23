@@ -105,7 +105,7 @@ export function StatusLabel({ status }: StatusLabelProps) {
   };
   const Icon = cfg.icon;
   return (
-    <span className={`inline-flex items-center gap-1.5 text-xs font-medium whitespace-nowrap ${cfg.color}`}>
+    <span className={`inline-flex items-center gap-1.5 text-[length:var(--gradian-fs-label)] font-medium whitespace-nowrap ${cfg.color}`}>
       <Icon className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
       <span className="capitalize">{cfg.label}</span>
     </span>

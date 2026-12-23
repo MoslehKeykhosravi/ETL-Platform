@@ -1,15 +1,55 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
-import { onAuthStateChanged, type User } from 'firebase/auth';
-import { auth, logOut, signInWithGoogle } from '../../lib/firebase';
 import { dictionaries, getDirection, type Translations } from '../config/i18n';
 import type { RouteId } from '../config/navigation';
-import type { Locale, ServiceHealthItem, ThemeMode } from '../types/platform';
+import type {
+  AuthProviderType,
+  Locale,
+  ServiceHealthItem,
+  TenantDTO,
+  TenantMembershipDTO,
+  ThemeMode,
+  UserDTO,
+  UserRole,
+} from '../types/platform';
 import { fetchPublicHealth } from '../api/client';
+import {
+  authFetch,
+  clearSessionToken,
+  getSessionToken,
+  setSessionToken,
+  setUnauthorizedHandler,
+} from './auth-token';
 
 export interface ToastMessage {
   id: number;
   tone: 'info' | 'success' | 'warning' | 'error';
   text: string;
+}
+
+export interface AuthProviderInfo {
+  id: AuthProviderType;
+  label: string;
+  configured: boolean;
+  detail: string;
+}
+
+export interface AuthStatusInfo {
+  adminUsername: string;
+  adminConfigured: boolean;
+  adminSetupRequired: boolean;
+  envOverrideActive: boolean;
+  postgresConfigured: boolean;
+  ldapConfigured: boolean;
+  providers: AuthProviderInfo[];
+}
+
+interface SessionResponse {
+  token: string;
+  expiresAt: string;
+  user: UserDTO;
+  isPlatformAdmin: boolean;
+  memberships: TenantMembershipDTO[];
+  error?: string;
 }
 
 interface AppContextValue {
@@ -21,13 +61,44 @@ interface AppContextValue {
   toggleTheme: () => void;
   activeRoute: RouteId;
   navigate: (route: RouteId) => void;
+  pendingDesignerPipelineId: number | null;
+  openPipelineInDesigner: (pipelineId: number) => void;
+  clearPendingDesignerPipelineId: () => void;
+  aiContextPipelineId: number | null;
+  setAiContextPipelineId: (pipelineId: number | null) => void;
+  aiInitialPrompt: string | null;
+  openMeridianAi: (opts?: { pipelineId?: number | null; initialPrompt?: string | null }) => void;
+  clearAiInitialPrompt: () => void;
   globalSearch: string;
   setGlobalSearch: (q: string) => void;
-  user: User | null;
+  user: UserDTO | null;
+  profile: UserDTO | null;
+  profileReady: boolean;
+  profileError: string | null;
+  isPlatformAdmin: boolean;
+  isTenantAdmin: boolean;
+  activeRole: UserRole;
+  memberships: TenantMembershipDTO[];
+  accessibleTenants: TenantDTO[];
+  activeTenantId: number | 'all' | null;
+  setActiveTenantId: (id: number | 'all' | null) => void;
+  refreshProfile: () => Promise<void>;
   authReady: boolean;
+  authStatus: AuthStatusInfo | null;
+  refreshAuthStatus: () => Promise<void>;
   isLiveMode: boolean;
   infrastructure: ServiceHealthItem[];
-  signIn: () => Promise<void>;
+  signInWithPassword: (
+    username: string,
+    password: string,
+    rememberMe?: boolean,
+    provider?: AuthProviderType,
+  ) => Promise<void>;
+  setupInitialAdmin: (
+    username: string,
+    password: string,
+    displayName?: string,
+  ) => Promise<void>;
   signOut: () => Promise<void>;
   notify: (text: string, tone?: ToastMessage['tone']) => void;
   toasts: ToastMessage[];
@@ -46,9 +117,19 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     return saved === 'dark' ? 'dark' : 'light';
   });
   const [activeRoute, setActiveRoute] = useState<RouteId>('dashboard');
+  const [pendingDesignerPipelineId, setPendingDesignerPipelineId] = useState<number | null>(null);
+  const [aiContextPipelineId, setAiContextPipelineId] = useState<number | null>(null);
+  const [aiInitialPrompt, setAiInitialPrompt] = useState<string | null>(null);
   const [globalSearch, setGlobalSearch] = useState('');
-  const [user, setUser] = useState<User | null>(null);
+  const [user, setUser] = useState<UserDTO | null>(null);
   const [authReady, setAuthReady] = useState(false);
+  const [authStatus, setAuthStatus] = useState<AuthStatusInfo | null>(null);
+  const [profileReady, setProfileReady] = useState(true);
+  const [profileError, setProfileError] = useState<string | null>(null);
+  const [isPlatformAdmin, setIsPlatformAdmin] = useState(false);
+  const [memberships, setMemberships] = useState<TenantMembershipDTO[]>([]);
+  const [accessibleTenants, setAccessibleTenants] = useState<TenantDTO[]>([]);
+  const [activeTenantId, setActiveTenantIdState] = useState<number | 'all' | null>(null);
   const [infrastructure, setInfrastructure] = useState<ServiceHealthItem[]>([]);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
@@ -65,13 +146,113 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     localStorage.setItem('meridian-theme', theme);
   }, [theme]);
 
-  useEffect(() => {
-    const unsub = onAuthStateChanged(auth, (firebaseUser) => {
-      setUser(firebaseUser);
-      setAuthReady(true);
-    });
-    return () => unsub();
+  const notify = useCallback((text: string, tone: ToastMessage['tone'] = 'info') => {
+    const id = Date.now() + Math.floor(Math.random() * 1000);
+    setToasts((prev) => [...prev.slice(-3), { id, tone, text }]);
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((item) => item.id !== id));
+    }, 4500);
   }, []);
+
+  const dismissToast = useCallback((id: number) => {
+    setToasts((prev) => prev.filter((item) => item.id !== id));
+  }, []);
+
+  const clearClientSession = useCallback(() => {
+    clearSessionToken();
+    setUser(null);
+    setIsPlatformAdmin(false);
+    setMemberships([]);
+    setAccessibleTenants([]);
+    setActiveTenantIdState(null);
+    setProfileError(null);
+    setProfileReady(true);
+  }, []);
+
+  const refreshAuthStatus = useCallback(async () => {
+    try {
+      const res = await fetch('/api/v1/auth/status');
+      if (res.ok) {
+        const data = (await res.json()) as AuthStatusInfo;
+        setAuthStatus(data);
+      }
+    } catch {
+      // Leave authStatus null; login UI still renders local form gracefully.
+    } finally {
+      setAuthReady(true);
+    }
+  }, []);
+
+  const loadTenantsForCurrentSession = useCallback(async (nextAdmin: boolean) => {
+    try {
+      const tenantsRes = await authFetch('/api/v1/tenants');
+      if (!tenantsRes.ok) {
+        setAccessibleTenants([]);
+        return;
+      }
+      const tenantsBody = (await tenantsRes.json().catch(() => ({}))) as { tenants?: TenantDTO[] };
+      const list = Array.isArray(tenantsBody.tenants) ? tenantsBody.tenants : [];
+      setAccessibleTenants(list);
+      setActiveTenantIdState((prev) => {
+        if (nextAdmin) {
+          if (prev === 'all') return 'all';
+          if (typeof prev === 'number' && list.some((t) => t.id === prev)) return prev;
+          return 'all';
+        }
+        if (list.length === 1) return list[0].id;
+        if (typeof prev === 'number' && list.some((t) => t.id === prev)) return prev;
+        return list[0]?.id ?? null;
+      });
+    } catch {
+      setAccessibleTenants([]);
+    }
+  }, []);
+
+  const refreshProfile = useCallback(async () => {
+    if (!getSessionToken()) {
+      clearClientSession();
+      return;
+    }
+    setProfileReady(false);
+    setProfileError(null);
+    try {
+      const meRes = await authFetch('/api/v1/me');
+      if (meRes.status === 401) {
+        clearClientSession();
+        return;
+      }
+      const meBody = (await meRes.json()) as {
+        user?: UserDTO;
+        isPlatformAdmin?: boolean;
+        memberships?: TenantMembershipDTO[];
+        error?: string;
+      };
+      if (!meRes.ok || !meBody.user) {
+        setProfileError(meBody.error ?? 'Unable to verify your workspace access.');
+        return;
+      }
+      const nextAdmin = Boolean(meBody.isPlatformAdmin);
+      setUser(meBody.user);
+      setIsPlatformAdmin(nextAdmin);
+      setMemberships(Array.isArray(meBody.memberships) ? meBody.memberships : []);
+      await loadTenantsForCurrentSession(nextAdmin);
+    } catch (err) {
+      setProfileError(err instanceof Error ? err.message : 'Failed to load user profile.');
+    } finally {
+      setProfileReady(true);
+    }
+  }, [clearClientSession, loadTenantsForCurrentSession]);
+
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      clearClientSession();
+    });
+    return () => setUnauthorizedHandler(null);
+  }, [clearClientSession]);
+
+  useEffect(() => {
+    void refreshAuthStatus();
+  }, [refreshAuthStatus]);
 
   useEffect(() => {
     fetchPublicHealth()
@@ -94,31 +275,100 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       });
   }, []);
 
-  const notify = useCallback((text: string, tone: ToastMessage['tone'] = 'info') => {
-    const id = Date.now() + Math.floor(Math.random() * 1000);
-    setToasts((prev) => [...prev.slice(-3), { id, tone, text }]);
-    setTimeout(() => {
-      setToasts((prev) => prev.filter((item) => item.id !== id));
-    }, 4500);
-  }, []);
+  const applyAuthenticatedSession = useCallback(
+    async (session: SessionResponse) => {
+      setSessionToken(session.token);
+      setUser(session.user);
+      setIsPlatformAdmin(Boolean(session.isPlatformAdmin));
+      setMemberships(Array.isArray(session.memberships) ? session.memberships : []);
+      setProfileError(null);
+      setProfileReady(false);
+      await loadTenantsForCurrentSession(Boolean(session.isPlatformAdmin));
+      setProfileReady(true);
+    },
+    [loadTenantsForCurrentSession],
+  );
 
-  const dismissToast = useCallback((id: number) => {
-    setToasts((prev) => prev.filter((item) => item.id !== id));
-  }, []);
+  const signInWithPassword = useCallback(
+    async (
+      username: string,
+      password: string,
+      rememberMe = false,
+      provider: AuthProviderType = 'local',
+    ) => {
+      const res = await fetch('/api/v1/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          username: username.trim(),
+          password,
+          rememberMe,
+          provider,
+        }),
+      });
+      const body = (await res.json().catch(() => ({}))) as Partial<SessionResponse>;
+      if (!res.ok || !body.token || !body.user) {
+        throw new Error(body.error ?? 'Invalid username or password.');
+      }
+      await applyAuthenticatedSession(body as SessionResponse);
+      notify(`Signed in as ${body.user.username}.`, 'success');
+    },
+    [applyAuthenticatedSession, notify],
+  );
 
-  const signIn = useCallback(async () => {
-    try {
-      await signInWithGoogle();
-      notify('Signed in. Workspace switched to live PostgreSQL mode.', 'success');
-    } catch (err) {
-      notify(err instanceof Error ? err.message : 'Sign-in cancelled.', 'warning');
-    }
-  }, [notify]);
+  const setupInitialAdmin = useCallback(
+    async (username: string, password: string, displayName?: string) => {
+      const res = await fetch('/api/v1/auth/setup-admin', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          username: username.trim(),
+          password,
+          displayName: displayName?.trim() || 'Administrator',
+        }),
+      });
+      const body = (await res.json().catch(() => ({}))) as Partial<SessionResponse>;
+      if (!res.ok || !body.token || !body.user) {
+        throw new Error(body.error ?? 'Failed to initialize administrator account.');
+      }
+      await applyAuthenticatedSession(body as SessionResponse);
+      void refreshAuthStatus();
+      notify(`Administrator account "${body.user.username}" initialized.`, 'success');
+    },
+    [applyAuthenticatedSession, notify, refreshAuthStatus],
+  );
 
   const signOut = useCallback(async () => {
-    await logOut();
-    notify('Signed out. Showing read-only sample preview.', 'info');
-  }, [notify]);
+    try {
+      if (getSessionToken()) {
+        await authFetch('/api/v1/auth/logout', { method: 'POST' }).catch(() => undefined);
+      }
+    } finally {
+      clearClientSession();
+      setActiveRoute('dashboard');
+      notify('Signed out.', 'info');
+    }
+  }, [clearClientSession, notify]);
+
+  const setActiveTenantId = useCallback(
+    (id: number | 'all' | null) => {
+      if (id === 'all' && !isPlatformAdmin) return;
+      if (typeof id === 'number' && !isPlatformAdmin && !accessibleTenants.some((t) => t.id === id)) return;
+      setActiveTenantIdState(id);
+    },
+    [isPlatformAdmin, accessibleTenants],
+  );
+
+  const activeMembership =
+    typeof activeTenantId === 'number'
+      ? memberships.find((m) => m.tenantId === activeTenantId)
+      : memberships[0];
+  const activeRole: UserRole = isPlatformAdmin
+    ? 'platform_admin'
+    : activeMembership?.role ?? user?.role ?? 'data_analyst';
+  const isTenantAdmin =
+    !isPlatformAdmin &&
+    (user?.role === 'tenant_admin' || memberships.some((m) => m.role === 'tenant_admin'));
 
   const value: AppContextValue = {
     locale,
@@ -129,13 +379,42 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     toggleTheme: () => setTheme((prev) => (prev === 'light' ? 'dark' : 'light')),
     activeRoute,
     navigate: setActiveRoute,
+    pendingDesignerPipelineId,
+    openPipelineInDesigner: (pipelineId: number) => {
+      setPendingDesignerPipelineId(pipelineId);
+      setActiveRoute('designer');
+    },
+    clearPendingDesignerPipelineId: () => setPendingDesignerPipelineId(null),
+    aiContextPipelineId,
+    setAiContextPipelineId,
+    aiInitialPrompt,
+    openMeridianAi: (opts) => {
+      if (opts?.pipelineId !== undefined) setAiContextPipelineId(opts.pipelineId);
+      if (opts?.initialPrompt !== undefined) setAiInitialPrompt(opts.initialPrompt);
+      setActiveRoute('meridian_ai');
+    },
+    clearAiInitialPrompt: () => setAiInitialPrompt(null),
     globalSearch,
     setGlobalSearch,
     user,
+    profile: user,
+    profileReady,
+    profileError,
+    isPlatformAdmin,
+    isTenantAdmin,
+    activeRole,
+    memberships,
+    accessibleTenants,
+    activeTenantId,
+    setActiveTenantId,
+    refreshProfile,
     authReady,
+    authStatus,
+    refreshAuthStatus,
     isLiveMode: Boolean(user),
     infrastructure,
-    signIn,
+    signInWithPassword,
+    setupInitialAdmin,
     signOut,
     notify,
     toasts,

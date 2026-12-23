@@ -1,8 +1,10 @@
 import { useState } from 'react';
-import { X } from 'lucide-react';
+import { Loader2, LogOut, ShieldAlert, X } from 'lucide-react';
 import { AppProvider, useApp } from './shared/lib/app-context';
+import { ROUTE_ACCESS_MAP } from './shared/config/navigation';
 import { AppSidebar } from './widgets/app-sidebar/AppSidebar';
 import { AppHeader } from './widgets/app-header/AppHeader';
+import { LoginPage } from './features/auth/LoginPage';
 import { DashboardPage } from './features/dashboard/DashboardPage';
 import { TenantsPage } from './features/tenants/TenantsPage';
 import { ConnectionsPage } from './features/connections/ConnectionsPage';
@@ -28,15 +30,119 @@ import {
   SettingsPage,
   UsersRolesPage,
 } from './features/admin/AdminPages';
+import { ProfilePage } from './features/profile/ProfilePage';
+import { MeridianAiPage } from './features/ai/MeridianAiPage';
+import { Button } from './shared/ui/Button';
+import { MeridianSymbol, MeridianWordmark } from './shared/ui/MeridianLogo';
 
 function PlatformShell() {
-  const { activeRoute, isLiveMode, t, toasts, dismissToast } = useApp();
+  const {
+    activeRoute,
+    navigate,
+    authReady,
+    user,
+    profileReady,
+    profileError,
+    isPlatformAdmin,
+    isTenantAdmin,
+    signOut,
+    toasts,
+    dismissToast,
+  } = useApp();
   const [mobileOpen, setMobileOpen] = useState(false);
 
+  if (!authReady) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-canvas text-ink">
+        <div className="flex flex-col items-center gap-3.5">
+          <MeridianSymbol variant="auto" framed className="w-12 h-12 shadow-[var(--gradian-shadow-card)]" />
+          <MeridianWordmark size="lg" />
+          <div className="flex items-center gap-2 text-[length:var(--gradian-fs-table-body)] text-ink-muted">
+            <Loader2 className="w-3.5 h-3.5 animate-spin text-accent-ink" strokeWidth={1.75} />
+            <span>Initializing workspace...</span>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (!user) {
+    return <LoginPage />;
+  }
+
+  if (!profileReady) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-canvas text-ink">
+        <div className="flex flex-col items-center gap-3.5">
+          <MeridianSymbol variant="auto" framed className="w-12 h-12 shadow-[var(--gradian-shadow-card)]" />
+          <MeridianWordmark size="lg" />
+          <div className="flex items-center gap-2 text-[length:var(--gradian-fs-table-body)] text-ink-muted">
+            <Loader2 className="w-3.5 h-3.5 animate-spin text-accent-ink" strokeWidth={1.75} />
+            <span>Verifying tenant access...</span>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (profileError) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-950 p-6">
+        <div className="w-full max-w-md rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4">
+          <div className="flex items-start gap-3">
+            <ShieldAlert className="w-5 h-5 text-rose-600 dark:text-rose-400 mt-0.5 shrink-0" />
+            <div>
+              <h1 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                Access Denied
+              </h1>
+              <p className="text-sm text-slate-600 dark:text-slate-400 mt-1">{profileError}</p>
+            </div>
+          </div>
+          <div className="flex justify-end">
+            <Button variant="secondary" onClick={signOut}>
+              <LogOut className="w-4 h-4" />
+              Sign out
+            </Button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const requiredAccess = ROUTE_ACCESS_MAP[activeRoute];
+  const isRouteAllowed =
+    !requiredAccess ||
+    requiredAccess === 'all' ||
+    (requiredAccess === 'platform_admin' && isPlatformAdmin) ||
+    (requiredAccess === 'tenant_or_platform_admin' && (isPlatformAdmin || isTenantAdmin));
+
   const renderPage = () => {
+    if (!isRouteAllowed) {
+      return (
+        <div className="max-w-lg mx-auto mt-12 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-8 text-center space-y-4">
+          <div className="mx-auto w-10 h-10 rounded-full bg-rose-50 dark:bg-rose-950/50 text-rose-600 dark:text-rose-400 flex items-center justify-center">
+            <ShieldAlert className="w-5 h-5" />
+          </div>
+          <div>
+            <h1 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
+              Restricted Area
+            </h1>
+            <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
+              Your current role does not have permission to open this administration page.
+            </p>
+          </div>
+          <Button variant="primary" onClick={() => navigate('dashboard')}>
+            Return to Dashboard
+          </Button>
+        </div>
+      );
+    }
+
     switch (activeRoute) {
       case 'dashboard':
         return <DashboardPage />;
+      case 'meridian_ai':
+        return <MeridianAiPage />;
       case 'tenants':
         return <TenantsPage />;
       case 'connections':
@@ -77,20 +183,17 @@ function PlatformShell() {
         return <RuntimeComponentsPage />;
       case 'settings':
         return <SettingsPage />;
+      case 'profile':
+        return <ProfilePage />;
     }
   };
 
   return (
-    <div className="min-h-screen flex bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
+    <div className="min-h-screen flex bg-canvas text-ink lg:p-3 lg:gap-3.5 overflow-x-clip">
       <AppSidebar mobileOpen={mobileOpen} onCloseMobile={() => setMobileOpen(false)} />
       <div className="flex-1 min-w-0 flex flex-col">
         <AppHeader onOpenMobile={() => setMobileOpen(true)} />
-        {!isLiveMode && (
-          <div className="px-4 lg:px-6 py-2 bg-violet-50/80 dark:bg-violet-950/40 border-b border-violet-200/70 dark:border-violet-900/60 text-xs text-violet-900 dark:text-violet-200">
-            {t.previewBanner}
-          </div>
-        )}
-        <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-[1440px] w-full mx-auto">
+        <main className="flex-1 min-w-0 px-4 pb-6 pt-2 lg:px-2 lg:pb-8 max-w-[1440px] w-full mx-auto overflow-x-clip">
           {renderPage()}
         </main>
       </div>
@@ -98,24 +201,45 @@ function PlatformShell() {
       {toasts.length > 0 && (
         <div
           aria-live="polite"
-          className="fixed bottom-4 end-4 z-50 flex flex-col gap-2 w-full max-w-sm px-4 sm:px-0"
+          className="fixed bottom-4 end-4 z-[var(--gradian-z-toast)] flex flex-col gap-2 w-full max-w-sm px-4 sm:px-0"
         >
-          {toasts.map((toast) => (
-            <div
-              key={toast.id}
-              className="flex items-start justify-between gap-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-4 py-3 text-xs text-slate-800 dark:text-slate-100 shadow-lg"
-            >
-              <span>{toast.text}</span>
-              <button
-                type="button"
-                aria-label="Dismiss notification"
-                onClick={() => dismissToast(toast.id)}
-                className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer shrink-0"
+          {toasts.map((toast) => {
+            const toneClass =
+              toast.tone === 'error'
+                ? 'border-rose-200/90 dark:border-rose-900/70'
+                : toast.tone === 'warning'
+                  ? 'border-amber-200/90 dark:border-amber-900/70'
+                  : toast.tone === 'success'
+                    ? 'border-emerald-200/90 dark:border-emerald-900/70'
+                    : 'border-line';
+            const dotClass =
+              toast.tone === 'error'
+                ? 'bg-rose-500'
+                : toast.tone === 'warning'
+                  ? 'bg-amber-500'
+                  : toast.tone === 'success'
+                    ? 'bg-emerald-500'
+                    : 'bg-violet-500';
+            return (
+              <div
+                key={toast.id}
+                className={`flex items-start justify-between gap-3 rounded-[var(--gradian-radius-popover)] border ${toneClass} bg-surface px-4 py-3 text-xs text-ink shadow-[var(--gradian-shadow-popover)]`}
               >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          ))}
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <span className={`w-1.5 h-1.5 rounded-full mt-1.5 shrink-0 ${dotClass}`} aria-hidden="true" />
+                  <span className="leading-relaxed">{toast.text}</span>
+                </div>
+                <button
+                  type="button"
+                  aria-label="Dismiss notification"
+                  onClick={() => dismissToast(toast.id)}
+                  className="text-ink-subtle hover:text-ink transition-colors cursor-pointer shrink-0 p-0.5 rounded-md hover:bg-surface-muted"
+                >
+                  <X className="w-3.5 h-3.5" strokeWidth={1.8} />
+                </button>
+              </div>
+            );
+          })}
         </div>
       )}
     </div>

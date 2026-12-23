@@ -380,6 +380,179 @@ def v2_connections_test(req: ConnectionTestV2Request):
     )
 
 
+def _open_sqlserver_discovery_connector(payload: dict[str, Any]) -> SqlServerAdbcConnector:
+    from urllib.parse import quote_plus
+    import os
+
+    connector_type = str(payload.get("connectorType") or "").lower()
+    if connector_type != "sqlserver":
+        raise HTTPException(
+            status_code=400,
+            detail=f"Automatic object discovery is currently supported for SQL Server connections (received '{connector_type}').",
+        )
+    host = str(payload.get("host") or "").strip()
+    port = int(payload.get("port") or 1433)
+    database = str(payload.get("databaseName") or "master").strip() or "master"
+    username = str(payload.get("username") or "").strip()
+    password = str(payload.get("password") or "")
+    timeout = max(5, min(int(payload.get("timeoutSeconds") or 30), 120))
+    ssl_enabled = bool(payload.get("sslEnabled", True))
+
+    if not host:
+        raise HTTPException(status_code=400, detail="Connection host is required.")
+
+    encrypt_param = "yes" if ssl_enabled else "no"
+    uri = (
+        f"sqlserver://{quote_plus(username)}:{quote_plus(password)}@{host}:{port}"
+        f"/{quote_plus(database)}?encrypt={encrypt_param}&login_timeout={timeout}"
+    )
+
+    class _InlineEnvGetter:
+        def __call__(self, key: str) -> str | None:
+            if key == "__INLINE_DISCOVERY_URI__":
+                return uri
+            return os.getenv(key)
+
+    return SqlServerAdbcConnector(
+        SqlServerAdbcConfig(uri_env="__INLINE_DISCOVERY_URI__", query_timeout_seconds=timeout),
+        env_getter=_InlineEnvGetter(),
+    )
+
+
+@app.post("/v2/connections/discover/databases", dependencies=[Depends(_verify_worker_token)])
+def v2_discover_databases(payload: dict[str, Any]):
+    connector = _open_sqlserver_discovery_connector(payload)
+    try:
+        with connector:
+            databases = connector.discover_databases()
+        return {"databases": databases}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.post("/v2/connections/discover/objects", dependencies=[Depends(_verify_worker_token)])
+def v2_discover_objects(payload: dict[str, Any]):
+    connector = _open_sqlserver_discovery_connector(payload)
+    database = str(payload.get("databaseName") or "").strip()
+    if not database:
+        raise HTTPException(status_code=400, detail="databaseName is required.")
+    object_type = str(payload.get("objectType") or "all").lower()
+    search = str(payload.get("search") or "")
+    try:
+        with connector:
+            objects = connector.discover_objects(database=database, object_type=object_type, search=search)
+        return {"objects": objects}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.post("/v2/connections/discover/columns", dependencies=[Depends(_verify_worker_token)])
+def v2_discover_columns(payload: dict[str, Any]):
+    connector = _open_sqlserver_discovery_connector(payload)
+    database = str(payload.get("databaseName") or "").strip()
+    schema = str(payload.get("schema") or "dbo").strip()
+    table = str(payload.get("table") or "").strip()
+    if not database or not table:
+        raise HTTPException(status_code=400, detail="databaseName and table are required.")
+    try:
+        with connector:
+            cols = connector.discover_columns(database=database, schema=schema, table=table)
+            pks = set(connector.get_primary_keys(database=database, schema=schema, table=table))
+        return {
+            "columns": [
+                {
+                    "name": c["name"],
+                    "dataType": c["data_type"],
+                    "nullable": bool(c["nullable"]),
+                    "primaryKey": c["name"] in pks,
+                    "ordinalPosition": int(c["ordinal_position"]),
+                }
+                for c in cols
+            ]
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.post("/v2/connections/preview", dependencies=[Depends(_verify_worker_token)])
+def v2_preview_connection(payload: dict[str, Any]):
+    connector = _open_sqlserver_discovery_connector(payload)
+    database = str(payload.get("databaseName") or "master").strip()
+    schema = str(payload.get("schema") or "dbo").strip()
+    table = str(payload.get("table") or "").strip()
+    columns = payload.get("columns") if isinstance(payload.get("columns"), list) else []
+    custom_sql = str(payload.get("customSql") or "")
+    limit = int(payload.get("limit") or 25)
+    try:
+        with connector:
+            result = connector.preview_rows(
+                database=database,
+                schema=schema,
+                table=table,
+                columns=[str(c) for c in columns],
+                custom_sql=custom_sql,
+                limit=limit,
+            )
+        return result
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.post("/v2/connections/discover/parameters", dependencies=[Depends(_verify_worker_token)])
+def v2_discover_parameters(payload: dict[str, Any]):
+    connector = _open_sqlserver_discovery_connector(payload)
+    database = str(payload.get("databaseName") or "").strip()
+    schema = str(payload.get("schema") or "dbo").strip()
+    procedure = str(payload.get("procedure") or "").strip()
+    if not database or not procedure:
+        raise HTTPException(status_code=400, detail="databaseName and procedure are required.")
+    try:
+        with connector:
+            parameters = connector.discover_procedure_parameters(
+                database=database,
+                schema=schema,
+                procedure=procedure,
+            )
+        return {"parameters": parameters}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.post("/v2/connections/execute/procedure", dependencies=[Depends(_verify_worker_token)])
+def v2_execute_procedure(payload: dict[str, Any]):
+    connector = _open_sqlserver_discovery_connector(payload)
+    database = str(payload.get("databaseName") or "").strip()
+    schema = str(payload.get("schema") or "dbo").strip()
+    procedure = str(payload.get("procedure") or "").strip()
+    parameters = payload.get("parameters") if isinstance(payload.get("parameters"), list) else []
+    limit = int(payload.get("limit") or 50)
+    if not database or not procedure:
+        raise HTTPException(status_code=400, detail="databaseName and procedure are required.")
+    try:
+        with connector:
+            return connector.execute_stored_procedure(
+                database=database,
+                schema=schema,
+                procedure=procedure,
+                parameters=parameters,
+                limit=limit,
+            )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
 @app.post("/v2/quarantine/reprocess", dependencies=[Depends(_verify_worker_token)])
 def v2_quarantine_reprocess(req: QuarantineReprocessV2Request):
     dest_creds = _decrypt_optional_envelope(

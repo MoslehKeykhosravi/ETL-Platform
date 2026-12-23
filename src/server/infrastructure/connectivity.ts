@@ -53,7 +53,18 @@ export async function probeTcpConnection(
     };
   }
   const trimmedHost = host.trim();
-  if (isBlockedOutboundAddress(trimmedHost)) {
+  const instanceIdx = trimmedHost.indexOf('\\');
+  const probeHost = instanceIdx >= 0 ? trimmedHost.slice(0, instanceIdx).trim() : trimmedHost;
+  const isNamedInstance = instanceIdx >= 0;
+  if (!probeHost) {
+    return {
+      reachable: false,
+      status: 'error',
+      latencyMs: null,
+      message: 'Hostname before SQL Server instance separator (\\) is empty.',
+    };
+  }
+  if (isBlockedOutboundAddress(probeHost)) {
     return {
       reachable: false,
       status: 'warning',
@@ -64,10 +75,10 @@ export async function probeTcpConnection(
   }
 
   // Resolve once prior to connecting to defend against DNS rebinding onto private/metadata IPs.
-  let connectTarget = trimmedHost;
-  if (net.isIP(trimmedHost) === 0) {
+  let connectTarget = probeHost;
+  if (net.isIP(probeHost) === 0) {
     try {
-      const resolved = await dns.lookup(trimmedHost, { all: true });
+      const resolved = await dns.lookup(probeHost, { all: true });
       if (resolved.length === 0) {
         return {
           reachable: false,
@@ -93,7 +104,9 @@ export async function probeTcpConnection(
         reachable: false,
         status: 'error',
         latencyMs: null,
-        message: `DNS resolution failed: ${err instanceof Error ? err.message : 'unknown error'}`,
+        message: isNamedInstance
+          ? `DNS resolution failed for host "${probeHost}" (from named instance "${trimmedHost}"). Internal/private SQL Server instances must be probed via a Python Data Plane worker inside your network.`
+          : `DNS resolution failed: ${err instanceof Error ? err.message : 'unknown error'}`,
       };
     }
   }

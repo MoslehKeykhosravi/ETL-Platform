@@ -9,6 +9,16 @@ import {
 import { useApp } from '../../shared/lib/app-context';
 import type { PipelineVersionDTO } from '../../shared/types/platform';
 import { Button } from '../../shared/ui/Button';
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableContainer,
+  TableHead,
+  TableHeaderCell,
+  TableIdCell,
+  TableRow,
+} from '../../shared/ui/DataTable';
 
 interface VersionDiffViewerProps {
   versions: PipelineVersionDTO[];
@@ -194,73 +204,75 @@ export function VersionDiffViewer({
           </div>
         </div>
       ) : (
-        <div className="overflow-x-auto rounded-lg border border-slate-200 dark:border-slate-800">
-          <table className="w-full text-xs">
-            <thead>
-              <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-500 dark:text-slate-400">
-                <th className="text-start font-medium px-3 py-2">Field</th>
-                <th className="text-start font-medium px-3 py-2">v{baseVersion?.versionNumber}</th>
-                <th className="text-start font-medium px-3 py-2">v{targetVersion?.versionNumber}</th>
-                <th className="text-end font-medium px-3 py-2">Impact</th>
+        <TableContainer>
+          <Table>
+            <TableHead>
+              <tr>
+                <TableHeaderCell className="w-[68px]">ID</TableHeaderCell>
+                <TableHeaderCell>Field</TableHeaderCell>
+                <TableHeaderCell>v{baseVersion?.versionNumber}</TableHeaderCell>
+                <TableHeaderCell>v{targetVersion?.versionNumber}</TableHeaderCell>
+                <TableHeaderCell align="end">Impact</TableHeaderCell>
               </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+            </TableHead>
+            <TableBody>
               {visibleEntries.length === 0 ? (
                 <tr>
-                  <td colSpan={4} className="px-3 py-6 text-center text-slate-500 dark:text-slate-400">
+                  <td colSpan={5} className="px-3 py-6 text-center text-ink-muted">
                     No differences detected between v{baseVersion?.versionNumber} and v{targetVersion?.versionNumber}.
                   </td>
                 </tr>
               ) : (
-                visibleEntries.map((entry) => {
+                visibleEntries.map((entry, idx) => {
                   const rowChanged = entry.status !== 'unchanged';
                   return (
-                    <tr
+                    <TableRow
                       key={entry.field}
-                      className={rowChanged ? 'bg-white dark:bg-slate-900' : 'opacity-65'}
+                      className={rowChanged ? '' : 'opacity-65'}
                     >
-                      <td className="px-3 py-2 font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                      <TableIdCell id={idx + 1} />
+                      <TableCell className="font-medium text-ink whitespace-nowrap">
                         {entry.label}
-                        <span className="block font-mono text-[10px] font-normal text-slate-400">
+                        <span className="block font-mono text-[10px] font-normal text-ink-subtle">
                           {entry.field}
                         </span>
-                      </td>
-                      <td
-                        className={`px-3 py-2 font-mono text-[11px] break-all ${
+                      </TableCell>
+                      <TableCell
+                        mono
+                        className={`text-[11px] break-all max-w-[260px] ${
                           entry.status === 'changed' || entry.status === 'removed'
                             ? 'bg-rose-50/70 dark:bg-rose-950/30 text-rose-800 dark:text-rose-200'
-                            : 'text-slate-600 dark:text-slate-400'
+                            : 'text-ink-muted'
                         }`}
-                        dir="ltr"
                       >
-                        {formatDiffValue(entry.before)}
-                      </td>
-                      <td
-                        className={`px-3 py-2 font-mono text-[11px] break-all ${
+                        <span dir="ltr">{formatDiffValue(entry.before)}</span>
+                      </TableCell>
+                      <TableCell
+                        mono
+                        className={`text-[11px] break-all max-w-[260px] ${
                           entry.status === 'changed' || entry.status === 'added'
                             ? 'bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-200'
-                            : 'text-slate-600 dark:text-slate-400'
+                            : 'text-ink-muted'
                         }`}
-                        dir="ltr"
                       >
-                        {formatDiffValue(entry.after)}
-                      </td>
-                      <td className="px-3 py-2 text-end whitespace-nowrap">
+                        <span dir="ltr">{formatDiffValue(entry.after)}</span>
+                      </TableCell>
+                      <TableCell align="end" className="whitespace-nowrap">
                         {rowChanged ? (
                           <span className={`px-1.5 py-0.5 rounded text-[10px] font-medium capitalize ${IMPACT_STYLES[entry.impact]}`}>
                             {entry.impact}
                           </span>
                         ) : (
-                          <span className="text-[10px] text-slate-400">unchanged</span>
+                          <span className="text-[10px] text-ink-subtle">unchanged</span>
                         )}
-                      </td>
-                    </tr>
+                      </TableCell>
+                    </TableRow>
                   );
                 })
               )}
-            </tbody>
-          </table>
-        </div>
+            </TableBody>
+          </Table>
+        </TableContainer>
       )}
     </div>
   );

@@ -18,12 +18,14 @@ import {
   savePipelineScheduleSchema,
   updateConnectionSchema,
   updateNotificationSchema,
+  updateScheduleStatusSchema,
 } from '../../shared/lib/validation.ts';
 import { hasPermission, type PermissionAction } from '../domain/etl-logic.ts';
 import { COMPONENT_REGISTRY, RUNTIME_PACKAGES, isUpdateAvailable } from '../domain/component-registry.ts';
 import { autoLayoutGraph, compileExecutionPlan, validatePipelineGraph, type PipelineEdgeDef, type PipelineNodeDef } from '../domain/dag-engine.ts';
 import { validateScheduleConfig } from '../domain/schedule-logic.ts';
 import { upsertUserFromToken, writeAuditLog } from '../repositories/platform-repo.ts';
+import { SecretConfigurationError } from '../infrastructure/crypto.ts';
 import {
   cancelExecutionRecord,
   correctQuarantinedRecord,
@@ -32,6 +34,7 @@ import {
   getLatestRuntimeChecksMap,
   getPipelineGraph,
   getPipelineSchedule,
+  getPipelineScheduleById,
   getQuarantinedRecordById,
   listNodeExecutions,
   listPipelineSchedules,
@@ -45,9 +48,11 @@ import {
   savePipelineGraph,
   savePipelineSchedule,
   updateConnectionRecord,
+  updatePipelineScheduleEnabled,
   updateRuntimeNotificationStatus,
   upsertRuntimeNotification,
 } from '../repositories/enterprise-repo.ts';
+import { setAirflowDagPaused } from '../infrastructure/airflow-client.ts';
 import { fetchPypiPackageMetadata } from '../infrastructure/pypi-client.ts';
 import { inspectLocalPythonRuntime } from '../infrastructure/runtime-inspector.ts';
 import { probeTcpConnection } from '../infrastructure/connectivity.ts';
@@ -73,12 +78,18 @@ async function authorize(req: AuthRequest, res: Response, action: PermissionActi
     sendError(res, 401, 'Unauthorized: Missing authentication context.');
     return null;
   }
-  const email = req.user.email ?? 'unknown@user';
+  const email = req.user.email ?? '';
   const user = await upsertUserFromToken({
     uid: req.user.uid,
+    username: req.user.username,
+    authProvider: req.user.authProvider,
     email,
-    displayName: typeof req.user.name === 'string' ? req.user.name : email.split('@')[0],
+    displayName: typeof req.user.name === 'string' ? req.user.name : req.user.username,
   });
+  if (user.status && user.status !== 'active') {
+    sendError(res, 403, 'Forbidden: Your account has been disabled. Contact an administrator.');
+    return null;
+  }
   const role = user.role as UserRole;
   if (!hasPermission(role, action)) {
     sendError(res, 403, `Role "${role}" does not have permission for ${action}.`);
@@ -96,7 +107,7 @@ function denyTenant(res: Response) {
 
 enterpriseRouter.get('/connections/:id/dependencies', async (req: AuthRequest, res) => {
   try {
-    const actor = await authorize(req, res, 'audit:read');
+    const actor = await authorize(req, res, 'workspace:read');
     if (!actor) return;
     const id = parseOptionalId(req.params.id);
     if (!id) {
@@ -151,7 +162,8 @@ enterpriseRouter.patch('/connections/:id', async (req: AuthRequest, res) => {
       return;
     }
 
-    const updated = await updateConnectionRecord(id, parsed.data, actor.user.email);
+    const actorLabel = actor.user.username || actor.user.email;
+    const updated = await updateConnectionRecord(id, parsed.data, actorLabel);
     if (!updated) {
       sendError(res, 404, 'Connection not found.');
       return;
@@ -159,7 +171,7 @@ enterpriseRouter.patch('/connections/:id', async (req: AuthRequest, res) => {
 
     await writeAuditLog({
       tenantId: updated.tenantId,
-      actorEmail: actor.user.email,
+      actorEmail: actorLabel,
       action: 'CONNECTION_UPDATED',
       resourceType: 'connection',
       resourceId: updated.code,
@@ -168,6 +180,10 @@ enterpriseRouter.patch('/connections/:id', async (req: AuthRequest, res) => {
 
     res.json({ connection: updated });
   } catch (error) {
+    if (error instanceof SecretConfigurationError) {
+      sendError(res, 503, error.message);
+      return;
+    }
     sendError(res, 500, error instanceof Error ? error.message : 'Failed to update connection.');
   }
 });
@@ -204,7 +220,7 @@ enterpriseRouter.post('/connections/test-draft', async (req: AuthRequest, res) =
 
 enterpriseRouter.get('/components', async (req: AuthRequest, res) => {
   try {
-    const actor = await authorize(req, res, 'audit:read');
+    const actor = await authorize(req, res, 'workspace:read');
     if (!actor) return;
     const components = await listRegistryComponents();
     res.json({ components, total: components.length });
@@ -494,7 +510,7 @@ enterpriseRouter.patch('/runtime/notifications/:id', async (req: AuthRequest, re
 
 enterpriseRouter.get('/pipelines/:id/graph', async (req: AuthRequest, res) => {
   try {
-    const actor = await authorize(req, res, 'audit:read');
+    const actor = await authorize(req, res, 'workspace:read');
     if (!actor) return;
     const pipelineId = parseOptionalId(req.params.id);
     if (!pipelineId) {
@@ -578,8 +594,26 @@ enterpriseRouter.put('/pipelines/:id/graph', async (req: AuthRequest, res) => {
 
 enterpriseRouter.post('/pipelines/:id/graph/validate', async (req: AuthRequest, res) => {
   try {
-    const actor = await authorize(req, res, 'audit:read');
+    const actor = await authorize(req, res, 'workspace:read');
     if (!actor) return;
+    const pipelineId = parseOptionalId(req.params.id);
+    if (!pipelineId) {
+      sendError(res, 400, 'Invalid pipeline id.');
+      return;
+    }
+    const [pipe] = await db
+      .select({ id: pipelines.id, tenantId: pipelines.tenantId })
+      .from(pipelines)
+      .where(eq(pipelines.id, pipelineId))
+      .limit(1);
+    if (!pipe) {
+      sendError(res, 404, 'Pipeline not found.');
+      return;
+    }
+    if (!canAccessTenant(actor.tenantScope, pipe.tenantId)) {
+      denyTenant(res);
+      return;
+    }
     const parsed = savePipelineGraphSchema.safeParse(req.body);
     if (!parsed.success) {
       sendError(res, 400, parsed.error.issues[0]?.message ?? 'Invalid graph payload.');
@@ -597,8 +631,26 @@ enterpriseRouter.post('/pipelines/:id/graph/validate', async (req: AuthRequest, 
 
 enterpriseRouter.post('/pipelines/:id/graph/auto-layout', async (req: AuthRequest, res) => {
   try {
-    const actor = await authorize(req, res, 'audit:read');
+    const actor = await authorize(req, res, 'workspace:read');
     if (!actor) return;
+    const pipelineId = parseOptionalId(req.params.id);
+    if (!pipelineId) {
+      sendError(res, 400, 'Invalid pipeline id.');
+      return;
+    }
+    const [pipe] = await db
+      .select({ id: pipelines.id, tenantId: pipelines.tenantId })
+      .from(pipelines)
+      .where(eq(pipelines.id, pipelineId))
+      .limit(1);
+    if (!pipe) {
+      sendError(res, 404, 'Pipeline not found.');
+      return;
+    }
+    if (!canAccessTenant(actor.tenantScope, pipe.tenantId)) {
+      denyTenant(res);
+      return;
+    }
     const parsed = savePipelineGraphSchema.safeParse(req.body);
     if (!parsed.success) {
       sendError(res, 400, parsed.error.issues[0]?.message ?? 'Invalid graph payload.');
@@ -618,7 +670,7 @@ enterpriseRouter.post('/pipelines/:id/graph/auto-layout', async (req: AuthReques
 
 enterpriseRouter.get('/schedules', async (req: AuthRequest, res) => {
   try {
-    const actor = await authorize(req, res, 'audit:read');
+    const actor = await authorize(req, res, 'workspace:read');
     if (!actor) return;
     const tenantId = parseOptionalId(req.query.tenantId);
     if (tenantId !== undefined && !canAccessTenant(actor.tenantScope, tenantId)) {
@@ -632,9 +684,91 @@ enterpriseRouter.get('/schedules', async (req: AuthRequest, res) => {
   }
 });
 
+enterpriseRouter.get('/schedules/:id', async (req: AuthRequest, res) => {
+  try {
+    const actor = await authorize(req, res, 'workspace:read');
+    if (!actor) return;
+    const id = parseOptionalId(req.params.id);
+    if (!id) {
+      sendError(res, 400, 'Invalid schedule id.');
+      return;
+    }
+    const schedule = await getPipelineScheduleById(id);
+    if (!schedule) {
+      sendError(res, 404, 'Schedule not found.');
+      return;
+    }
+    if (!canAccessTenant(actor.tenantScope, schedule.tenantId)) {
+      denyTenant(res);
+      return;
+    }
+    res.json({ schedule });
+  } catch (error) {
+    sendError(res, 500, error instanceof Error ? error.message : 'Failed to load schedule.');
+  }
+});
+
+enterpriseRouter.patch('/schedules/:id/status', async (req: AuthRequest, res) => {
+  try {
+    const actor = await authorize(req, res, 'pipeline:write');
+    if (!actor) return;
+    const id = parseOptionalId(req.params.id);
+    if (!id) {
+      sendError(res, 400, 'Invalid schedule id.');
+      return;
+    }
+    const parsed = updateScheduleStatusSchema.safeParse(req.body);
+    if (!parsed.success) {
+      sendError(res, 400, 'enabled boolean is required.');
+      return;
+    }
+    const existing = await getPipelineScheduleById(id);
+    if (!existing) {
+      sendError(res, 404, 'Schedule not found.');
+      return;
+    }
+    if (!canAccessTenant(actor.tenantScope, existing.tenantId)) {
+      denyTenant(res);
+      return;
+    }
+    const updated = await updatePipelineScheduleEnabled(id, parsed.data.enabled, actor.user.email);
+    if (!updated) {
+      sendError(res, 404, 'Schedule not found.');
+      return;
+    }
+
+    let airflowSync: { configured: boolean; ok: boolean; message: string } = {
+      configured: false,
+      ok: false,
+      message: 'No Airflow DAG ID assigned.',
+    };
+    if (updated.airflowDagId) {
+      const af = await setAirflowDagPaused(updated.airflowDagId, !updated.enabled);
+      airflowSync = {
+        configured: af.status !== 'not_configured',
+        ok: af.ok,
+        message: af.message,
+      };
+    }
+
+    await writeAuditLog({
+      tenantId: updated.tenantId,
+      actorEmail: actor.user.email,
+      action: updated.enabled ? 'SCHEDULE_ENABLED' : 'SCHEDULE_DISABLED',
+      resourceType: 'schedule',
+      resourceId: String(id),
+      summary: `${updated.enabled ? 'Enabled' : 'Disabled'} schedule for pipeline ${updated.pipelineName ?? updated.pipelineId}.`,
+    });
+
+    res.json({ schedule: updated, airflowSync });
+  } catch (error) {
+    sendError(res, 500, error instanceof Error ? error.message : 'Failed to update schedule status.');
+  }
+});
+
 enterpriseRouter.get('/pipelines/:id/schedule', async (req: AuthRequest, res) => {
   try {
-    const actor = await authorize(req, res, 'audit:read');
+    const actor = await authorize(req, res, 'workspace:read');
     if (!actor) return;
     const pipelineId = parseOptionalId(req.params.id);
     if (!pipelineId) {
@@ -720,7 +854,7 @@ enterpriseRouter.put('/pipelines/:id/schedule', async (req: AuthRequest, res) =>
 
 enterpriseRouter.get('/executions/:id/nodes', async (req: AuthRequest, res) => {
   try {
-    const actor = await authorize(req, res, 'audit:read');
+    const actor = await authorize(req, res, 'workspace:read');
     if (!actor) return;
     const executionId = parseOptionalId(req.params.id);
     if (!executionId) {
@@ -792,7 +926,7 @@ enterpriseRouter.post('/executions/:id/cancel', async (req: AuthRequest, res) =>
 
 enterpriseRouter.get('/data-quality/quarantine', async (req: AuthRequest, res) => {
   try {
-    const actor = await authorize(req, res, 'audit:read');
+    const actor = await authorize(req, res, 'workspace:read');
     if (!actor) return;
     const tenantId = parseOptionalId(req.query.tenantId);
     if (tenantId !== undefined && !canAccessTenant(actor.tenantScope, tenantId)) {
@@ -815,7 +949,7 @@ enterpriseRouter.get('/data-quality/quarantine', async (req: AuthRequest, res) =
 
 enterpriseRouter.get('/data-quality/quarantine/:id', async (req: AuthRequest, res) => {
   try {
-    const actor = await authorize(req, res, 'audit:read');
+    const actor = await authorize(req, res, 'workspace:read');
     if (!actor) return;
     const id = parseOptionalId(req.params.id);
     if (!id) {
@@ -931,7 +1065,7 @@ enterpriseRouter.post('/data-quality/quarantine/:id/reprocess', async (req: Auth
 
 enterpriseRouter.get('/data-quality/reports', async (req: AuthRequest, res) => {
   try {
-    const actor = await authorize(req, res, 'audit:read');
+    const actor = await authorize(req, res, 'workspace:read');
     if (!actor) return;
     const tenantId = parseOptionalId(req.query.tenantId);
     if (tenantId !== undefined && !canAccessTenant(actor.tenantScope, tenantId)) {

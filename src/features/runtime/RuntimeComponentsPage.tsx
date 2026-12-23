@@ -23,6 +23,17 @@ import type {
   RuntimeUpdateHistoryDTO,
 } from '../../shared/types/enterprise';
 import { Button } from '../../shared/ui/Button';
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableContainer,
+  TableHead,
+  TableHeaderCell,
+  TableIdCell,
+  TableRow,
+  TableToolbar,
+} from '../../shared/ui/DataTable';
 import { Dialog } from '../../shared/ui/Dialog';
 import { Field, inputClass } from '../../shared/ui/FormPrimitives';
 import { DEMO_PLUGINS } from '../../shared/api/demo-seed-phase11';
@@ -157,21 +168,26 @@ export function RuntimeComponentsPage() {
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <h1 className="text-xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">
-            Runtime &amp; Components
-          </h1>
-          <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
-            Live driver and transformation engine inventory inspected from the Python runtime and PyPI metadata API.
-            {pythonVersion ? ` Python ${pythonVersion}.` : ''}
-          </p>
+      <section className="gradian-section-banner rounded-[var(--gradian-radius-hero)] px-6 py-5 sm:px-7 sm:py-6 text-white soft-surface-card border border-white/[0.06]">
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+          <div className="min-w-0 space-y-1.5">
+            <p className="text-[11px] font-medium uppercase tracking-[0.18em] text-white/60">
+              DATA PLANE RUNTIME
+            </p>
+            <h2 className="text-xl sm:text-[22px] font-semibold tracking-tight text-white leading-tight truncate">
+              Runtime &amp; Components
+            </h2>
+            <p className="text-xs sm:text-[13px] text-white/65 max-w-2xl leading-relaxed">
+              Live driver and transformation engine inventory inspected from the Python runtime and PyPI metadata API.
+              {pythonVersion ? ` Python ${pythonVersion}.` : ''}
+            </p>
+          </div>
+          <Button size="sm" variant="primary" disabled={checking} onClick={() => void handleCheckUpdates()}>
+            <RefreshCw className={`w-3.5 h-3.5 ${checking ? 'animate-spin' : ''}`} />
+            {checking ? 'Checking PyPI...' : 'Check for Updates'}
+          </Button>
         </div>
-        <Button variant="primary" disabled={checking} onClick={() => void handleCheckUpdates()}>
-          <RefreshCw className={`w-4 h-4 ${checking ? 'animate-spin' : ''}`} />
-          {checking ? 'Checking PyPI...' : 'Check for Updates'}
-        </Button>
-      </div>
+      </section>
 
       {/* Dedicated DuckDB Runtime Management */}
       {duckdbPkg && (
@@ -338,88 +354,97 @@ export function RuntimeComponentsPage() {
           </div>
         </Panel>
 
-        <Panel>
-          <PanelHeader
-            title="Runtime Update History"
-            subtitle="Audit log of update checks, approvals, and rollbacks."
-          />
-          <div className="overflow-x-auto">
-            <table className="w-full text-xs">
-              <thead>
-                <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500">
-                  <th className="text-start font-medium px-4 py-2.5">Package</th>
-                  <th className="text-start font-medium px-3 py-2.5">Action</th>
-                  <th className="text-start font-medium px-3 py-2.5">Status</th>
-                  <th className="text-start font-medium px-4 py-2.5">Actor / Time</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
-                {history.map((h) => (
-                  <tr key={h.id}>
-                    <td className="px-4 py-2.5 font-mono text-slate-800 dark:text-slate-200">
-                      {h.packageName}
-                      {h.toVersion && <span className="text-slate-400"> → {h.toVersion}</span>}
-                    </td>
-                    <td className="px-3 py-2.5 capitalize">{h.action.replace(/_/g, ' ')}</td>
-                    <td className="px-3 py-2.5">
-                      <StatusLabel status={h.status} />
-                    </td>
-                    <td className="px-4 py-2.5 text-slate-500">
-                      {h.actorEmail}
-                      <p className="font-mono text-[10px]">{formatDateTime(h.createdAt)}</p>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </Panel>
+        <TableContainer
+          toolbar={
+            <TableToolbar
+              className="!border-0 !rounded-none !shadow-none !bg-transparent !p-0"
+              title="Runtime Update History"
+              subtitle="Audit log of update checks, approvals, and rollbacks."
+            />
+          }
+        >
+          <Table>
+            <TableHead>
+              <tr>
+                <TableHeaderCell className="w-[76px]">ID</TableHeaderCell>
+                <TableHeaderCell>Package</TableHeaderCell>
+                <TableHeaderCell>Action</TableHeaderCell>
+                <TableHeaderCell>Status</TableHeaderCell>
+                <TableHeaderCell>Actor / Time</TableHeaderCell>
+              </tr>
+            </TableHead>
+            <TableBody>
+              {history.map((h) => (
+                <TableRow key={h.id}>
+                  <TableIdCell id={h.id} />
+                  <TableCell mono className="text-ink whitespace-nowrap">
+                    {h.packageName}
+                    {h.toVersion && <span className="text-ink-muted"> → {h.toVersion}</span>}
+                  </TableCell>
+                  <TableCell className="text-xs capitalize whitespace-nowrap">
+                    {h.action.replace(/_/g, ' ')}
+                  </TableCell>
+                  <TableCell className="whitespace-nowrap">
+                    <StatusLabel status={h.status} />
+                  </TableCell>
+                  <TableCell className="text-xs text-ink-muted whitespace-nowrap">
+                    {h.actorEmail}
+                    <p className="font-mono text-[10px]">{formatDateTime(h.createdAt)}</p>
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        </TableContainer>
       </div>
 
-      <Panel>
-        <PanelHeader
-          title="Plugin SDK & Registered Custom Plugins"
-          subtitle="Extensible source, transformation, quality, destination, and utility plugins with version compatibility and deprecation policies."
-        />
-        <div className="overflow-x-auto">
-          <table className="w-full text-xs">
-            <thead>
-              <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500">
-                <th className="text-start font-medium px-5 py-2.5">Plugin / ID</th>
-                <th className="text-start font-medium px-3 py-2.5">Category</th>
-                <th className="text-start font-medium px-3 py-2.5">Version / Engine</th>
-                <th className="text-start font-medium px-3 py-2.5">Modes</th>
-                <th className="text-start font-medium px-5 py-2.5">Compatibility</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
-              {DEMO_PLUGINS.map((p) => (
-                <tr key={`${p.componentId}@${p.version}`} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                  <td className="px-5 py-3">
-                    <p className="font-medium text-slate-900 dark:text-slate-100">{p.displayName}</p>
-                    <p className="font-mono text-[11px] text-slate-500">{p.componentId}</p>
-                  </td>
-                  <td className="px-3 py-3 capitalize text-slate-600 dark:text-slate-400">
-                    {p.category.replace(/_/g, ' ')}
-                  </td>
-                  <td className="px-3 py-3 font-mono text-slate-700 dark:text-slate-300">
-                    v{p.version} (min {p.minEngineVersion})
-                  </td>
-                  <td className="px-3 py-3 font-mono text-slate-500">
-                    {p.executionModes.join(', ')}
-                  </td>
-                  <td className="px-5 py-3">
-                    <StatusLabel status={p.deprecated ? 'warning' : 'compatible'} />
-                    {p.deprecated && (
-                      <p className="text-[11px] text-amber-700 dark:text-amber-400 mt-0.5">{p.deprecationMessage}</p>
-                    )}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </Panel>
+      <TableContainer
+        toolbar={
+          <TableToolbar
+            className="!border-0 !rounded-none !shadow-none !bg-transparent !p-0"
+            title="Plugin SDK & Registered Custom Plugins"
+            subtitle="Extensible source, transformation, quality, destination, and utility plugins with version compatibility and deprecation policies."
+          />
+        }
+      >
+        <Table>
+          <TableHead>
+            <tr>
+              <TableHeaderCell className="w-[150px]">ID</TableHeaderCell>
+              <TableHeaderCell>Plugin</TableHeaderCell>
+              <TableHeaderCell>Category</TableHeaderCell>
+              <TableHeaderCell>Version / Engine</TableHeaderCell>
+              <TableHeaderCell>Modes</TableHeaderCell>
+              <TableHeaderCell>Compatibility</TableHeaderCell>
+            </tr>
+          </TableHead>
+          <TableBody>
+            {DEMO_PLUGINS.map((p) => (
+              <TableRow key={`${p.componentId}@${p.version}`}>
+                <TableIdCell id={p.componentId} prefix="" className="w-[150px] max-w-[180px] truncate" />
+                <TableCell className="font-medium text-ink whitespace-nowrap">
+                  {p.displayName}
+                </TableCell>
+                <TableCell className="text-xs capitalize text-ink-secondary whitespace-nowrap">
+                  {p.category.replace(/_/g, ' ')}
+                </TableCell>
+                <TableCell mono className="text-xs text-ink-secondary whitespace-nowrap">
+                  v{p.version} (min {p.minEngineVersion})
+                </TableCell>
+                <TableCell mono className="text-xs text-ink-muted whitespace-nowrap">
+                  {p.executionModes.join(', ')}
+                </TableCell>
+                <TableCell className="whitespace-nowrap">
+                  <StatusLabel status={p.deprecated ? 'warning' : 'compatible'} />
+                  {p.deprecated && (
+                    <p className="text-[11px] text-amber-700 dark:text-amber-400 mt-0.5">{p.deprecationMessage}</p>
+                  )}
+                </TableCell>
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+      </TableContainer>
 
       <Dialog
         open={Boolean(approveTarget)}

@@ -4,12 +4,26 @@ import { apiRequest } from '../../shared/api/client';
 import { DEMO_BENCHMARK_RUNS, DEMO_TENANT_QUOTAS } from '../../shared/api/demo-seed-phase11';
 import { useApp } from '../../shared/lib/app-context';
 import type { BenchmarkRunDTO, TenantResourceQuotaDTO } from '../../shared/types/phase11';
-import { Panel, PanelHeader } from '../../shared/ui/Panel';
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableContainer,
+  TableHead,
+  TableHeaderCell,
+  TableIdCell,
+  TableRow,
+  TableToolbar,
+} from '../../shared/ui/DataTable';
 
 export function QuotasBenchmarksSection() {
   const { isLiveMode } = useApp();
-  const [quotas, setQuotas] = useState<TenantResourceQuotaDTO[]>(DEMO_TENANT_QUOTAS);
-  const [benchmarks, setBenchmarks] = useState<BenchmarkRunDTO[]>(DEMO_BENCHMARK_RUNS);
+  const [quotas, setQuotas] = useState<TenantResourceQuotaDTO[]>(() =>
+    isLiveMode ? [] : DEMO_TENANT_QUOTAS,
+  );
+  const [benchmarks, setBenchmarks] = useState<BenchmarkRunDTO[]>(() =>
+    isLiveMode ? [] : DEMO_BENCHMARK_RUNS,
+  );
 
   const load = useCallback(async () => {
     if (!isLiveMode) {
@@ -35,99 +49,107 @@ export function QuotasBenchmarksSection() {
   }, [load]);
 
   return (
-    <div className="space-y-6">
-      <Panel>
-        <PanelHeader
-          title="Tenant Resource Quotas & Backpressure Limits"
-          subtitle="Prevents any single tenant or pipeline from saturating shared worker memory, CPU, disk, or queue capacity."
-          action={<Layers className="w-4 h-4 text-slate-400" />}
-        />
-        <div className="overflow-x-auto">
-          <table className="w-full text-sm">
-            <thead>
-              <tr className="border-b border-slate-200 dark:border-slate-800 text-xs text-slate-500">
-                <th className="text-start font-medium px-5 py-3">Tenant</th>
-                <th className="text-end font-medium px-3 py-3">Pipelines / Nodes</th>
-                <th className="text-end font-medium px-3 py-3">Workers / CPU</th>
-                <th className="text-end font-medium px-3 py-3">Memory / Disk</th>
-                <th className="text-end font-medium px-3 py-3">Batch / Queue Cap</th>
-                <th className="text-end font-medium px-5 py-3">Timeout / Retries</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80 font-mono text-xs tabular-nums">
-              {quotas.map((q) => (
-                <tr key={q.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                  <td className="px-5 py-3 font-sans font-medium text-slate-900 dark:text-slate-100">
-                    {q.tenantName ?? `Tenant #${q.tenantId}`}
-                  </td>
-                  <td className="px-3 py-3 text-end text-slate-700 dark:text-slate-300">
-                    {q.maxConcurrentPipelines} / {q.maxConcurrentNodes}
-                  </td>
-                  <td className="px-3 py-3 text-end text-slate-700 dark:text-slate-300">
-                    {q.workerCount}w · {q.cpuLimitCores}c
-                  </td>
-                  <td className="px-3 py-3 text-end text-slate-700 dark:text-slate-300">
-                    {q.memoryLimitMb.toLocaleString()} MB · {q.tempDiskLimitGb} GB
-                  </td>
-                  <td className="px-3 py-3 text-end text-slate-700 dark:text-slate-300">
-                    {q.maxBatchSize.toLocaleString()} · q{q.backpressureQueueMax}
-                  </td>
-                  <td className="px-5 py-3 text-end text-slate-500">
-                    {q.executionTimeoutSeconds}s · {q.maxRetries}x
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </Panel>
+    <div className="space-y-6 min-w-0 max-w-full">
+      <TableContainer
+        toolbar={
+          <TableToolbar
+            className="!border-0 !rounded-none !shadow-none !bg-transparent !p-0"
+            title="Tenant Resource Quotas & Backpressure Limits"
+            subtitle="Prevents any single tenant or pipeline from saturating shared worker memory, CPU, disk, or queue capacity."
+            actions={<Layers className="w-4 h-4 text-ink-subtle" />}
+          />
+        }
+      >
+        <Table>
+          <TableHead>
+            <tr>
+              <TableHeaderCell className="w-[76px]">ID</TableHeaderCell>
+              <TableHeaderCell>Tenant</TableHeaderCell>
+              <TableHeaderCell align="end">Pipelines / Nodes</TableHeaderCell>
+              <TableHeaderCell align="end">Workers / CPU</TableHeaderCell>
+              <TableHeaderCell align="end">Memory / Disk</TableHeaderCell>
+              <TableHeaderCell align="end">Batch / Queue Cap</TableHeaderCell>
+              <TableHeaderCell align="end">Timeout / Retries</TableHeaderCell>
+            </tr>
+          </TableHead>
+          <TableBody>
+            {quotas.map((q) => (
+              <TableRow key={q.id}>
+                <TableIdCell id={q.id} />
+                <TableCell className="font-medium text-ink whitespace-nowrap">
+                  {q.tenantName ?? `Tenant #${q.tenantId}`}
+                </TableCell>
+                <TableCell align="end" mono className="whitespace-nowrap">
+                  {q.maxConcurrentPipelines} / {q.maxConcurrentNodes}
+                </TableCell>
+                <TableCell align="end" mono className="whitespace-nowrap">
+                  {q.workerCount}w · {q.cpuLimitCores}c
+                </TableCell>
+                <TableCell align="end" mono className="whitespace-nowrap">
+                  {q.memoryLimitMb.toLocaleString()} MB · {q.tempDiskLimitGb} GB
+                </TableCell>
+                <TableCell align="end" mono className="whitespace-nowrap">
+                  {q.maxBatchSize.toLocaleString()} · q{q.backpressureQueueMax}
+                </TableCell>
+                <TableCell align="end" mono className="text-ink-muted whitespace-nowrap">
+                  {q.executionTimeoutSeconds}s · {q.maxRetries}x
+                </TableCell>
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+      </TableContainer>
 
-      <Panel>
-        <PanelHeader
-          title="ETL Performance Benchmarks"
-          subtitle="Historical comparisons across drivers (ADBC vs PyODBC), engines (Polars, DuckDB, Pandas), batch sizes, concurrency, and Parquet compression. No engine is assumed universally faster."
-          action={<Gauge className="w-4 h-4 text-slate-400" />}
-        />
-        <div className="overflow-x-auto">
-          <table className="w-full text-sm">
-            <thead>
-              <tr className="border-b border-slate-200 dark:border-slate-800 text-xs text-slate-500">
-                <th className="text-start font-medium px-5 py-3">Engine / Suite</th>
-                <th className="text-start font-medium px-3 py-3">Config</th>
-                <th className="text-end font-medium px-3 py-3">Ext / Tr / Load (ms)</th>
-                <th className="text-end font-medium px-3 py-3">Rows/s</th>
-                <th className="text-end font-medium px-3 py-3">Peak Mem</th>
-                <th className="text-end font-medium px-5 py-3">Size (KB)</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80 text-xs">
-              {benchmarks.map((b) => (
-                <tr key={b.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                  <td className="px-5 py-3">
-                    <p className="font-medium text-slate-900 dark:text-slate-100">{b.engineLabel}</p>
-                    <p className="text-[11px] text-slate-500">{b.suiteName}</p>
-                  </td>
-                  <td className="px-3 py-3 font-mono text-[11px] text-slate-600 dark:text-slate-400">
-                    {b.driver} · b{b.batchSize.toLocaleString()} · c{b.concurrency} · {b.compression}
-                  </td>
-                  <td className="px-3 py-3 text-end font-mono tabular-nums text-slate-700 dark:text-slate-300 whitespace-nowrap">
-                    {b.extractMs} / {b.transformMs} / {b.loadMs}
-                  </td>
-                  <td className="px-3 py-3 text-end font-mono tabular-nums font-medium text-slate-900 dark:text-slate-100">
-                    {b.rowsPerSec.toLocaleString()}
-                  </td>
-                  <td className="px-3 py-3 text-end font-mono tabular-nums text-slate-600 dark:text-slate-400">
-                    {b.peakMemoryMb} MB
-                  </td>
-                  <td className="px-5 py-3 text-end font-mono tabular-nums text-slate-500">
-                    {b.fileSizeKb.toLocaleString()}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </Panel>
+      <TableContainer
+        toolbar={
+          <TableToolbar
+            className="!border-0 !rounded-none !shadow-none !bg-transparent !p-0"
+            title="ETL Performance Benchmarks"
+            subtitle="Historical comparisons across drivers (ADBC vs PyODBC), engines (Polars, DuckDB, Pandas), batch sizes, concurrency, and Parquet compression."
+            actions={<Gauge className="w-4 h-4 text-ink-subtle" />}
+          />
+        }
+      >
+        <Table>
+          <TableHead>
+            <tr>
+              <TableHeaderCell className="w-[76px]">ID</TableHeaderCell>
+              <TableHeaderCell>Engine / Suite</TableHeaderCell>
+              <TableHeaderCell>Config</TableHeaderCell>
+              <TableHeaderCell align="end">Ext / Tr / Load (ms)</TableHeaderCell>
+              <TableHeaderCell align="end">Rows/s</TableHeaderCell>
+              <TableHeaderCell align="end">Peak Mem</TableHeaderCell>
+              <TableHeaderCell align="end">Size (KB)</TableHeaderCell>
+            </tr>
+          </TableHead>
+          <TableBody>
+            {benchmarks.map((b) => (
+              <TableRow key={b.id}>
+                <TableIdCell id={b.id} />
+                <TableCell className="max-w-[220px]">
+                  <p className="font-medium text-ink truncate">{b.engineLabel}</p>
+                  <p className="text-[11px] text-ink-muted truncate">{b.suiteName}</p>
+                </TableCell>
+                <TableCell mono className="text-[11px] text-ink-muted whitespace-nowrap">
+                  {b.driver} · b{b.batchSize.toLocaleString()} · c{b.concurrency} · {b.compression}
+                </TableCell>
+                <TableCell align="end" mono className="whitespace-nowrap">
+                  {b.extractMs} / {b.transformMs} / {b.loadMs}
+                </TableCell>
+                <TableCell align="end" mono className="font-medium text-ink whitespace-nowrap">
+                  {b.rowsPerSec.toLocaleString()}
+                </TableCell>
+                <TableCell align="end" mono className="text-ink-muted whitespace-nowrap">
+                  {b.peakMemoryMb} MB
+                </TableCell>
+                <TableCell align="end" mono className="text-ink-muted whitespace-nowrap">
+                  {b.fileSizeKb.toLocaleString()}
+                </TableCell>
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+      </TableContainer>
     </div>
   );
 }

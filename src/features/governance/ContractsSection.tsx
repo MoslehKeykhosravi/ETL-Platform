@@ -10,15 +10,30 @@ import {
   type DataContractDTO,
 } from '../../shared/lib/phase5-governance';
 import { Button } from '../../shared/ui/Button';
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableContainer,
+  TableHead,
+  TableHeaderCell,
+  TableIdCell,
+  TableRow,
+  TableToolbar,
+} from '../../shared/ui/DataTable';
 import { Dialog } from '../../shared/ui/Dialog';
-import { Field, inputClass } from '../../shared/ui/FormPrimitives';
+import { EmptyState, Field, inputClass } from '../../shared/ui/FormPrimitives';
 import { Panel } from '../../shared/ui/Panel';
 import { StatusLabel } from '../../shared/ui/StatusLabel';
 
 export function ContractsSection() {
   const { isLiveMode, locale, notify, t } = useApp();
-  const [contracts, setContracts] = useState<DataContractDTO[]>(DEMO_DATA_CONTRACTS);
-  const [selectedId, setSelectedId] = useState<string | null>(DEMO_DATA_CONTRACTS[2]?.id ?? DEMO_DATA_CONTRACTS[0]?.id ?? null);
+  const [contracts, setContracts] = useState<DataContractDTO[]>(() =>
+    isLiveMode ? [] : DEMO_DATA_CONTRACTS,
+  );
+  const [selectedId, setSelectedId] = useState<string | null>(() =>
+    isLiveMode ? null : (DEMO_DATA_CONTRACTS[2]?.id ?? DEMO_DATA_CONTRACTS[0]?.id ?? null),
+  );
   const [dialogOpen, setDialogOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [evaluatingId, setEvaluatingId] = useState<string | null>(null);
@@ -216,86 +231,96 @@ export function ContractsSection() {
       </div>
 
       <div className="grid grid-cols-1 xl:grid-cols-3 gap-6">
-        <Panel title="Data Contracts Registry" className="xl:col-span-2">
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead>
-                <tr className="border-b border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
-                  <th className="text-start font-medium px-5 py-3">Contract / Table</th>
-                  <th className="text-start font-medium px-3 py-3">Enforcement</th>
-                  <th className="text-start font-medium px-3 py-3">Freshness SLA</th>
-                  <th className="text-start font-medium px-3 py-3">Status / Score</th>
-                  <th className="text-end font-medium px-5 py-3">Actions</th>
+        <TableContainer
+          className="xl:col-span-2"
+          toolbar={
+            <TableToolbar
+              className="!border-0 !rounded-none !shadow-none !bg-transparent !p-0"
+              title="Data Contracts Registry"
+              subtitle="Schema expectations, freshness SLAs, and enforcement modes."
+            />
+          }
+        >
+          {contracts.length === 0 ? (
+            <EmptyState
+              title="No data contracts registered"
+              description="Define producer/consumer expectations to guard downstream analytics."
+              action={
+                <Button variant="primary" onClick={() => setDialogOpen(true)}>
+                  <Plus className="w-3.5 h-3.5" />
+                  New Contract
+                </Button>
+              }
+            />
+          ) : (
+            <Table>
+              <TableHead>
+                <tr>
+                  <TableHeaderCell className="w-[120px]">ID</TableHeaderCell>
+                  <TableHeaderCell>Contract / Table</TableHeaderCell>
+                  <TableHeaderCell>Enforcement</TableHeaderCell>
+                  <TableHeaderCell>Freshness SLA</TableHeaderCell>
+                  <TableHeaderCell>Status / Score</TableHeaderCell>
+                  <TableHeaderCell align="end">Actions</TableHeaderCell>
                 </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {contracts.length === 0 ? (
-                  <tr>
-                    <td colSpan={5} className="px-5 py-10 text-center text-xs text-slate-500">
-                      No data contracts registered yet.
-                    </td>
-                  </tr>
-                ) : (
-                  contracts.map((c) => {
-                    const active = selected?.id === c.id;
-                    return (
-                      <tr
-                        key={c.id}
-                        onClick={() => setSelectedId(c.id)}
-                        className={`cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/40 ${
-                          active ? 'bg-violet-50/40 dark:bg-violet-950/20' : ''
-                        }`}
-                      >
-                        <td className="px-5 py-3.5">
-                          <p className="text-xs font-medium text-slate-900 dark:text-slate-100">{c.name}</p>
-                          <p className="text-[11px] font-mono text-slate-500">{c.targetTable}</p>
-                        </td>
-                        <td className="px-3 py-3.5 text-xs capitalize text-slate-600 dark:text-slate-400 whitespace-nowrap">
-                          {c.enforcementMode.replace(/_/g, ' ')}
-                        </td>
-                        <td className="px-3 py-3.5 font-mono text-xs tabular-nums text-slate-700 dark:text-slate-300">
-                          {c.maxFreshnessMinutes}m
-                        </td>
-                        <td className="px-3 py-3.5 whitespace-nowrap">
-                          <StatusLabel status={c.lastEvaluation?.status ?? 'pending'} />
-                          {c.lastEvaluation && (
-                            <p className="text-[11px] tabular-nums text-slate-500 mt-0.5 whitespace-nowrap">
-                              Score {c.lastEvaluation.score}/100
-                            </p>
-                          )}
-                        </td>
-                        <td
-                          className="px-5 py-3.5"
-                          onClick={(e) => e.stopPropagation()}
-                        >
-                          <div className="flex items-center justify-end gap-2">
-                            <Button
-                              variant="secondary"
-                              size="sm"
-                              disabled={evaluatingId === c.id}
-                              onClick={() => handleEvaluate(c)}
-                            >
-                              <RefreshCw className={`w-3 h-3 ${evaluatingId === c.id ? 'animate-spin' : ''}`} />
-                              Evaluate
-                            </Button>
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              aria-label={`Delete ${c.name}`}
-                              onClick={() => handleDelete(c)}
-                            >
-                              <Trash2 className="w-3.5 h-3.5 text-red-600 dark:text-red-400" />
-                            </Button>
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })
-                )}
-              </tbody>
-            </table>
-          </div>
-        </Panel>
+              </TableHead>
+              <TableBody>
+                {contracts.map((c) => {
+                  const active = selected?.id === c.id;
+                  return (
+                    <TableRow
+                      key={c.id}
+                      interactive
+                      selected={active}
+                      onClick={() => setSelectedId(c.id)}
+                    >
+                      <TableIdCell id={c.id} prefix="" className="w-[120px] max-w-[140px] truncate" />
+                      <TableCell className="max-w-[220px]">
+                        <p className="text-xs font-medium text-ink truncate">{c.name}</p>
+                        <p className="text-[11px] font-mono text-ink-muted truncate">{c.targetTable}</p>
+                      </TableCell>
+                      <TableCell className="text-xs capitalize text-ink-secondary whitespace-nowrap">
+                        {c.enforcementMode.replace(/_/g, ' ')}
+                      </TableCell>
+                      <TableCell mono className="text-xs text-ink-secondary whitespace-nowrap">
+                        {c.maxFreshnessMinutes}m
+                      </TableCell>
+                      <TableCell className="whitespace-nowrap">
+                        <StatusLabel status={c.lastEvaluation?.status ?? 'pending'} />
+                        {c.lastEvaluation && (
+                          <p className="text-[11px] tabular-nums text-ink-muted mt-0.5 whitespace-nowrap">
+                            Score {c.lastEvaluation.score}/100
+                          </p>
+                        )}
+                      </TableCell>
+                      <TableCell align="end" className="whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            disabled={evaluatingId === c.id}
+                            onClick={() => handleEvaluate(c)}
+                          >
+                            <RefreshCw className={`w-3 h-3 ${evaluatingId === c.id ? 'animate-spin' : ''}`} />
+                            Evaluate
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            aria-label={`Delete ${c.name}`}
+                            onClick={() => handleDelete(c)}
+                          >
+                            <Trash2 className="w-3.5 h-3.5 text-red-600 dark:text-red-400" />
+                          </Button>
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
+              </TableBody>
+            </Table>
+          )}
+        </TableContainer>
 
         <Panel
           title={selected ? selected.name : 'Evaluation Details'}

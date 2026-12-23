@@ -5,6 +5,16 @@ import { buildBackfillWindows, type BackfillGranularity } from '../../shared/lib
 import { useApp } from '../../shared/lib/app-context';
 import type { PipelineDTO } from '../../shared/types/platform';
 import { Button } from '../../shared/ui/Button';
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableContainer,
+  TableHead,
+  TableHeaderCell,
+  TableIdCell,
+  TableRow,
+} from '../../shared/ui/DataTable';
 import { Dialog } from '../../shared/ui/Dialog';
 import { Field, inputClass } from '../../shared/ui/FormPrimitives';
 
@@ -228,34 +238,34 @@ export function BackfillModal({
                 {replaceExistingWindow ? 'time_window_replace' : 'append'}
               </span>
             </div>
-            <div className="max-h-44 overflow-y-auto rounded-lg border border-slate-200 dark:border-slate-800">
-              <table className="w-full text-[11px] font-mono">
-                <thead className="sticky top-0 bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 text-slate-500">
+            <TableContainer className="max-h-48 overflow-y-auto">
+              <Table>
+                <TableHead>
                   <tr>
-                    <th className="text-start font-medium px-3 py-1.5">#</th>
-                    <th className="text-start font-medium px-3 py-1.5">Window Start</th>
-                    <th className="text-start font-medium px-3 py-1.5">Window End</th>
-                    <th className="text-end font-medium px-3 py-1.5">Partition</th>
+                    <TableHeaderCell className="w-[72px]">ID</TableHeaderCell>
+                    <TableHeaderCell>Window Start</TableHeaderCell>
+                    <TableHeaderCell>Window End</TableHeaderCell>
+                    <TableHeaderCell align="end">Partition</TableHeaderCell>
                   </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80 text-slate-700 dark:text-slate-300">
+                </TableHead>
+                <TableBody>
                   {plan.chunks.map((chunk) => (
-                    <tr key={chunk.index}>
-                      <td className="px-3 py-1.5 tabular-nums text-slate-400">{chunk.index}</td>
-                      <td className="px-3 py-1.5" dir="ltr">
-                        {chunk.windowStart}
-                      </td>
-                      <td className="px-3 py-1.5" dir="ltr">
-                        {chunk.windowEnd}
-                      </td>
-                      <td className="px-3 py-1.5 text-end text-violet-700 dark:text-violet-300">
+                    <TableRow key={chunk.index}>
+                      <TableIdCell id={chunk.index} />
+                      <TableCell mono className="whitespace-nowrap">
+                        <span dir="ltr">{chunk.windowStart}</span>
+                      </TableCell>
+                      <TableCell mono className="whitespace-nowrap">
+                        <span dir="ltr">{chunk.windowEnd}</span>
+                      </TableCell>
+                      <TableCell mono align="end" className="text-violet-700 dark:text-violet-300 whitespace-nowrap">
                         {chunk.partitionKey}
-                      </td>
-                    </tr>
+                      </TableCell>
+                    </TableRow>
                   ))}
-                </tbody>
-              </table>
-            </div>
+                </TableBody>
+              </Table>
+            </TableContainer>
           </div>
         )}
 

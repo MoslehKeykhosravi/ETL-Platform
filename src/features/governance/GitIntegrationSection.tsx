@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Download, GitBranch, RefreshCw, ShieldCheck } from 'lucide-react';
+import { Download, GitBranch, Pencil, RefreshCw, ShieldCheck } from 'lucide-react';
 import { apiRequest } from '../../shared/api/client';
 import { DEMO_GIT_CONFIG, DEMO_PIPELINES, DEMO_VERSIONS } from '../../shared/api/demo-seed';
 import { useApp } from '../../shared/lib/app-context';
@@ -12,6 +12,7 @@ import {
 import type { PipelineDTO } from '../../shared/types/platform';
 import { Button } from '../../shared/ui/Button';
 import { Field, inputClass } from '../../shared/ui/FormPrimitives';
+import { InlineEditActions } from '../../shared/ui/InlineEditActions';
 import { Panel } from '../../shared/ui/Panel';
 import { StatusLabel } from '../../shared/ui/StatusLabel';
 
@@ -26,6 +27,7 @@ export function GitIntegrationSection({ pipelines }: { pipelines: PipelineDTO[] 
   const [autoSyncOnPublish, setAutoSyncOnPublish] = useState(DEMO_GIT_CONFIG.autoSyncOnPublish);
   const [saving, setSaving] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  const [editing, setEditing] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
   const availablePipelines = pipelines.length > 0 ? pipelines : DEMO_PIPELINES;
@@ -110,8 +112,19 @@ export function GitIntegrationSection({ pipelines }: { pipelines: PipelineDTO[] 
     }
   }, [isLiveMode, localPreview]);
 
-  const handleSave = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleCancelEdit = () => {
+    setProvider(config.provider);
+    setRepoUrl(config.repoUrl);
+    setBranch(config.branch);
+    setRootPath(config.rootPath);
+    setAutoSyncOnPublish(config.autoSyncOnPublish);
+    setToken('');
+    setFormError(null);
+    setEditing(false);
+  };
+
+  const handleSave = async (e?: React.FormEvent) => {
+    e?.preventDefault();
     setFormError(null);
     const check = validateGitRepositoryConfig({ repoUrl, branch, rootPath });
     if (!check.valid) {
@@ -119,6 +132,16 @@ export function GitIntegrationSection({ pipelines }: { pipelines: PipelineDTO[] 
       return;
     }
     if (!isLiveMode) {
+      setConfig((prev) => ({
+        ...prev,
+        provider,
+        repoUrl: check.normalized.repoUrl,
+        branch: check.normalized.branch,
+        rootPath: check.normalized.rootPath,
+        autoSyncOnPublish,
+      }));
+      setToken('');
+      setEditing(false);
       notify('Preview mode: Sign in with Google to save Git repository configuration and encrypt PATs.', 'warning');
       return;
     }
@@ -137,6 +160,7 @@ export function GitIntegrationSection({ pipelines }: { pipelines: PipelineDTO[] 
       });
       setConfig(res.config);
       setToken('');
+      setEditing(false);
       notify('GitOps repository settings saved securely.', 'success');
     } catch (err) {
       setFormError(err instanceof Error ? err.message : 'Failed to save Git configuration.');
@@ -209,26 +233,47 @@ export function GitIntegrationSection({ pipelines }: { pipelines: PipelineDTO[] 
           title="Git Repository Configuration"
           subtitle="HTTPS-only GitOps target with AES-256-GCM encrypted personal access token storage."
           action={
-            <Button variant="secondary" onClick={handleSync} disabled={syncing}>
-              <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
-              Test / Sync
-            </Button>
+            <div className="flex items-center gap-1.5">
+              {editing ? (
+                <InlineEditActions
+                  onSave={() => void handleSave()}
+                  onCancel={handleCancelEdit}
+                  saving={saving}
+                  saveLabel="Save Git configuration"
+                  cancelLabel="Cancel editing"
+                />
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setEditing(true)}
+                  title="Edit Git configuration"
+                  aria-label="Edit Git configuration"
+                  className="w-7 h-7 rounded-[var(--gradian-radius-sm)] inline-flex items-center justify-center text-ink-muted bg-surface-muted border border-line hover:text-accent-ink hover:bg-accent-soft hover:border-[var(--gradian-primary-border)] transition-colors duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500/30"
+                >
+                  <Pencil className="w-3.5 h-3.5" strokeWidth={1.65} aria-hidden="true" />
+                </button>
+              )}
+              <Button variant="secondary" size="sm" onClick={handleSync} disabled={syncing}>
+                <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} strokeWidth={1.65} />
+                Test / Sync
+              </Button>
+            </div>
           }
         >
           <form onSubmit={handleSave} className="p-5 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100 dark:border-slate-800">
-              <div className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
-                <GitBranch className="w-4 h-4 text-violet-600 dark:text-violet-400" />
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-line-subtle">
+              <div className="flex items-center gap-2 text-[length:var(--gradian-fs-table-body)] text-ink-muted">
+                <GitBranch className="w-4 h-4 text-accent-ink" strokeWidth={1.65} />
                 <span>Sync Status</span>
               </div>
               <StatusLabel status={config.lastSyncStatus} />
             </div>
 
             {config.lastSyncMessage && (
-              <p className="text-xs text-slate-600 dark:text-slate-400 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg px-3 py-2">
+              <p className="text-[length:var(--gradian-fs-table-body)] text-ink-muted bg-surface-subtle border border-line rounded-[var(--gradian-radius-sm)] px-3 py-2">
                 {config.lastSyncMessage}
                 {config.lastSyncAt && (
-                  <span className="block text-[11px] text-slate-400 mt-1">
+                  <span className="block text-[length:var(--gradian-fs-meta)] text-ink-subtle mt-1">
                     Last checked {formatDateTime(config.lastSyncAt, locale)}
                   </span>
                 )}
@@ -236,7 +281,7 @@ export function GitIntegrationSection({ pipelines }: { pipelines: PipelineDTO[] 
             )}
 
             {formError && (
-              <div className="rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 px-3 py-2 text-xs text-red-700 dark:text-red-300">
+              <div className="rounded-[var(--gradian-radius-sm)] border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 px-3 py-2 text-[length:var(--gradian-fs-table-body)] text-red-700 dark:text-red-300">
                 {formError}
               </div>
             )}
@@ -244,6 +289,7 @@ export function GitIntegrationSection({ pipelines }: { pipelines: PipelineDTO[] 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <Field label="Git Provider">
                 <select
+                  disabled={!editing}
                   className={inputClass}
                   value={provider}
                   onChange={(e) => setProvider(e.target.value as GitConfigDTO['provider'])}
@@ -257,6 +303,7 @@ export function GitIntegrationSection({ pipelines }: { pipelines: PipelineDTO[] 
               <Field label="Target Branch">
                 <input
                   required
+                  disabled={!editing}
                   className={`${inputClass} font-mono`}
                   value={branch}
                   onChange={(e) => setBranch(e.target.value)}
@@ -268,15 +315,17 @@ export function GitIntegrationSection({ pipelines }: { pipelines: PipelineDTO[] 
             <Field label="Repository URL (HTTPS)">
               <input
                 required
+                disabled={!editing}
                 className={`${inputClass} font-mono`}
                 value={repoUrl}
                 onChange={(e) => setRepoUrl(e.target.value)}
-                placeholder="https://github.com/org/dataops-pipelines"
+                placeholder="https://github.com/org/meridian-pipelines"
               />
             </Field>
 
             <Field label="Manifests Folder Path">
               <input
+                disabled={!editing}
                 className={`${inputClass} font-mono`}
                 value={rootPath}
                 onChange={(e) => setRootPath(e.target.value)}
@@ -294,38 +343,46 @@ export function GitIntegrationSection({ pipelines }: { pipelines: PipelineDTO[] 
               <div className="flex gap-2">
                 <input
                   type="password"
+                  disabled={!editing}
                   autoComplete="new-password"
                   className={`${inputClass} font-mono flex-1`}
                   value={token}
                   onChange={(e) => setToken(e.target.value)}
                   placeholder={config.hasToken ? 'Enter new token to rotate' : 'ghp_...'}
                 />
-                {config.hasToken && (
-                  <Button type="button" variant="secondary" onClick={handleClearToken} disabled={saving}>
+                {config.hasToken && editing && (
+                  <Button type="button" variant="secondary" size="sm" onClick={handleClearToken} disabled={saving}>
                     Clear
                   </Button>
                 )}
               </div>
             </Field>
 
-            <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+            <label className="flex items-center gap-2 text-[length:var(--gradian-fs-table-body)] text-ink-secondary cursor-pointer">
               <input
                 type="checkbox"
+                disabled={!editing}
                 checked={autoSyncOnPublish}
                 onChange={(e) => setAutoSyncOnPublish(e.target.checked)}
-                className="rounded border-slate-300"
+                className="rounded border-line"
               />
               Queue manifest export check automatically when publishing a pipeline version
             </label>
 
-            <div className="flex items-center justify-between pt-2">
-              <span className="inline-flex items-center gap-1.5 text-[11px] text-slate-500">
-                <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
+            <div className="flex items-center justify-between pt-2 border-t border-line-subtle">
+              <span className="inline-flex items-center gap-1.5 text-[length:var(--gradian-fs-meta)] text-ink-muted">
+                <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" strokeWidth={1.65} />
                 Secrets are redacted from exported manifests
               </span>
-              <Button type="submit" variant="primary" disabled={saving}>
-                {saving ? 'Saving...' : 'Save Configuration'}
-              </Button>
+              {editing && (
+                <InlineEditActions
+                  saveType="submit"
+                  onCancel={handleCancelEdit}
+                  saving={saving}
+                  saveLabel="Save changes"
+                  cancelLabel="Cancel editing"
+                />
+              )}
             </div>
           </form>
         </Panel>

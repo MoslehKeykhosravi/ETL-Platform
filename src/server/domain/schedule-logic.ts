@@ -1,3 +1,5 @@
+import { PLATFORM_TIMEZONE } from '../../shared/config/platform-defaults.ts';
+
 export type ScheduleMode =
   | 'manual'
   | 'one_time'
@@ -103,12 +105,97 @@ export function describeSchedule(cfg: ScheduleConfigInput): string {
   }
 }
 
+export function formatScheduleType(cfg: Pick<ScheduleConfigInput, 'mode' | 'intervalMinutes'>): string {
+  switch (cfg.mode) {
+    case 'manual':
+      return 'Manual Only';
+    case 'one_time':
+      return 'One-Time';
+    case 'interval':
+      if ((cfg.intervalMinutes ?? 60) === 60) return 'Hourly';
+      return `Every ${cfg.intervalMinutes ?? 60} Minutes`;
+    case 'daily':
+      return 'Daily';
+    case 'weekly':
+      return 'Weekly';
+    case 'monthly':
+      return 'Monthly';
+    case 'cron':
+      return 'Custom Schedule';
+  }
+}
+
+export function formatScheduleRuntime(
+  cfg: Pick<ScheduleConfigInput, 'mode' | 'intervalMinutes' | 'runAtTime' | 'dayOfWeek' | 'dayOfMonth' | 'oneTimeAt' | 'cronExpression' | 'timezone'>,
+): string {
+  const tz = cfg.timezone || PLATFORM_TIMEZONE;
+  switch (cfg.mode) {
+    case 'manual':
+      return 'On demand';
+    case 'one_time':
+      return cfg.oneTimeAt ? `${cfg.oneTimeAt} (${tz})` : 'Not scheduled';
+    case 'interval': {
+      const mins = cfg.intervalMinutes ?? 60;
+      if (mins === 60) return `Top of every hour (${tz})`;
+      if (mins > 60 && mins % 60 === 0) return `Every ${mins / 60}h (${tz})`;
+      return `Every ${mins}m (${tz})`;
+    }
+    case 'daily':
+      return `${cfg.runAtTime ?? '02:00'} ${tz}`;
+    case 'weekly': {
+      const days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+      return `${days[cfg.dayOfWeek ?? 1]} at ${cfg.runAtTime ?? '02:00'} ${tz}`;
+    }
+    case 'monthly':
+      return `Day ${cfg.dayOfMonth ?? 1} at ${cfg.runAtTime ?? '02:00'} ${tz}`;
+    case 'cron':
+      return cfg.cronExpression ? `Custom (${tz})` : `—`;
+  }
+}
+
+export function estimateNextRunAt(
+  cfg: Pick<ScheduleConfigInput, 'enabled' | 'mode' | 'intervalMinutes' | 'runAtTime' | 'dayOfWeek' | 'dayOfMonth' | 'oneTimeAt'>,
+  now: Date = new Date(),
+): string | null {
+  if (!cfg.enabled || cfg.mode === 'manual') return null;
+  if (cfg.mode === 'one_time') return cfg.oneTimeAt ?? null;
+  if (cfg.mode === 'interval') {
+    const mins = Math.max(1, cfg.intervalMinutes ?? 60);
+    return new Date(now.getTime() + mins * 60_000).toISOString();
+  }
+  const [hStr, mStr] = (cfg.runAtTime ?? '02:00').split(':');
+  const h = Math.max(0, Math.min(23, Number.parseInt(hStr ?? '2', 10) || 0));
+  const m = Math.max(0, Math.min(59, Number.parseInt(mStr ?? '0', 10) || 0));
+
+  const next = new Date(now);
+  next.setUTCHours(h, m, 0, 0);
+
+  if (cfg.mode === 'daily') {
+    if (next <= now) next.setUTCDate(next.getUTCDate() + 1);
+    return next.toISOString();
+  }
+  if (cfg.mode === 'weekly') {
+    const targetDow = Math.max(0, Math.min(6, cfg.dayOfWeek ?? 1));
+    const delta = (targetDow - next.getUTCDay() + 7) % 7;
+    next.setUTCDate(next.getUTCDate() + delta);
+    if (next <= now) next.setUTCDate(next.getUTCDate() + 7);
+    return next.toISOString();
+  }
+  if (cfg.mode === 'monthly') {
+    const targetDom = Math.max(1, Math.min(28, cfg.dayOfMonth ?? 1));
+    next.setUTCDate(targetDom);
+    if (next <= now) next.setUTCMonth(next.getUTCMonth() + 1);
+    return next.toISOString();
+  }
+  return null;
+}
+
 export const COMMON_TIMEZONES = [
+  PLATFORM_TIMEZONE,
   'UTC',
   'Europe/London',
   'Europe/Zurich',
   'Europe/Berlin',
-  'Asia/Tehran',
   'Asia/Dubai',
   'America/New_York',
   'America/Chicago',

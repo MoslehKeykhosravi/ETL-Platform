@@ -18,7 +18,12 @@ import {
   secretReferences,
   tenants,
 } from '../../db/schema.ts';
-import { encryptSecret, generateSecretReferenceKey } from '../infrastructure/crypto.ts';
+import {
+  SecretConfigurationError,
+  encryptSecret,
+  generateSecretReferenceKey,
+  type EncryptedEnvelope,
+} from '../infrastructure/crypto.ts';
 import { COMPONENT_REGISTRY } from '../domain/component-registry.ts';
 import {
   compileExecutionPlan,
@@ -108,74 +113,81 @@ export async function updateConnectionRecord(
   actorEmail: string,
 ) {
   try {
+    const encryptedPassword: EncryptedEnvelope | null =
+      !input.clearPassword && input.password && input.password.length > 0
+        ? encryptSecret(input.password)
+        : null;
+
     const [existing] = await db.select().from(connections).where(eq(connections.id, id)).limit(1);
     if (!existing) return null;
 
-    let nextSecretRefKey = existing.secretRefKey;
+    const updated = await db.transaction(async (tx) => {
+      let nextSecretRefKey = existing.secretRefKey;
 
-    if (input.clearPassword) {
-      if (existing.secretRefKey) {
-        await db.delete(secretReferences).where(eq(secretReferences.referenceKey, existing.secretRefKey));
+      if (input.clearPassword) {
+        if (existing.secretRefKey) {
+          await tx.delete(secretReferences).where(eq(secretReferences.referenceKey, existing.secretRefKey));
+        }
+        nextSecretRefKey = null;
+      } else if (encryptedPassword) {
+        if (existing.secretRefKey) {
+          await tx
+            .update(secretReferences)
+            .set({
+              cipherText: encryptedPassword.cipherText,
+              iv: encryptedPassword.iv,
+              authTag: encryptedPassword.authTag,
+              keyVersion: encryptedPassword.keyVersion,
+              rotatedAt: new Date(),
+            })
+            .where(eq(secretReferences.referenceKey, existing.secretRefKey));
+        } else {
+          const [tenantRow] = await tx
+            .select({ code: tenants.code })
+            .from(tenants)
+            .where(eq(tenants.id, existing.tenantId))
+            .limit(1);
+          const key = generateSecretReferenceKey(tenantRow?.code ?? 'TENANT', existing.code);
+          await tx.insert(secretReferences).values({
+            tenantId: existing.tenantId,
+            referenceKey: key,
+            cipherText: encryptedPassword.cipherText,
+            iv: encryptedPassword.iv,
+            authTag: encryptedPassword.authTag,
+            keyVersion: encryptedPassword.keyVersion,
+          });
+          nextSecretRefKey = key;
+        }
       }
-      nextSecretRefKey = null;
-    } else if (input.password && input.password.length > 0) {
-      const envelope = encryptSecret(input.password);
-      if (existing.secretRefKey) {
-        await db
-          .update(secretReferences)
-          .set({
-            cipherText: envelope.cipherText,
-            iv: envelope.iv,
-            authTag: envelope.authTag,
-            keyVersion: envelope.keyVersion,
-            rotatedAt: new Date(),
-          })
-          .where(eq(secretReferences.referenceKey, existing.secretRefKey));
-      } else {
-        const [tenantRow] = await db
-          .select({ code: tenants.code })
-          .from(tenants)
-          .where(eq(tenants.id, existing.tenantId))
-          .limit(1);
-        const key = generateSecretReferenceKey(tenantRow?.code ?? 'TENANT', existing.code);
-        await db.insert(secretReferences).values({
-          tenantId: existing.tenantId,
-          referenceKey: key,
-          cipherText: envelope.cipherText,
-          iv: envelope.iv,
-          authTag: envelope.authTag,
-          keyVersion: envelope.keyVersion,
-        });
-        nextSecretRefKey = key;
-      }
-    }
 
-    const [updated] = await db
-      .update(connections)
-      .set({
-        name: input.name ?? existing.name,
-        type: input.type ?? existing.type,
-        role: input.role ?? existing.role,
-        host: input.host !== undefined ? input.host : existing.host,
-        port: input.port !== undefined ? input.port : existing.port,
-        databaseName: input.databaseName !== undefined ? input.databaseName : existing.databaseName,
-        defaultSchema: input.defaultSchema !== undefined ? input.defaultSchema : existing.defaultSchema,
-        description: input.description !== undefined ? input.description : existing.description,
-        extraParams: input.extraParams !== undefined ? input.extraParams : existing.extraParams,
-        authType: input.authType ?? existing.authType,
-        username: input.username !== undefined ? input.username : existing.username,
-        secretRefKey: nextSecretRefKey,
-        sslEnabled: input.sslEnabled !== undefined ? input.sslEnabled : existing.sslEnabled,
-        timeoutSeconds: input.timeoutSeconds ?? existing.timeoutSeconds,
-        poolSize: input.poolSize ?? existing.poolSize,
-        environment: input.environment ?? existing.environment,
-        owner: input.owner ?? existing.owner,
-        status: input.status ?? existing.status,
-        updatedBy: actorEmail,
-        updatedAt: new Date(),
-      })
-      .where(eq(connections.id, id))
-      .returning();
+      const [row] = await tx
+        .update(connections)
+        .set({
+          name: input.name ?? existing.name,
+          type: input.type ?? existing.type,
+          role: input.role ?? existing.role,
+          host: input.host !== undefined ? input.host : existing.host,
+          port: input.port !== undefined ? input.port : existing.port,
+          databaseName: input.databaseName !== undefined ? input.databaseName : existing.databaseName,
+          defaultSchema: input.defaultSchema !== undefined ? input.defaultSchema : existing.defaultSchema,
+          description: input.description !== undefined ? input.description : existing.description,
+          extraParams: input.extraParams !== undefined ? input.extraParams : existing.extraParams,
+          authType: input.authType ?? existing.authType,
+          username: input.username !== undefined ? input.username : existing.username,
+          secretRefKey: nextSecretRefKey,
+          sslEnabled: input.sslEnabled !== undefined ? input.sslEnabled : existing.sslEnabled,
+          timeoutSeconds: input.timeoutSeconds ?? existing.timeoutSeconds,
+          poolSize: input.poolSize ?? existing.poolSize,
+          environment: input.environment ?? existing.environment,
+          owner: input.owner ?? existing.owner,
+          status: input.status ?? existing.status,
+          updatedBy: actorEmail,
+          updatedAt: new Date(),
+        })
+        .where(eq(connections.id, id))
+        .returning();
+      return row;
+    });
 
     return {
       id: updated.id,
@@ -208,6 +220,9 @@ export async function updateConnectionRecord(
       updatedAt: updated.updatedAt.toISOString(),
     };
   } catch (err) {
+    if (err instanceof SecretConfigurationError) {
+      throw err;
+    }
     throw sanitizeErr('updateConnectionRecord', err);
   }
 }
@@ -465,6 +480,40 @@ export async function savePipelineGraph(input: {
           })
           .returning();
 
+    // Keep summary references on pipelines aligned with active source/destination object nodes
+    const activeSources = input.nodes.filter((n) => !n.disabled && n.category === 'sources' && String(n.config.table ?? '').trim());
+    const activeDestinations = input.nodes.filter((n) => !n.disabled && n.category === 'destinations' && String(n.config.table ?? '').trim());
+    const pipelinePatch: Partial<typeof pipelines.$inferInsert> = { updatedAt: new Date() };
+    if (activeSources.length > 0) {
+      const firstSrc = activeSources[0];
+      const firstSrcConn = Number(firstSrc.config.connectionId);
+      pipelinePatch.sourceConnectionId = Number.isInteger(firstSrcConn) && firstSrcConn > 0 ? firstSrcConn : pipeline.sourceConnectionId;
+      pipelinePatch.sourceTable = activeSources
+        .map((n) => {
+          const schema = String(n.config.schema ?? '').trim();
+          const table = String(n.config.table ?? '').trim();
+          return schema ? `${schema}.${table}` : table;
+        })
+        .join(', ')
+        .slice(0, 200);
+    }
+    if (activeDestinations.length > 0) {
+      const firstDst = activeDestinations[0];
+      const firstDstConn = Number(firstDst.config.connectionId);
+      pipelinePatch.destinationConnectionId = Number.isInteger(firstDstConn) && firstDstConn > 0 ? firstDstConn : pipeline.destinationConnectionId;
+      pipelinePatch.destinationTable = activeDestinations
+        .map((n) => {
+          const schema = String(n.config.schema ?? '').trim();
+          const table = String(n.config.table ?? '').trim();
+          return schema ? `${schema}.${table}` : table;
+        })
+        .join(', ')
+        .slice(0, 200);
+    }
+    if (Object.keys(pipelinePatch).length > 1) {
+      await db.update(pipelines).set(pipelinePatch).where(eq(pipelines.id, input.pipelineId));
+    }
+
     return {
       graph: {
         pipelineId: saved.pipelineId,
@@ -520,7 +569,14 @@ export async function listPipelineSchedules(tenantId?: number, scope?: TenantSco
         ? eq(pipelines.tenantId, tenantId)
         : undefined;
     const pipeRows = await db
-      .select({ id: pipelines.id, code: pipelines.code, name: pipelines.name, tenantId: pipelines.tenantId })
+      .select({
+        id: pipelines.id,
+        code: pipelines.code,
+        name: pipelines.name,
+        tenantId: pipelines.tenantId,
+        lastExecutedAt: pipelines.lastExecutedAt,
+        lastExecutionStatus: pipelines.lastExecutionStatus,
+      })
       .from(pipelines)
       .where(pipeScopeCondition);
     const pipeMap = new Map(pipeRows.map((p) => [p.id, p]));
@@ -530,15 +586,105 @@ export async function listPipelineSchedules(tenantId?: number, scope?: TenantSco
       .where(scopeCondition)
       .orderBy(desc(pipelineSchedules.updatedAt));
 
-    return rows.map((r) => ({
-      ...r,
-      pipelineCode: pipeMap.get(r.pipelineId)?.code,
-      pipelineName: pipeMap.get(r.pipelineId)?.name,
-      lastSyncedAt: r.lastSyncedAt ? r.lastSyncedAt.toISOString() : null,
-      updatedAt: r.updatedAt.toISOString(),
-    }));
+    return rows.map((r) => {
+      const p = pipeMap.get(r.pipelineId);
+      return {
+        ...r,
+        pipelineCode: p?.code,
+        pipelineName: p?.name,
+        lastRunAt: p?.lastExecutedAt ? p.lastExecutedAt.toISOString() : null,
+        lastRunStatus: p?.lastExecutionStatus ?? null,
+        lastSyncedAt: r.lastSyncedAt ? r.lastSyncedAt.toISOString() : null,
+        updatedAt: r.updatedAt.toISOString(),
+      };
+    });
   } catch (err) {
     throw sanitizeErr('listPipelineSchedules', err);
+  }
+}
+
+export async function getPipelineScheduleById(id: number) {
+  try {
+    const [row] = await db
+      .select()
+      .from(pipelineSchedules)
+      .where(eq(pipelineSchedules.id, id))
+      .limit(1);
+    if (!row) return null;
+    const [pipe] = await db
+      .select({
+        id: pipelines.id,
+        code: pipelines.code,
+        name: pipelines.name,
+        lastExecutedAt: pipelines.lastExecutedAt,
+        lastExecutionStatus: pipelines.lastExecutionStatus,
+      })
+      .from(pipelines)
+      .where(eq(pipelines.id, row.pipelineId))
+      .limit(1);
+    return {
+      ...row,
+      pipelineCode: pipe?.code,
+      pipelineName: pipe?.name,
+      lastRunAt: pipe?.lastExecutedAt ? pipe.lastExecutedAt.toISOString() : null,
+      lastRunStatus: pipe?.lastExecutionStatus ?? null,
+      lastSyncedAt: row.lastSyncedAt ? row.lastSyncedAt.toISOString() : null,
+      updatedAt: row.updatedAt.toISOString(),
+    };
+  } catch (err) {
+    throw sanitizeErr('getPipelineScheduleById', err);
+  }
+}
+
+export async function updatePipelineScheduleEnabled(
+  id: number,
+  enabled: boolean,
+  actorEmail: string,
+) {
+  try {
+    const [existing] = await db
+      .select()
+      .from(pipelineSchedules)
+      .where(eq(pipelineSchedules.id, id))
+      .limit(1);
+    if (!existing) return null;
+
+    const effectiveEnabled = enabled && existing.mode !== 'manual';
+    const [updated] = await db
+      .update(pipelineSchedules)
+      .set({
+        enabled: effectiveEnabled,
+        updatedBy: actorEmail,
+        updatedAt: new Date(),
+      })
+      .where(eq(pipelineSchedules.id, id))
+      .returning();
+
+    const [pipe] = await db
+      .select({ id: pipelines.id, status: pipelines.status, code: pipelines.code, name: pipelines.name })
+      .from(pipelines)
+      .where(eq(pipelines.id, existing.pipelineId))
+      .limit(1);
+
+    if (pipe) {
+      await db
+        .update(pipelines)
+        .set({
+          status: effectiveEnabled ? 'scheduled' : pipe.status === 'scheduled' ? 'published' : pipe.status,
+          updatedAt: new Date(),
+        })
+        .where(eq(pipelines.id, pipe.id));
+    }
+
+    return {
+      ...updated,
+      pipelineCode: pipe?.code,
+      pipelineName: pipe?.name,
+      lastSyncedAt: updated.lastSyncedAt ? updated.lastSyncedAt.toISOString() : null,
+      updatedAt: updated.updatedAt.toISOString(),
+    };
+  } catch (err) {
+    throw sanitizeErr('updatePipelineScheduleEnabled', err);
   }
 }
 

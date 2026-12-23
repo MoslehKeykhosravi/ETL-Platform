@@ -5,23 +5,41 @@ import { DEMO_OBSERVABILITY_METRICS } from '../../shared/api/demo-seed-phase11';
 import { useApp } from '../../shared/lib/app-context';
 import { formatDateTime } from '../../shared/lib/format';
 import type { ObservabilityMetricDTO } from '../../shared/types/phase11';
-import { Panel, PanelHeader } from '../../shared/ui/Panel';
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableContainer,
+  TableHead,
+  TableHeaderCell,
+  TableIdCell,
+  TableRow,
+  TableToolbar,
+} from '../../shared/ui/DataTable';
+import { EmptyState } from '../../shared/ui/FormPrimitives';
 import { StatusLabel } from '../../shared/ui/StatusLabel';
 
 export function DatasetObservabilitySection() {
-  const { isLiveMode, locale } = useApp();
-  const [metrics, setMetrics] = useState<ObservabilityMetricDTO[]>(DEMO_OBSERVABILITY_METRICS);
+  const { isLiveMode, locale, t } = useApp();
+  const [metrics, setMetrics] = useState<ObservabilityMetricDTO[]>(() =>
+    isLiveMode ? [] : DEMO_OBSERVABILITY_METRICS,
+  );
+  const [loading, setLoading] = useState<boolean>(isLiveMode);
 
   const load = useCallback(async () => {
     if (!isLiveMode) {
       setMetrics(DEMO_OBSERVABILITY_METRICS);
+      setLoading(false);
       return;
     }
+    setLoading(true);
     try {
       const res = await apiRequest<{ metrics: ObservabilityMetricDTO[] }>('/phase11/observability');
       setMetrics(res.metrics);
     } catch {
       setMetrics([]);
+    } finally {
+      setLoading(false);
     }
   }, [isLiveMode]);
 
@@ -65,70 +83,76 @@ export function DatasetObservabilitySection() {
         </div>
       </div>
 
-      <Panel>
-        <PanelHeader
-          title="Automated Dataset Monitoring & Baseline Comparison"
-          subtitle="Compares current run volume, nulls, duplicates, freshness, and schema changes against historical medians without auto-failing every deviation."
-          action={<Activity className="w-4 h-4 text-slate-400" />}
-        />
-        <div className="overflow-x-auto">
-          <table className="w-full text-sm">
-            <thead>
-              <tr className="border-b border-slate-200 dark:border-slate-800 text-xs text-slate-500">
-                <th className="text-start font-medium px-5 py-3">Dataset</th>
-                <th className="text-end font-medium px-3 py-3">Rows vs Baseline</th>
-                <th className="text-end font-medium px-3 py-3">Null / Dup / Rej</th>
-                <th className="text-end font-medium px-3 py-3">Freshness</th>
-                <th className="text-start font-medium px-3 py-3">Status &amp; Alert</th>
-                <th className="text-end font-medium px-5 py-3">Recorded</th>
+      <TableContainer
+        toolbar={
+          <TableToolbar
+            className="!border-0 !rounded-none !shadow-none !bg-transparent !p-0"
+            title="Automated Dataset Monitoring & Baseline Comparison"
+            subtitle="Compares current run volume, nulls, duplicates, freshness, and schema changes against historical medians."
+            actions={<Activity className="w-4 h-4 text-ink-subtle" />}
+          />
+        }
+      >
+        {loading ? (
+          <div className="px-5 py-10 text-center text-xs text-ink-muted">{t.common.loading}</div>
+        ) : metrics.length === 0 ? (
+          <EmptyState
+            title="No observability snapshots recorded"
+            description="Dataset freshness, null, and volume metrics appear after pipeline runs."
+            icon={Activity}
+          />
+        ) : (
+          <Table>
+            <TableHead>
+              <tr>
+                <TableHeaderCell className="w-[76px]">ID</TableHeaderCell>
+                <TableHeaderCell>Dataset</TableHeaderCell>
+                <TableHeaderCell align="end">Rows vs Baseline</TableHeaderCell>
+                <TableHeaderCell align="end">Null / Dup / Rej</TableHeaderCell>
+                <TableHeaderCell align="end">Freshness</TableHeaderCell>
+                <TableHeaderCell>Status &amp; Alert</TableHeaderCell>
+                <TableHeaderCell align="end">Recorded</TableHeaderCell>
               </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
-              {metrics.length === 0 ? (
-                <tr>
-                  <td colSpan={6} className="px-5 py-10 text-center text-xs text-slate-500">
-                    No observability snapshots recorded yet.
-                  </td>
-                </tr>
-              ) : (
-                metrics.map((m) => (
-                  <tr key={m.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                    <td className="px-5 py-3">
-                      <p className="font-mono text-xs font-medium text-slate-900 dark:text-slate-100">
-                        {m.datasetName}
-                      </p>
-                      <p className="text-[11px] text-slate-500 tabular-nums">
-                        {m.throughputRowsPerSec.toLocaleString()} r/s · {(m.durationMs / 1000).toFixed(1)}s
-                      </p>
-                    </td>
-                    <td className="px-3 py-3 text-end font-mono text-xs tabular-nums whitespace-nowrap">
-                      <div className="text-slate-900 dark:text-slate-100">{m.rowCount.toLocaleString()}</div>
-                      <div className="text-[11px] text-slate-500">
-                        base {m.baselineRowCount != null ? m.baselineRowCount.toLocaleString() : '—'}
-                      </div>
-                    </td>
-                    <td className="px-3 py-3 text-end font-mono text-[11px] tabular-nums text-slate-600 dark:text-slate-400 whitespace-nowrap">
-                      {m.nullPct.toFixed(1)}% / {m.duplicatePct.toFixed(1)}% / {m.rejectionRatePct.toFixed(2)}%
-                    </td>
-                    <td className="px-3 py-3 text-end font-mono text-xs tabular-nums text-slate-700 dark:text-slate-300">
-                      {m.freshnessMinutes}m
-                    </td>
-                    <td className="px-3 py-3 max-w-[280px]">
-                      <StatusLabel status={m.anomalyFlag ? m.severity : 'succeeded'} />
-                      <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 line-clamp-2">
-                        {m.anomalyReason}
-                      </p>
-                    </td>
-                    <td className="px-5 py-3 text-end font-mono text-[11px] text-slate-500 whitespace-nowrap">
-                      {formatDateTime(m.recordedAt, locale)}
-                    </td>
-                  </tr>
-                ))
-              )}
-            </tbody>
-          </table>
-        </div>
-      </Panel>
+            </TableHead>
+            <TableBody>
+              {metrics.map((m) => (
+                <TableRow key={m.id}>
+                  <TableIdCell id={m.id} />
+                  <TableCell className="max-w-[240px]">
+                    <p className="font-mono text-xs font-medium text-ink truncate" title={m.datasetName}>
+                      {m.datasetName}
+                    </p>
+                    <p className="text-[11px] text-ink-muted tabular-nums">
+                      {m.throughputRowsPerSec.toLocaleString()} r/s · {(m.durationMs / 1000).toFixed(1)}s
+                    </p>
+                  </TableCell>
+                  <TableCell align="end" mono className="whitespace-nowrap">
+                    <div className="text-ink">{m.rowCount.toLocaleString()}</div>
+                    <div className="text-[11px] text-ink-muted">
+                      base {m.baselineRowCount != null ? m.baselineRowCount.toLocaleString() : '—'}
+                    </div>
+                  </TableCell>
+                  <TableCell align="end" mono className="text-[11px] text-ink-muted whitespace-nowrap">
+                    {m.nullPct.toFixed(1)}% / {m.duplicatePct.toFixed(1)}% / {m.rejectionRatePct.toFixed(2)}%
+                  </TableCell>
+                  <TableCell align="end" mono className="text-ink-secondary whitespace-nowrap">
+                    {m.freshnessMinutes}m
+                  </TableCell>
+                  <TableCell className="max-w-[260px]">
+                    <StatusLabel status={m.anomalyFlag ? m.severity : 'succeeded'} />
+                    <p className="text-[11px] text-ink-muted mt-0.5 line-clamp-2">
+                      {m.anomalyReason}
+                    </p>
+                  </TableCell>
+                  <TableCell align="end" mono className="text-ink-muted whitespace-nowrap">
+                    {formatDateTime(m.recordedAt, locale)}
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        )}
+      </TableContainer>
     </div>
   );
 }

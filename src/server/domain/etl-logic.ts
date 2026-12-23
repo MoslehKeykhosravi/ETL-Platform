@@ -144,6 +144,7 @@ export function canCommitWatermark(params: {
 }
 
 export type PermissionAction =
+  | 'workspace:read'
   | 'tenant:manage'
   | 'user:manage'
   | 'connection:write'
@@ -158,6 +159,7 @@ export type PermissionAction =
 
 const ROLE_PERMISSIONS: Record<UserRole, PermissionAction[]> = {
   platform_admin: [
+    'workspace:read',
     'tenant:manage',
     'user:manage',
     'connection:write',
@@ -171,6 +173,7 @@ const ROLE_PERMISSIONS: Record<UserRole, PermissionAction[]> = {
     'settings:manage',
   ],
   tenant_admin: [
+    'workspace:read',
     'user:manage',
     'connection:write',
     'connection:test',
@@ -182,6 +185,7 @@ const ROLE_PERMISSIONS: Record<UserRole, PermissionAction[]> = {
     'audit:read',
   ],
   data_engineer: [
+    'workspace:read',
     'connection:write',
     'connection:test',
     'pipeline:write',
@@ -190,10 +194,10 @@ const ROLE_PERMISSIONS: Record<UserRole, PermissionAction[]> = {
     'execution:cancel',
     'quality:write',
   ],
-  operator: ['connection:test', 'execution:trigger', 'execution:cancel'],
-  data_analyst: [],
-  data_steward: ['quality:write', 'audit:read'],
-  auditor: ['audit:read'],
+  operator: ['workspace:read', 'connection:test', 'execution:trigger', 'execution:cancel'],
+  data_analyst: ['workspace:read'],
+  data_steward: ['workspace:read', 'quality:write', 'audit:read'],
+  auditor: ['workspace:read', 'audit:read'],
 };
 
 export function hasPermission(role: UserRole, action: PermissionAction): boolean {

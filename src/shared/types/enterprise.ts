@@ -180,6 +180,8 @@ export interface PipelineScheduleDTO {
   backfillEnabled: boolean;
   airflowDagId: string | null;
   lastSyncedAt: string | null;
+  lastRunAt?: string | null;
+  lastRunStatus?: string | null;
   updatedBy: string;
   updatedAt: string;
 }

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   Bell,
   Copy,
   Download,
@@ -15,8 +16,10 @@ import { formatDateTime } from '../../shared/lib/format';
 import type { RuntimeNotificationDTO } from '../../shared/types/enterprise';
 import type { LogEntryDTO } from '../../shared/types/platform';
 import { Button } from '../../shared/ui/Button';
+import { SegmentedTabs } from '../../shared/ui/DataTable';
 import { inputClass } from '../../shared/ui/FormPrimitives';
 import { Panel, PanelHeader } from '../../shared/ui/Panel';
+import { SectionHero } from '../../shared/ui/SectionHero';
 import { DatasetObservabilitySection } from './DatasetObservabilitySection';
 
 const LEVEL_COLOR: Record<string, string> = {
@@ -40,8 +43,11 @@ function downloadFile(filename: string, content: string, mime: string) {
 export function MonitoringPage() {
   const { isLiveMode, locale, globalSearch, notify, t } = useApp();
   const [tab, setTab] = useState<'logs' | 'observability' | 'updates'>('logs');
-  const [logs, setLogs] = useState<LogEntryDTO[]>(DEMO_LOGS);
-  const [notifications, setNotifications] = useState<RuntimeNotificationDTO[]>(DEMO_RUNTIME_NOTIFICATIONS);
+  const [logs, setLogs] = useState<LogEntryDTO[]>(() => (isLiveMode ? [] : DEMO_LOGS));
+  const [notifications, setNotifications] = useState<RuntimeNotificationDTO[]>(() =>
+    isLiveMode ? [] : DEMO_RUNTIME_NOTIFICATIONS,
+  );
+  const [loading, setLoading] = useState<boolean>(isLiveMode);
   const [level, setLevel] = useState('ALL');
   const [search, setSearch] = useState('');
   const [liveUpdates, setLiveUpdates] = useState(false);
@@ -49,12 +55,14 @@ export function MonitoringPage() {
   const [expandedId, setExpandedId] = useState<number | null>(null);
   const listEndRef = useRef<HTMLDivElement | null>(null);
 
-  const loadLogs = async () => {
+  const loadLogs = async (showSpinner = false) => {
     if (!isLiveMode) {
       setLogs(DEMO_LOGS);
       setNotifications(DEMO_RUNTIME_NOTIFICATIONS);
+      setLoading(false);
       return;
     }
+    if (showSpinner) setLoading(true);
     try {
       const [lRes, nRes] = await Promise.all([
         apiRequest<{ logs: LogEntryDTO[] }>(`/logs?level=${level}`),
@@ -66,11 +74,14 @@ export function MonitoringPage() {
       setNotifications(nRes.notifications);
     } catch {
       setLogs([]);
+      setNotifications([]);
+    } finally {
+      setLoading(false);
     }
   };
 
   useEffect(() => {
-    void loadLogs();
+    void loadLogs(true);
   }, [isLiveMode, level]);
 
   useEffect(() => {
@@ -115,72 +126,52 @@ export function MonitoringPage() {
   const unreadUpdates = notifications.filter((n) => n.status === 'unread').length;
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <h1 className="text-xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">
-            {t.nav.monitoring}
-          </h1>
-          <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
-            Structured execution logs with live polling, search, JSON/CSV export, and runtime update alerts.
-          </p>
-        </div>
-
-        {tab === 'logs' && (
-          <div className="flex flex-wrap items-center gap-2">
-            <Button size="sm" variant={liveUpdates ? 'primary' : 'secondary'} onClick={() => setLiveUpdates((v) => !v)}>
-              {liveUpdates ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
-              {liveUpdates ? 'Pause Live' : 'Live Updates'}
-            </Button>
-            <Button size="sm" variant="secondary" onClick={exportJson}>
-              <Download className="w-3.5 h-3.5" />
-              JSON
-            </Button>
-            <Button size="sm" variant="secondary" onClick={exportCsv}>
-              <Download className="w-3.5 h-3.5" />
-              CSV
-            </Button>
-          </div>
-        )}
-      </div>
+    <div className="space-y-5">
+      <SectionHero
+        eyebrow="OBSERVABILITY"
+        title={t.nav.monitoring}
+        description="Structured execution logs with live polling, search, JSON/CSV export, and runtime update alerts."
+        countLabel={`${filtered.length} log entries`}
+        icon={Activity}
+        actions={
+          tab === 'logs' ? (
+            <>
+              <Button size="sm" variant={liveUpdates ? 'primary' : 'secondary'} onClick={() => setLiveUpdates((v) => !v)}>
+                {liveUpdates ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+                {liveUpdates ? 'Pause Live' : 'Live Updates'}
+              </Button>
+              <Button
+                size="sm"
+                className="bg-white/10 hover:bg-white/18 text-white border border-white/15"
+                onClick={exportJson}
+              >
+                <Download className="w-3.5 h-3.5" />
+                JSON
+              </Button>
+              <Button
+                size="sm"
+                className="bg-white/10 hover:bg-white/18 text-white border border-white/15"
+                onClick={exportCsv}
+              >
+                <Download className="w-3.5 h-3.5" />
+                CSV
+              </Button>
+            </>
+          ) : undefined
+        }
+      />
 
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg w-fit">
-          <button
-            type="button"
-            onClick={() => setTab('logs')}
-            className={`px-3 py-1.5 text-xs font-medium rounded-md cursor-pointer ${
-              tab === 'logs'
-                ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
-                : 'text-slate-600 dark:text-slate-400'
-            }`}
-          >
-            Structured Logs
-          </button>
-          <button
-            type="button"
-            onClick={() => setTab('observability')}
-            className={`px-3 py-1.5 text-xs font-medium rounded-md cursor-pointer ${
-              tab === 'observability'
-                ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
-                : 'text-slate-600 dark:text-slate-400'
-            }`}
-          >
-            Dataset Observability
-          </button>
-          <button
-            type="button"
-            onClick={() => setTab('updates')}
-            className={`px-3 py-1.5 text-xs font-medium rounded-md cursor-pointer inline-flex items-center gap-1.5 ${
-              tab === 'updates'
-                ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
-                : 'text-slate-600 dark:text-slate-400'
-            }`}
-          >
-            <Bell className="w-3.5 h-3.5" />
-            Runtime Updates ({unreadUpdates})
-          </button>
-        </div>
+        <SegmentedTabs
+          ariaLabel="Monitoring sections"
+          value={tab}
+          onChange={(val) => setTab(val as 'logs' | 'observability' | 'updates')}
+          options={[
+            { id: 'logs', label: 'Structured Logs' },
+            { id: 'observability', label: 'Dataset Observability' },
+            { id: 'updates', label: 'Runtime Updates', count: unreadUpdates },
+          ]}
+        />
 
         {tab === 'logs' && (
           <div className="flex flex-wrap items-center gap-2">
@@ -254,7 +245,11 @@ export function MonitoringPage() {
 
           <Panel title={`Structured JSON Log Stream (${filtered.length})`}>
             <ul className="divide-y divide-slate-100 dark:divide-slate-800/80">
-              {filtered.length === 0 ? (
+              {loading ? (
+                <li className="px-5 py-10 text-center text-xs text-slate-500">
+                  {t.common.loading}
+                </li>
+              ) : filtered.length === 0 ? (
                 <li className="px-5 py-10 text-center text-xs text-slate-500">
                   No structured log events matching filter.
                 </li>

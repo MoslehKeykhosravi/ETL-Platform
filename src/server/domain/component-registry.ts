@@ -149,47 +149,63 @@ export const RUNTIME_PACKAGES: RuntimePackageDescriptor[] = [
   },
 ];
 
-const COMMON_SOURCE_FIELDS: ComponentConfigField[] = [
-  { key: 'connectionId', label: 'Registered Connection', type: 'connection', required: true, group: 'specific' },
-  { key: 'database', label: 'Database', type: 'text', required: true, placeholder: 'ERP_PROD', group: 'specific' },
-  { key: 'schema', label: 'Schema', type: 'text', defaultValue: 'dbo', placeholder: 'dbo', group: 'specific' },
-  { key: 'table', label: 'Table / View', type: 'text', placeholder: 'SalesOrders', group: 'specific' },
-  {
-    key: 'driver',
-    label: 'Extraction Driver',
-    type: 'select',
-    defaultValue: 'adbc',
-    options: [
-      { value: 'adbc', label: 'ADBC (Arrow Columnar)' },
-      { value: 'pyodbc', label: 'PyODBC (ODBC 18)' },
-    ],
-    group: 'specific',
-  },
-  {
-    key: 'extractionMode',
-    label: 'Extraction Mode',
-    type: 'select',
-    defaultValue: 'incremental',
-    options: [
-      { value: 'full', label: 'Full Extraction' },
-      { value: 'incremental', label: 'Incremental (Watermark)' },
-      { value: 'date_range', label: 'Date-Range Extraction' },
-      { value: 'custom_sql', label: 'Custom SQL Query' },
-    ],
-    group: 'specific',
-  },
-  { key: 'customSql', label: 'Custom SQL Query', type: 'sql', placeholder: 'SELECT * FROM dbo.Orders WHERE ModifiedAt >= ?', group: 'specific' },
-  { key: 'columns', label: 'Selected Columns (comma-separated)', type: 'text', placeholder: '* (all columns)', group: 'output' },
-  { key: 'whereFilter', label: 'WHERE Filter', type: 'text', placeholder: 'IsDeleted = 0', group: 'specific' },
-  { key: 'watermarkColumn', label: 'Watermark / Date Column', type: 'text', placeholder: 'ModifiedAt', group: 'specific' },
-  { key: 'dateFrom', label: 'Date Range Start', type: 'text', placeholder: '2026-01-01', group: 'specific' },
-  { key: 'dateTo', label: 'Date Range End', type: 'text', placeholder: '2026-12-31', group: 'specific' },
-  { key: 'batchSize', label: 'Batch Size', type: 'number', defaultValue: 50000, group: 'advanced' },
-  { key: 'fetchSize', label: 'Fetch Size', type: 'number', defaultValue: 10000, group: 'advanced' },
-  { key: 'queryTimeoutSec', label: 'Query Timeout (s)', type: 'number', defaultValue: 120, group: 'advanced' },
-  { key: 'parallelism', label: 'Parallel Readers', type: 'number', defaultValue: 2, group: 'advanced' },
-  { key: 'readOnly', label: 'Enforce Read-Only Extraction', type: 'boolean', defaultValue: true, group: 'advanced' },
-];
+export const EXTRACTION_DRIVER_OPTIONS: Record<string, { value: string; label: string }> = {
+  adbc: { value: 'adbc', label: 'ADBC (Arrow Columnar)' },
+  pyodbc: { value: 'pyodbc', label: 'PyODBC (ODBC)' },
+  psycopg: { value: 'psycopg', label: 'Psycopg (Native Python)' },
+  pymysql: { value: 'pymysql', label: 'PyMySQL (Native Python)' },
+  'clickhouse-connect': { value: 'clickhouse-connect', label: 'ClickHouse Connect (HTTP)' },
+  duckdb: { value: 'duckdb', label: 'DuckDB (Native Embedded)' },
+};
+
+export const EXTRACTION_MODE_OPTIONS: Record<string, { value: string; label: string }> = {
+  full: { value: 'full', label: 'Full Extraction' },
+  incremental: { value: 'incremental', label: 'Incremental (Watermark)' },
+  date_range: { value: 'date_range', label: 'Date-Range Extraction' },
+  custom_sql: { value: 'custom_sql', label: 'Custom SQL Query' },
+};
+
+function buildSourceConfigFields(opts: {
+  drivers: string[];
+  modes: string[];
+  defaultDriver: string;
+  defaultMode: string;
+  defaultSchema?: string;
+}): ComponentConfigField[] {
+  return [
+    { key: 'connectionId', label: 'Registered Connection', type: 'connection', required: true, group: 'specific' },
+    { key: 'database', label: 'Database', type: 'text', required: true, placeholder: 'ERP_PROD', group: 'specific' },
+    { key: 'schema', label: 'Schema', type: 'text', defaultValue: opts.defaultSchema ?? '', placeholder: opts.defaultSchema ?? 'default', group: 'specific' },
+    { key: 'table', label: 'Table / View', type: 'text', placeholder: 'SalesOrders', group: 'specific' },
+    {
+      key: 'driver',
+      label: 'Extraction Driver',
+      type: 'select',
+      defaultValue: opts.defaultDriver,
+      options: opts.drivers.map((d) => EXTRACTION_DRIVER_OPTIONS[d] ?? { value: d, label: d }),
+      group: 'specific',
+    },
+    {
+      key: 'extractionMode',
+      label: 'Extraction Mode',
+      type: 'select',
+      defaultValue: opts.defaultMode,
+      options: opts.modes.map((m) => EXTRACTION_MODE_OPTIONS[m] ?? { value: m, label: m }),
+      group: 'specific',
+    },
+    { key: 'customSql', label: 'Custom SQL Query', type: 'sql', placeholder: 'SELECT * FROM dbo.Orders WHERE ModifiedAt >= ?', group: 'specific' },
+    { key: 'columns', label: 'Selected Columns (comma-separated)', type: 'text', placeholder: '* (all columns)', group: 'output' },
+    { key: 'whereFilter', label: 'WHERE Filter', type: 'text', placeholder: 'IsDeleted = 0', group: 'specific' },
+    { key: 'watermarkColumn', label: 'Watermark / Date Column', type: 'text', placeholder: 'ModifiedAt', group: 'specific' },
+    { key: 'dateFrom', label: 'Date Range Start', type: 'text', placeholder: '2026-01-01', group: 'specific' },
+    { key: 'dateTo', label: 'Date Range End', type: 'text', placeholder: '2026-12-31', group: 'specific' },
+    { key: 'batchSize', label: 'Batch Size', type: 'number', defaultValue: 50000, group: 'advanced' },
+    { key: 'fetchSize', label: 'Fetch Size', type: 'number', defaultValue: 10000, group: 'advanced' },
+    { key: 'queryTimeoutSec', label: 'Query Timeout (s)', type: 'number', defaultValue: 120, group: 'advanced' },
+    { key: 'parallelism', label: 'Parallel Readers', type: 'number', defaultValue: 2, group: 'advanced' },
+    { key: 'readOnly', label: 'Enforce Read-Only Extraction', type: 'boolean', defaultValue: true, group: 'advanced' },
+  ];
+}
 
 const FILE_SOURCE_FIELDS: ComponentConfigField[] = [
   { key: 'filePath', label: 'Dataset Path / Glob', type: 'text', required: true, placeholder: '/data/landing/orders/*.parquet', group: 'specific' },
@@ -268,7 +284,7 @@ export const COMPONENT_REGISTRY: EtlComponentDefinition[] = [
   // ======================== SOURCES ========================
   {
     id: 'src_sqlserver',
-    name: 'SQL Server Source',
+    name: 'SQL Server',
     category: 'sources',
     shortDescription: 'Extract tables or SQL via ADBC or PyODBC with incremental & date-range modes.',
     icon: 'Database',
@@ -285,12 +301,18 @@ export const COMPONENT_REGISTRY: EtlComponentDefinition[] = [
     documentationUrl: 'https://arrow.apache.org/adbc/',
     requiresConnection: true,
     connectionType: 'sqlserver',
-    defaultConfig: { driver: 'adbc', extractionMode: 'incremental', schema: 'dbo', batchSize: 50000, fetchSize: 10000, queryTimeoutSec: 120, readOnly: true },
-    configFields: COMMON_SOURCE_FIELDS,
+    defaultConfig: { driver: 'adbc', extractionMode: 'incremental', schema: 'dbo', batchSize: 50000, fetchSize: 10000, queryTimeoutSec: 120, parallelism: 2, readOnly: true },
+    configFields: buildSourceConfigFields({
+      drivers: ['adbc', 'pyodbc'],
+      modes: ['full', 'incremental', 'date_range', 'custom_sql'],
+      defaultDriver: 'adbc',
+      defaultMode: 'incremental',
+      defaultSchema: 'dbo',
+    }),
   },
   {
     id: 'src_postgresql',
-    name: 'PostgreSQL Source',
+    name: 'PostgreSQL',
     category: 'sources',
     shortDescription: 'Stream rows from PostgreSQL databases with watermark or custom SQL.',
     icon: 'Database',
@@ -306,19 +328,26 @@ export const COMPONENT_REGISTRY: EtlComponentDefinition[] = [
     documentationUrl: 'https://arrow.apache.org/adbc/',
     requiresConnection: true,
     connectionType: 'postgresql',
-    defaultConfig: { driver: 'adbc', extractionMode: 'incremental', schema: 'public', batchSize: 50000, readOnly: true },
-    configFields: COMMON_SOURCE_FIELDS,
+    defaultConfig: { driver: 'adbc', extractionMode: 'incremental', schema: 'public', batchSize: 50000, fetchSize: 10000, queryTimeoutSec: 120, parallelism: 2, readOnly: true },
+    configFields: buildSourceConfigFields({
+      drivers: ['adbc', 'psycopg'],
+      modes: ['full', 'incremental', 'date_range', 'custom_sql'],
+      defaultDriver: 'adbc',
+      defaultMode: 'incremental',
+      defaultSchema: 'public',
+    }),
   },
   {
     id: 'src_mysql',
-    name: 'MySQL Source',
+    name: 'MySQL',
     category: 'sources',
     shortDescription: 'Extract tables or queries from MySQL / MariaDB instances.',
     icon: 'Database',
     packageName: 'pyodbc',
     runtimeKey: 'pyodbc',
-    supportedDrivers: ['pyodbc', 'pymysql'],
+    supportedDrivers: ['pymysql', 'pyodbc'],
     supportedOperations: ['full', 'incremental', 'date_range', 'custom_sql'],
+    supportedExtractionModes: ['full', 'incremental', 'date_range', 'custom_sql'],
     inputs: { min: 0, max: 0 },
     outputs: { min: 1, max: 4 },
     compatibilityRequirements: 'MySQL 8.0+ / MariaDB 10.6+',
@@ -326,18 +355,24 @@ export const COMPONENT_REGISTRY: EtlComponentDefinition[] = [
     documentationUrl: 'https://dev.mysql.com/doc/',
     requiresConnection: true,
     connectionType: 'mysql',
-    defaultConfig: { driver: 'pymysql', extractionMode: 'incremental', batchSize: 50000, readOnly: true },
-    configFields: COMMON_SOURCE_FIELDS,
+    defaultConfig: { driver: 'pymysql', extractionMode: 'incremental', batchSize: 50000, fetchSize: 10000, queryTimeoutSec: 120, parallelism: 2, readOnly: true },
+    configFields: buildSourceConfigFields({
+      drivers: ['pymysql', 'pyodbc'],
+      modes: ['full', 'incremental', 'date_range', 'custom_sql'],
+      defaultDriver: 'pymysql',
+      defaultMode: 'incremental',
+    }),
   },
   {
     id: 'src_clickhouse',
-    name: 'ClickHouse Source',
+    name: 'ClickHouse',
     category: 'sources',
     shortDescription: 'Read analytical tables or slices from ClickHouse clusters.',
     icon: 'Database',
     packageName: 'clickhouse-connect',
     supportedDrivers: ['clickhouse-connect'],
     supportedOperations: ['full', 'date_range', 'custom_sql'],
+    supportedExtractionModes: ['full', 'date_range', 'custom_sql'],
     inputs: { min: 0, max: 0 },
     outputs: { min: 1, max: 4 },
     compatibilityRequirements: 'ClickHouse 23+ HTTP/HTTPS interface',
@@ -345,12 +380,18 @@ export const COMPONENT_REGISTRY: EtlComponentDefinition[] = [
     documentationUrl: 'https://clickhouse.com/docs/',
     requiresConnection: true,
     connectionType: 'clickhouse',
-    defaultConfig: { extractionMode: 'date_range', schema: 'default', batchSize: 100000, readOnly: true },
-    configFields: COMMON_SOURCE_FIELDS,
+    defaultConfig: { driver: 'clickhouse-connect', extractionMode: 'date_range', schema: 'default', batchSize: 100000, fetchSize: 20000, queryTimeoutSec: 120, parallelism: 2, readOnly: true },
+    configFields: buildSourceConfigFields({
+      drivers: ['clickhouse-connect'],
+      modes: ['full', 'date_range', 'custom_sql'],
+      defaultDriver: 'clickhouse-connect',
+      defaultMode: 'date_range',
+      defaultSchema: 'default',
+    }),
   },
   {
     id: 'src_duckdb',
-    name: 'DuckDB Source',
+    name: 'DuckDB',
     category: 'sources',
     shortDescription: 'Read local or attached DuckDB databases and Parquet views.',
     icon: 'Layers',
@@ -358,6 +399,7 @@ export const COMPONENT_REGISTRY: EtlComponentDefinition[] = [
     runtimeKey: 'duckdb',
     supportedDrivers: ['duckdb'],
     supportedOperations: ['full', 'custom_sql'],
+    supportedExtractionModes: ['full', 'custom_sql'],
     inputs: { min: 0, max: 0 },
     outputs: { min: 1, max: 4 },
     compatibilityRequirements: 'DuckDB Python package installed',
@@ -365,12 +407,18 @@ export const COMPONENT_REGISTRY: EtlComponentDefinition[] = [
     documentationUrl: 'https://duckdb.org/docs/',
     requiresConnection: true,
     connectionType: 'duckdb',
-    defaultConfig: { database: ':memory:', extractionMode: 'custom_sql', readOnly: true },
-    configFields: COMMON_SOURCE_FIELDS,
+    defaultConfig: { driver: 'duckdb', database: ':memory:', extractionMode: 'full', batchSize: 50000, queryTimeoutSec: 120, readOnly: true },
+    configFields: buildSourceConfigFields({
+      drivers: ['duckdb'],
+      modes: ['full', 'custom_sql'],
+      defaultDriver: 'duckdb',
+      defaultMode: 'full',
+      defaultSchema: 'main',
+    }),
   },
   {
     id: 'src_parquet',
-    name: 'Parquet File Source',
+    name: 'Parquet File',
     category: 'sources',
     shortDescription: 'Zero-copy columnar read of single or partitioned Parquet datasets.',
     icon: 'FileSpreadsheet',
@@ -387,7 +435,7 @@ export const COMPONENT_REGISTRY: EtlComponentDefinition[] = [
   },
   {
     id: 'src_csv',
-    name: 'CSV Source',
+    name: 'CSV',
     category: 'sources',
     shortDescription: 'Stream delimited CSV files with header and type inference.',
     icon: 'FileText',
@@ -404,7 +452,7 @@ export const COMPONENT_REGISTRY: EtlComponentDefinition[] = [
   },
   {
     id: 'src_json',
-    name: 'JSON Source',
+    name: 'JSON',
     category: 'sources',
     shortDescription: 'Read JSON or NDJSON event feeds into structured Arrow batches.',
     icon: 'Braces',
@@ -421,7 +469,7 @@ export const COMPONENT_REGISTRY: EtlComponentDefinition[] = [
   },
   {
     id: 'src_excel',
-    name: 'Excel Source',
+    name: 'Excel',
     category: 'sources',
     shortDescription: 'Ingest worksheets from .xlsx workbooks into tabular streams.',
     icon: 'Table2',
@@ -586,7 +634,17 @@ export const COMPONENT_REGISTRY: EtlComponentDefinition[] = [
       compatibilityRequirements: 'Vectorized via Polars / DuckDB SQL',
       officialPackageUrl: 'https://pypi.org/project/polars/',
       documentationUrl: 'https://docs.pola.rs/',
-      defaultConfig: { engine: 'polars', [item.key]: '' },
+      defaultConfig:
+        item.id === 'tr_join'
+          ? {
+              engine: 'polars',
+              joinType: 'INNER',
+              leftInputId: '',
+              rightInputId: '',
+              conditions: [{ leftColumn: '', operator: '=', rightColumn: '' }],
+              joinKeys: '',
+            }
+          : { engine: 'polars', [item.key]: '' },
       configFields: [
         {
           key: 'engine',
@@ -600,7 +658,25 @@ export const COMPONENT_REGISTRY: EtlComponentDefinition[] = [
           ],
           group: 'specific',
         },
-        { key: item.key, label: item.label, type: 'text', required: true, group: 'specific' },
+        ...(item.id === 'tr_join'
+          ? [
+              {
+                key: 'joinType',
+                label: 'Join Type',
+                type: 'select' as const,
+                defaultValue: 'INNER',
+                options: [
+                  { value: 'INNER', label: 'INNER JOIN' },
+                  { value: 'LEFT', label: 'LEFT JOIN' },
+                  { value: 'RIGHT', label: 'RIGHT JOIN' },
+                  { value: 'FULL OUTER', label: 'FULL OUTER JOIN' },
+                  { value: 'CROSS', label: 'CROSS JOIN' },
+                ],
+                group: 'specific' as const,
+              },
+              { key: 'conditions', label: 'Join Conditions', type: 'json' as const, required: false, group: 'specific' as const },
+            ]
+          : [{ key: item.key, label: item.label, type: 'text' as const, required: true, group: 'specific' as const }]),
       ],
     }),
   ),
@@ -769,7 +845,7 @@ export const COMPONENT_REGISTRY: EtlComponentDefinition[] = [
   // ======================== DESTINATIONS ========================
   {
     id: 'dst_parquet',
-    name: 'Parquet Destination',
+    name: 'Parquet',
     category: 'destinations',
     shortDescription: 'Write partitioned Snappy/ZSTD/Gzip Parquet datasets for staging or lakehouse.',
     icon: 'HardDriveDownload',
@@ -787,7 +863,7 @@ export const COMPONENT_REGISTRY: EtlComponentDefinition[] = [
   },
   {
     id: 'dst_csv',
-    name: 'CSV Destination',
+    name: 'CSV',
     category: 'destinations',
     shortDescription: 'Export validated datasets as delimited CSV files.',
     icon: 'FileOutput',
@@ -808,17 +884,17 @@ export const COMPONENT_REGISTRY: EtlComponentDefinition[] = [
     ],
   },
   ...[
-    { id: 'dst_clickhouse', name: 'ClickHouse Destination', conn: 'clickhouse', pkg: 'clickhouse-connect', url: 'https://pypi.org/project/clickhouse-connect/' },
-    { id: 'dst_sqlserver', name: 'SQL Server Destination', conn: 'sqlserver', pkg: 'pyodbc', url: 'https://pypi.org/project/pyodbc/' },
-    { id: 'dst_postgresql', name: 'PostgreSQL Destination', conn: 'postgresql', pkg: 'adbc-driver-postgresql', url: 'https://pypi.org/project/adbc-driver-postgresql/' },
-    { id: 'dst_mysql', name: 'MySQL Destination', conn: 'mysql', pkg: 'pyodbc', url: 'https://pypi.org/project/pyodbc/' },
-    { id: 'dst_duckdb', name: 'DuckDB Destination', conn: 'duckdb', pkg: 'duckdb', url: 'https://pypi.org/project/duckdb/' },
+    { id: 'dst_clickhouse', name: 'ClickHouse', conn: 'clickhouse', pkg: 'clickhouse-connect', url: 'https://pypi.org/project/clickhouse-connect/' },
+    { id: 'dst_sqlserver', name: 'SQL Server', conn: 'sqlserver', pkg: 'pyodbc', url: 'https://pypi.org/project/pyodbc/' },
+    { id: 'dst_postgresql', name: 'PostgreSQL', conn: 'postgresql', pkg: 'adbc-driver-postgresql', url: 'https://pypi.org/project/adbc-driver-postgresql/' },
+    { id: 'dst_mysql', name: 'MySQL', conn: 'mysql', pkg: 'pyodbc', url: 'https://pypi.org/project/pyodbc/' },
+    { id: 'dst_duckdb', name: 'DuckDB', conn: 'duckdb', pkg: 'duckdb', url: 'https://pypi.org/project/duckdb/' },
   ].map(
     (item): EtlComponentDefinition => ({
       id: item.id,
       name: item.name,
       category: 'destinations',
-      shortDescription: `Load directly into ${item.name.replace(' Destination', '')} or stage via Parquet.`,
+      shortDescription: `Load directly into ${item.name} or stage via Parquet.`,
       icon: 'DatabaseZap',
       packageName: item.pkg,
       supportedOperations: ['append', 'replace', 'truncate_reload', 'upsert', 'batch_insert'],
@@ -906,6 +982,26 @@ export const CATEGORY_LABELS: Record<ComponentCategory, string> = {
 
 export function getComponentById(id: string): EtlComponentDefinition | undefined {
   return COMPONENT_REGISTRY.find((c) => c.id === id);
+}
+
+export function getSourceComponentByConnectionType(connectionType?: string | null): EtlComponentDefinition | undefined {
+  if (!connectionType) return undefined;
+  const normalized = connectionType.toLowerCase();
+  return COMPONENT_REGISTRY.find(
+    (c) => c.category === 'sources' && c.connectionType?.toLowerCase() === normalized,
+  );
+}
+
+export function getSupportedDriversForComponent(componentId: string): Array<{ value: string; label: string }> {
+  const def = getComponentById(componentId);
+  if (!def?.supportedDrivers || def.supportedDrivers.length === 0) return [];
+  return def.supportedDrivers.map((d) => EXTRACTION_DRIVER_OPTIONS[d] ?? { value: d, label: d });
+}
+
+export function getSupportedExtractionModesForComponent(componentId: string): Array<{ value: string; label: string }> {
+  const def = getComponentById(componentId);
+  const modes = def?.supportedExtractionModes ?? [];
+  return modes.map((m) => EXTRACTION_MODE_OPTIONS[m] ?? { value: m, label: m });
 }
 
 export function compareSemver(a: string | null | undefined, b: string | null | undefined): number {

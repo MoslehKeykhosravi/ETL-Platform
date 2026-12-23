@@ -1,12 +1,26 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Check, RefreshCw, ShieldBan } from 'lucide-react';
+import { Check, FolderSearch, RefreshCw, ShieldBan } from 'lucide-react';
 import { apiRequest } from '../../shared/api/client';
 import { DEMO_ASSETS, DEMO_SCHEMA_CHANGES } from '../../shared/api/demo-seed';
 import { useApp } from '../../shared/lib/app-context';
-import { formatCompactNumber, formatDateTime } from '../../shared/lib/format';
+import { formatCompactNumber, formatDateTime, formatNumber } from '../../shared/lib/format';
 import type { MetadataAssetDTO, SchemaChangeDTO } from '../../shared/types/platform';
 import { Button } from '../../shared/ui/Button';
+import {
+  SegmentedTabs,
+  Table,
+  TableBody,
+  TableCell,
+  TableContainer,
+  TableHead,
+  TableHeaderCell,
+  TableIdCell,
+  TableRow,
+  TableToolbar,
+} from '../../shared/ui/DataTable';
+import { EmptyState } from '../../shared/ui/FormPrimitives';
 import { Panel } from '../../shared/ui/Panel';
+import { SectionHero } from '../../shared/ui/SectionHero';
 import { StatusLabel } from '../../shared/ui/StatusLabel';
 import { SchemaEvolutionSection } from './SchemaEvolutionSection';
 
@@ -20,12 +34,16 @@ interface DriftPollState {
 
 export function CatalogPage() {
   const { isLiveMode, locale, globalSearch, notify, t } = useApp();
-  const [assets, setAssets] = useState<MetadataAssetDTO[]>(DEMO_ASSETS);
-  const [changes, setChanges] = useState<SchemaChangeDTO[]>(DEMO_SCHEMA_CHANGES);
+  const [assets, setAssets] = useState<MetadataAssetDTO[]>(() => (isLiveMode ? [] : DEMO_ASSETS));
+  const [changes, setChanges] = useState<SchemaChangeDTO[]>(() =>
+    isLiveMode ? [] : DEMO_SCHEMA_CHANGES,
+  );
   const [pollState, setPollState] = useState<DriftPollState | null>(null);
   const [polling, setPolling] = useState(false);
   const [busyChangeId, setBusyChangeId] = useState<number | null>(null);
-  const [selectedId, setSelectedId] = useState<number | null>(DEMO_ASSETS[0]?.id ?? null);
+  const [selectedId, setSelectedId] = useState<number | null>(() =>
+    isLiveMode ? null : (DEMO_ASSETS[0]?.id ?? null),
+  );
   const [tab, setTab] = useState<'assets' | 'drift' | 'evolution'>('assets');
 
   const load = useCallback(async () => {
@@ -113,69 +131,43 @@ export function CatalogPage() {
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <h1 className="text-xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">
-            {t.nav.catalog}
-          </h1>
-          <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
-            Tenant → Connection → Database → Schema → Table → Column metadata catalog and automated schema drift polling.
-          </p>
-        </div>
-        <Button variant="primary" onClick={handlePollDrift} disabled={polling}>
-          <RefreshCw className={`w-3.5 h-3.5 ${polling ? 'animate-spin' : ''}`} />
-          {polling ? 'Polling...' : 'Poll Schema Drift'}
-        </Button>
-      </div>
+      <SectionHero
+        eyebrow={locale === 'fa' ? 'کاتالوگ داده' : 'METADATA CATALOG'}
+        title={t.nav.catalog}
+        description="Tenant → Connection → Database → Schema → Table → Column metadata catalog and automated schema drift polling."
+        countLabel={`${formatNumber(assets.length, locale)} assets · ${formatNumber(changes.length, locale)} changes`}
+        icon={FolderSearch}
+        actions={
+          <Button size="sm" variant="primary" onClick={handlePollDrift} disabled={polling}>
+            <RefreshCw className={`w-3.5 h-3.5 ${polling ? 'animate-spin' : ''}`} />
+            {polling ? 'Polling...' : 'Poll Schema Drift'}
+          </Button>
+        }
+      />
 
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg w-fit">
-          <button
-            type="button"
-            onClick={() => setTab('assets')}
-            className={`px-3 py-1.5 text-xs font-medium rounded-md cursor-pointer ${
-              tab === 'assets'
-                ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
-                : 'text-slate-600 dark:text-slate-400'
-            }`}
-          >
-            Catalog Assets ({assets.length})
-          </button>
-          <button
-            type="button"
-            onClick={() => setTab('drift')}
-            className={`px-3 py-1.5 text-xs font-medium rounded-md cursor-pointer ${
-              tab === 'drift'
-                ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
-                : 'text-slate-600 dark:text-slate-400'
-            }`}
-          >
-            Schema Changes ({changes.length})
-          </button>
-          <button
-            type="button"
-            onClick={() => setTab('evolution')}
-            className={`px-3 py-1.5 text-xs font-medium rounded-md cursor-pointer ${
-              tab === 'evolution'
-                ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
-                : 'text-slate-600 dark:text-slate-400'
-            }`}
-          >
-            Schema Evolution
-          </button>
-        </div>
+        <SegmentedTabs
+          ariaLabel="Catalog sections"
+          value={tab}
+          onChange={(val) => setTab(val as 'assets' | 'drift' | 'evolution')}
+          options={[
+            { id: 'assets', label: 'Catalog Assets', count: assets.length },
+            { id: 'drift', label: 'Schema Changes', count: changes.length },
+            { id: 'evolution', label: 'Schema Evolution' },
+          ]}
+        />
 
-        <div className="flex items-center gap-4 text-xs text-slate-600 dark:text-slate-400">
+        <div className="flex items-center gap-4 text-xs text-ink-muted">
           <span>
             Breaking unresolved:{' '}
-            <strong className={openBreaking > 0 ? 'text-red-600 dark:text-red-400 tabular-nums' : 'tabular-nums'}>
+            <strong className={openBreaking > 0 ? 'text-rose-600 dark:text-rose-400 tabular-nums' : 'tabular-nums text-ink'}>
               {openBreaking}
             </strong>
           </span>
           {pollState && (
             <span className="flex items-center gap-2">
               <StatusLabel status={pollState.status} />
-              <span className="tabular-nums text-[11px] text-slate-500">
+              <span className="tabular-nums text-[11px] text-ink-subtle">
                 {pollState.lastPolledAt ? formatDateTime(pollState.lastPolledAt, locale) : 'Never polled'}
               </span>
             </span>
@@ -222,137 +214,146 @@ export function CatalogPage() {
             )}
           </Panel>
 
-          <Panel
-            title={
-              selected
-                ? `${selected.databaseName}.${selected.schemaName}.${selected.tableName}`
-                : 'Select an asset'
-            }
-            subtitle={
-              selected
-                ? `${selected.connectionName ?? 'Connection'} · Owner: ${selected.owner} · Domain: ${selected.domain}`
-                : undefined
-            }
-            action={selected ? <StatusLabel status={selected.qualityStatus} /> : undefined}
+          <TableContainer
             className="lg:col-span-2"
+            toolbar={
+              <TableToolbar
+                className="!border-0 !rounded-none !shadow-none !bg-transparent !p-0"
+                title={
+                  selected
+                    ? `${selected.databaseName}.${selected.schemaName}.${selected.tableName}`
+                    : 'Select an asset'
+                }
+                subtitle={
+                  selected
+                    ? `${selected.connectionName ?? 'Connection'} · Owner: ${selected.owner} · Domain: ${selected.domain}`
+                    : undefined
+                }
+                actions={selected ? <StatusLabel status={selected.qualityStatus} /> : undefined}
+              />
+            }
           >
             {selected ? (
-              <div className="overflow-x-auto">
-                <table className="w-full text-sm">
-                  <thead>
-                    <tr className="border-b border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
-                      <th className="text-start font-medium px-5 py-3">Column</th>
-                      <th className="text-start font-medium px-3 py-3">Data Type</th>
-                      <th className="text-start font-medium px-3 py-3">Nullable</th>
-                      <th className="text-start font-medium px-5 py-3">Constraint</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
-                    {selected.columnsJson.map((col) => (
-                      <tr key={col.name}>
-                        <td className="px-5 py-2.5 font-mono text-xs text-slate-900 dark:text-slate-100">
-                          {col.name}
-                        </td>
-                        <td className="px-3 py-2.5 font-mono text-xs text-slate-600 dark:text-slate-400">
-                          {col.dataType}
-                        </td>
-                        <td className="px-3 py-2.5 text-xs text-slate-600 dark:text-slate-400">
-                          {col.nullable ? 'Yes' : 'No'}
-                        </td>
-                        <td className="px-5 py-2.5 text-xs text-violet-700 dark:text-violet-400">
-                          {col.primaryKey ? 'Primary Key' : '—'}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+              <Table>
+                <TableHead>
+                  <tr>
+                    <TableHeaderCell className="w-[64px]">ID</TableHeaderCell>
+                    <TableHeaderCell>Column</TableHeaderCell>
+                    <TableHeaderCell>Data Type</TableHeaderCell>
+                    <TableHeaderCell>Nullable</TableHeaderCell>
+                    <TableHeaderCell>Constraint</TableHeaderCell>
+                  </tr>
+                </TableHead>
+                <TableBody>
+                  {selected.columnsJson.map((col, idx) => (
+                    <TableRow key={col.name}>
+                      <TableIdCell id={idx + 1} prefix="" className="w-[64px]" />
+                      <TableCell mono className="text-ink whitespace-nowrap">
+                        {col.name}
+                      </TableCell>
+                      <TableCell mono className="text-ink-muted whitespace-nowrap">
+                        {col.dataType}
+                      </TableCell>
+                      <TableCell className="text-xs text-ink-secondary whitespace-nowrap">
+                        {col.nullable ? 'Yes' : 'No'}
+                      </TableCell>
+                      <TableCell className="text-xs text-violet-700 dark:text-violet-400 whitespace-nowrap">
+                        {col.primaryKey ? 'Primary Key' : '—'}
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
             ) : (
-              <p className="px-5 py-12 text-center text-xs text-slate-500">No table selected.</p>
+              <EmptyState title="No table selected" description="Select a catalog asset to inspect its columns." icon={FolderSearch} />
             )}
-          </Panel>
+          </TableContainer>
         </div>
       ) : (
-        <Panel title="Schema Drift & Stewardship Resolution">
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead>
-                <tr className="border-b border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
-                  <th className="text-start font-medium px-5 py-3">Object</th>
-                  <th className="text-start font-medium px-3 py-3">Change Type</th>
-                  <th className="text-start font-medium px-3 py-3">Diff</th>
-                  <th className="text-start font-medium px-3 py-3">Severity</th>
-                  <th className="text-start font-medium px-3 py-3">Resolution</th>
-                  <th className="text-end font-medium px-5 py-3">Actions</th>
+        <TableContainer
+          toolbar={
+            <TableToolbar
+              className="!border-0 !rounded-none !shadow-none !bg-transparent !p-0"
+              title="Schema Drift & Stewardship Resolution"
+              subtitle="Review detected column and type changes across cataloged assets."
+            />
+          }
+        >
+          {changes.length === 0 ? (
+            <EmptyState title="No schema drift records found" description="Schema drift events will appear here after polling." icon={FolderSearch} />
+          ) : (
+            <Table>
+              <TableHead>
+                <tr>
+                  <TableHeaderCell className="w-[76px]">ID</TableHeaderCell>
+                  <TableHeaderCell>Object</TableHeaderCell>
+                  <TableHeaderCell>Change Type</TableHeaderCell>
+                  <TableHeaderCell>Diff</TableHeaderCell>
+                  <TableHeaderCell>Severity</TableHeaderCell>
+                  <TableHeaderCell>Resolution</TableHeaderCell>
+                  <TableHeaderCell align="end">Actions</TableHeaderCell>
                 </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
-                {changes.length === 0 ? (
-                  <tr>
-                    <td colSpan={6} className="px-5 py-10 text-center text-xs text-slate-500">
-                      No schema drift records found.
-                    </td>
-                  </tr>
-                ) : (
-                  changes.map((ch) => {
-                    const busy = busyChangeId === ch.id;
-                    return (
-                      <tr key={ch.id}>
-                        <td className="px-5 py-3 font-mono text-xs text-slate-900 dark:text-slate-100">
-                          <div>
-                            {ch.schemaName}.{ch.tableName}
-                            {ch.columnName ? `.${ch.columnName}` : ''}
-                          </div>
-                          <div className="text-[11px] font-sans text-slate-500 tabular-nums mt-0.5">
-                            {formatDateTime(ch.detectedAt, locale)}
-                          </div>
-                        </td>
-                        <td className="px-3 py-3 text-xs text-slate-600 dark:text-slate-300 capitalize">
-                          {ch.changeType.replace(/_/g, ' ')}
-                        </td>
-                        <td className="px-3 py-3 font-mono text-xs text-slate-500 dark:text-slate-400">
-                          {ch.previousDefinition ?? '—'} → {ch.newDefinition ?? 'removed'}
-                        </td>
-                        <td className="px-3 py-3">
-                          <StatusLabel status={ch.severity} />
-                        </td>
-                        <td className="px-3 py-3">
-                          <StatusLabel status={ch.resolutionStatus} />
-                        </td>
-                        <td className="px-5 py-3">
-                          <div className="flex items-center justify-end gap-1.5">
-                            {ch.resolutionStatus !== 'approved' && (
-                              <Button
-                                variant="secondary"
-                                size="sm"
-                                disabled={busy}
-                                onClick={() => handleResolveChange(ch.id, 'approved')}
-                              >
-                                <Check className="w-3 h-3" />
-                                Approve
-                              </Button>
-                            )}
-                            {ch.resolutionStatus !== 'blocked' && (
-                              <Button
-                                variant="ghost"
-                                size="sm"
-                                disabled={busy}
-                                onClick={() => handleResolveChange(ch.id, 'blocked')}
-                              >
-                                <ShieldBan className="w-3 h-3 text-red-600 dark:text-red-400" />
-                                Block
-                              </Button>
-                            )}
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })
-                )}
-              </tbody>
-            </table>
-          </div>
-        </Panel>
+              </TableHead>
+              <TableBody>
+                {changes.map((ch) => {
+                  const busy = busyChangeId === ch.id;
+                  return (
+                    <TableRow key={ch.id}>
+                      <TableIdCell id={ch.id} />
+                      <TableCell mono className="text-ink max-w-[240px]">
+                        <div className="truncate">
+                          {ch.schemaName}.{ch.tableName}
+                          {ch.columnName ? `.${ch.columnName}` : ''}
+                        </div>
+                        <div className="text-[11px] font-sans text-ink-muted tabular-nums mt-0.5">
+                          {formatDateTime(ch.detectedAt, locale)}
+                        </div>
+                      </TableCell>
+                      <TableCell className="text-xs text-ink-secondary capitalize whitespace-nowrap">
+                        {ch.changeType.replace(/_/g, ' ')}
+                      </TableCell>
+                      <TableCell mono className="text-xs text-ink-muted max-w-[220px] truncate">
+                        {ch.previousDefinition ?? '—'} → {ch.newDefinition ?? 'removed'}
+                      </TableCell>
+                      <TableCell className="whitespace-nowrap">
+                        <StatusLabel status={ch.severity} />
+                      </TableCell>
+                      <TableCell className="whitespace-nowrap">
+                        <StatusLabel status={ch.resolutionStatus} />
+                      </TableCell>
+                      <TableCell align="end" className="whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1.5">
+                          {ch.resolutionStatus !== 'approved' && (
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              disabled={busy}
+                              onClick={() => handleResolveChange(ch.id, 'approved')}
+                            >
+                              <Check className="w-3 h-3" />
+                              Approve
+                            </Button>
+                          )}
+                          {ch.resolutionStatus !== 'blocked' && (
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              disabled={busy}
+                              onClick={() => handleResolveChange(ch.id, 'blocked')}
+                            >
+                              <ShieldBan className="w-3 h-3 text-red-600 dark:text-red-400" />
+                              Block
+                            </Button>
+                          )}
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
+              </TableBody>
+            </Table>
+          )}
+        </TableContainer>
       )}
     </div>
   );

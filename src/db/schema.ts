@@ -16,13 +16,14 @@ export const tenants = pgTable('tenants', {
   id: serial('id').primaryKey(),
   code: text('code').notNull().unique(),
   name: text('name').notNull(),
-  industry: text('industry').notNull().default('Pharmaceutical'),
+  description: text('description').notNull().default(''),
+  industry: text('industry').notNull().default('Enterprise'),
   status: text('status').notNull().default('active'), // active | inactive | suspended
-  timezone: text('timezone').notNull().default('UTC'),
+  timezone: text('timezone').notNull().default('Asia/Tehran'),
   language: text('language').notNull().default('en'),
-  storageQuotaGb: integer('storage_quota_gb').notNull().default(500),
-  maxConcurrentPipelines: integer('max_concurrent_pipelines').notNull().default(10),
-  retentionDays: integer('retention_days').notNull().default(90),
+  storageQuotaGb: integer('storage_quota_gb').notNull().default(0),
+  maxConcurrentPipelines: integer('max_concurrent_pipelines').notNull().default(0),
+  retentionDays: integer('retention_days').notNull().default(0),
   environment: text('environment').notNull().default('production'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
@@ -31,7 +32,11 @@ export const tenants = pgTable('tenants', {
 export const users = pgTable('users', {
   id: serial('id').primaryKey(),
   uid: text('uid').notNull().unique(),
-  email: text('email').notNull(),
+  username: text('username').unique(),
+  authProvider: text('auth_provider').notNull().default('local'), // local | ldap
+  passwordHash: text('password_hash'),
+  ldapDn: text('ldap_dn'),
+  email: text('email').notNull().default(''),
   displayName: text('display_name').notNull().default(''),
   role: text('role').notNull().default('data_engineer'), // platform_admin | tenant_admin | data_engineer | operator | data_analyst | data_steward | auditor
   status: text('status').notNull().default('active'),
@@ -972,5 +977,41 @@ export const executionJobs = pgTable(
   ],
 );
 
+// 10. Reusable Persistent Tagging System
+export const tags = pgTable(
+  'tags',
+  {
+    id: serial('id').primaryKey(),
+    tenantId: integer('tenant_id').references(() => tenants.id, { onDelete: 'cascade' }),
+    name: text('name').notNull(),
+    slug: text('slug').notNull(),
+    color: text('color').notNull().default('violet'),
+    description: text('description'),
+    createdBy: text('created_by'),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex('tags_tenant_slug_uq').on(table.tenantId, table.slug),
+    index('tags_name_idx').on(table.name),
+  ],
+);
 
-
+export const entityTags = pgTable(
+  'entity_tags',
+  {
+    id: serial('id').primaryKey(),
+    tagId: integer('tag_id')
+      .notNull()
+      .references(() => tags.id, { onDelete: 'cascade' }),
+    entityType: text('entity_type').notNull(), // connection | pipeline | schedule | execution | tenant | infrastructure
+    entityId: integer('entity_id').notNull(),
+    tenantId: integer('tenant_id').references(() => tenants.id, { onDelete: 'cascade' }),
+    createdBy: text('created_by'),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex('entity_tags_uq').on(table.tagId, table.entityType, table.entityId),
+    index('entity_tags_lookup_idx').on(table.entityType, table.entityId),
+    index('entity_tags_tenant_idx').on(table.tenantId, table.entityType),
+  ],
+);

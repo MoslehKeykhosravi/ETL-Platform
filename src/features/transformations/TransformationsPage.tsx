@@ -1,8 +1,10 @@
 import { useState } from 'react';
-import { ArrowRight, Check } from 'lucide-react';
+import { ArrowRight, Check, Code2 } from 'lucide-react';
 import { useApp } from '../../shared/lib/app-context';
 import { Button } from '../../shared/ui/Button';
+import { SegmentedTabs } from '../../shared/ui/DataTable';
 import { Panel } from '../../shared/ui/Panel';
+import { SectionHero } from '../../shared/ui/SectionHero';
 
 const SAMPLE_SQL = `SELECT
   EmployeeID,
@@ -61,38 +63,30 @@ export function TransformationsPage() {
   };
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <h1 className="text-xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">
-            {t.nav.transformations}
-          </h1>
-          <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
-            Author SQL, Polars Python, and visual DAG definitions executed on isolated Data Plane workers.
-          </p>
-        </div>
-        <Button variant="primary" onClick={handleValidate}>
-          <Check className="w-4 h-4" />
-          Validate Definition
-        </Button>
-      </div>
+    <div className="space-y-5">
+      <SectionHero
+        eyebrow="TRANSFORMATIONS"
+        title={t.nav.transformations}
+        description="Author SQL, Polars Python, and visual DAG definitions executed on isolated Data Plane workers."
+        icon={Code2}
+        actions={
+          <Button size="sm" variant="primary" onClick={handleValidate}>
+            <Check className="w-3.5 h-3.5" />
+            Validate Definition
+          </Button>
+        }
+      />
 
-      <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg w-fit">
-        {(['sql', 'python', 'visual'] as const).map((tab) => (
-          <button
-            key={tab}
-            type="button"
-            onClick={() => setMode(tab)}
-            className={`px-3 py-1.5 text-xs font-medium rounded-md cursor-pointer ${
-              mode === tab
-                ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
-                : 'text-slate-600 dark:text-slate-400'
-            }`}
-          >
-            {tab === 'sql' ? 'SQL Editor' : tab === 'python' ? 'Python (Polars)' : 'Visual Designer'}
-          </button>
-        ))}
-      </div>
+      <SegmentedTabs
+        ariaLabel="Transformation authoring mode"
+        value={mode}
+        onChange={(tab) => setMode(tab)}
+        options={[
+          { id: 'sql', label: 'SQL Editor' },
+          { id: 'python', label: 'Python (Polars)' },
+          { id: 'visual', label: 'Visual Designer' },
+        ]}
+      />
 
       {mode === 'sql' && (
         <Panel title="Parameterized SQL Transformation" subtitle="Uses read-only watermark parameters :watermark_start and :watermark_end">

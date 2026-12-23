@@ -1,10 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
-  CheckCircle2,
   Play,
-  RotateCcw,
-  Search,
   ShieldAlert,
 } from 'lucide-react';
 import {
@@ -28,17 +25,33 @@ import {
   type ExpectedFieldRule,
 } from '../../server/domain/quarantine-logic';
 import { useApp } from '../../shared/lib/app-context';
+import { InlineEditActions } from '../../shared/ui/InlineEditActions';
 import { formatDateTime, formatNumber } from '../../shared/lib/format';
 import type { QuarantinedRecordDTO } from '../../shared/types/enterprise';
 import { Button } from '../../shared/ui/Button';
+import {
+  SegmentedTabs,
+  Table,
+  TableBody,
+  TableCell,
+  TableContainer,
+  TableHead,
+  TableHeaderCell,
+  TableIdCell,
+  TableRow,
+  TableToolbar,
+} from '../../shared/ui/DataTable';
 import { Drawer } from '../../shared/ui/Dialog';
-import { Field, inputClass } from '../../shared/ui/FormPrimitives';
+import { EmptyState, Field, inputClass } from '../../shared/ui/FormPrimitives';
+import { SectionHero } from '../../shared/ui/SectionHero';
 import { Panel, PanelHeader } from '../../shared/ui/Panel';
 import { StatusLabel } from '../../shared/ui/StatusLabel';
 
 export function QuarantinePage({ embedded = false }: { embedded?: boolean }) {
   const { isLiveMode, locale, notify } = useApp();
-  const [records, setRecords] = useState<QuarantinedRecordDTO[]>(DEMO_QUARANTINED_RECORDS);
+  const [records, setRecords] = useState<QuarantinedRecordDTO[]>(() =>
+    isLiveMode ? [] : DEMO_QUARANTINED_RECORDS,
+  );
   const [statusFilter, setStatusFilter] = useState('all');
   const [search, setSearch] = useState('');
   const [selected, setSelected] = useState<QuarantinedRecordDTO | null>(null);
@@ -247,43 +260,42 @@ export function QuarantinePage({ embedded = false }: { embedded?: boolean }) {
   return (
     <div className="space-y-6">
       {!embedded && (
-        <div>
-          <h1 className="text-xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">
-            Quarantined Records
-          </h1>
-          <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
-            Isolated invalid rows from partial executions. Correct fields without mutating original payloads and reprocess idempotently without re-extracting the full source.
-          </p>
-        </div>
+        <SectionHero
+          eyebrow="Data Quality"
+          title="Quarantined Records"
+          description="Isolated invalid rows from partial executions. Correct fields without mutating original payloads and reprocess idempotently without re-extracting the full source."
+          countLabel={`${openCount} open`}
+          icon={ShieldAlert}
+        />
       )}
 
       {/* KPI Strip */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
-          <p className="text-xs text-slate-500 dark:text-slate-400">Latest Run Extracted</p>
-          <p className="text-2xl font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-100 mt-1">
+        <div className="rounded-[var(--gradian-radius-card)] border border-line/85 bg-surface soft-surface-card p-5">
+          <p className="text-xs text-ink-muted">Latest Run Extracted</p>
+          <p className="text-2xl font-semibold font-mono tabular-nums text-ink mt-1">
             {formatNumber(DEMO_EXECUTION_SUMMARY.sourceRowsExtracted, locale)}
           </p>
           <p className="text-[11px] text-emerald-700 dark:text-emerald-400 mt-1 font-mono tabular-nums">
             {formatNumber(DEMO_EXECUTION_SUMMARY.rowsValidatedOk, locale)} valid loaded
           </p>
         </div>
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
-          <p className="text-xs text-slate-500 dark:text-slate-400">Open Quarantined</p>
+        <div className="rounded-[var(--gradian-radius-card)] border border-line/85 bg-surface soft-surface-card p-5">
+          <p className="text-xs text-ink-muted">Open Quarantined</p>
           <p className="text-2xl font-semibold font-mono tabular-nums text-red-700 dark:text-red-400 mt-1">
             {openCount}
           </p>
-          <p className="text-[11px] text-slate-400 mt-1">Requires review or correction</p>
+          <p className="text-[11px] text-ink-subtle mt-1">Requires review or correction</p>
         </div>
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
-          <p className="text-xs text-slate-500 dark:text-slate-400">Ready to Reprocess</p>
+        <div className="rounded-[var(--gradian-radius-card)] border border-line/85 bg-surface soft-surface-card p-5">
+          <p className="text-xs text-ink-muted">Ready to Reprocess</p>
           <p className="text-2xl font-semibold font-mono tabular-nums text-sky-700 dark:text-sky-400 mt-1">
             {readyCount}
           </p>
-          <p className="text-[11px] text-slate-400 mt-1">Validated corrections pending load</p>
+          <p className="text-[11px] text-ink-subtle mt-1">Validated corrections pending load</p>
         </div>
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
-          <p className="text-xs text-slate-500 dark:text-slate-400">Resolved &amp; Loaded</p>
+        <div className="rounded-[var(--gradian-radius-card)] border border-line/85 bg-surface soft-surface-card p-5">
+          <p className="text-xs text-ink-muted">Resolved &amp; Loaded</p>
           <p className="text-2xl font-semibold font-mono tabular-nums text-emerald-700 dark:text-emerald-400 mt-1">
             {resolvedCount}
           </p>
@@ -311,90 +323,80 @@ export function QuarantinePage({ embedded = false }: { embedded?: boolean }) {
         </div>
       </Panel>
 
-      {/* Filter Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg">
-          {['all', 'pending', 'investigating', 'corrected', 'ready_for_reprocessing', 'resolved'].map((st) => (
-            <button
-              key={st}
-              type="button"
-              onClick={() => setStatusFilter(st)}
-              className={`px-2.5 py-1.5 text-xs font-medium rounded-md cursor-pointer capitalize whitespace-nowrap ${
-                statusFilter === st
-                  ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
-                  : 'text-slate-600 dark:text-slate-400'
-              }`}
-            >
-              {st.replace(/_/g, ' ')}
-            </button>
-          ))}
-        </div>
-
-        <div className="relative w-full sm:w-64">
-          <Search className="w-3.5 h-3.5 text-slate-400 absolute start-3 top-1/2 -translate-y-1/2" />
-          <input
-            type="text"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search key, rule, error..."
-            className={`${inputClass} ps-8 text-xs`}
-          />
-        </div>
-      </div>
-
       {/* Records Table */}
-      <Panel>
-        <div className="overflow-x-auto">
-          <table className="w-full text-sm">
-            <thead>
-              <tr className="border-b border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
-                <th className="text-start font-medium px-5 py-3">Business Key</th>
-                <th className="text-start font-medium px-3 py-3">Pipeline / Source</th>
-                <th className="text-start font-medium px-3 py-3">Validation Failure</th>
-                <th className="text-start font-medium px-3 py-3">Status</th>
-                <th className="text-end font-medium px-5 py-3">Detected</th>
+      <TableContainer
+        toolbar={
+          <TableToolbar
+            className="!border-0 !rounded-none !shadow-none !bg-transparent !p-0"
+            searchValue={search}
+            onSearchChange={setSearch}
+            searchPlaceholder="Search key, rule, error..."
+            filters={
+              <SegmentedTabs
+                ariaLabel="Filter quarantined records by status"
+                value={statusFilter}
+                onChange={setStatusFilter}
+                options={['all', 'pending', 'investigating', 'corrected', 'ready_for_reprocessing', 'resolved'].map((st) => ({
+                  id: st,
+                  label: st.replace(/_/g, ' '),
+                }))}
+              />
+            }
+          />
+        }
+      >
+        {filtered.length === 0 ? (
+          <EmptyState
+            title="No quarantined records match"
+            description="No isolated records matched the active status filter or search query."
+            icon={ShieldAlert}
+          />
+        ) : (
+          <Table>
+            <TableHead>
+              <tr>
+                <TableHeaderCell className="w-[76px]">ID</TableHeaderCell>
+                <TableHeaderCell>Business Key</TableHeaderCell>
+                <TableHeaderCell>Pipeline / Source</TableHeaderCell>
+                <TableHeaderCell>Validation Failure</TableHeaderCell>
+                <TableHeaderCell>Status</TableHeaderCell>
+                <TableHeaderCell align="end">Detected</TableHeaderCell>
               </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
-              {filtered.length === 0 ? (
-                <tr>
-                  <td colSpan={5} className="px-5 py-10 text-center text-xs text-slate-500">
-                    No quarantined records match the active filter.
-                  </td>
-                </tr>
-              ) : (
-                filtered.map((rec) => (
-                  <tr
-                    key={rec.id}
-                    onClick={() => void openRecord(rec)}
-                    className="hover:bg-slate-50 dark:hover:bg-slate-800/40 cursor-pointer"
-                  >
-                    <td className="px-5 py-3.5 font-mono text-xs font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
-                      {rec.businessKey}
-                    </td>
-                    <td className="px-3 py-3.5 text-xs">
-                      <p className="font-medium text-slate-800 dark:text-slate-200">
-                        {rec.pipelineName ?? rec.pipelineCode ?? `Pipeline #${rec.pipelineId}`}
-                      </p>
-                      <p className="font-mono text-[11px] text-slate-500">{rec.sourceTable}</p>
-                    </td>
-                    <td className="px-3 py-3.5 text-xs">
-                      <p className="font-mono text-red-700 dark:text-red-400 font-medium">{rec.errorCode}</p>
-                      <p className="text-slate-600 dark:text-slate-400 line-clamp-1">{rec.errorMessage}</p>
-                    </td>
-                    <td className="px-3 py-3.5">
-                      <StatusLabel status={rec.status} />
-                    </td>
-                    <td className="px-5 py-3.5 text-end font-mono text-[11px] text-slate-500 whitespace-nowrap">
-                      {formatDateTime(rec.detectedAt, locale)}
-                    </td>
-                  </tr>
-                ))
-              )}
-            </tbody>
-          </table>
-        </div>
-      </Panel>
+            </TableHead>
+            <TableBody>
+              {filtered.map((rec) => (
+                <TableRow
+                  key={rec.id}
+                  interactive
+                  selected={selected?.id === rec.id}
+                  onClick={() => void openRecord(rec)}
+                >
+                  <TableIdCell id={rec.id} />
+                  <TableCell mono className="font-medium text-ink whitespace-nowrap">
+                    {rec.businessKey}
+                  </TableCell>
+                  <TableCell className="max-w-[240px]">
+                    <p className="font-medium text-ink truncate">
+                      {rec.pipelineName ?? rec.pipelineCode ?? `Pipeline #${rec.pipelineId}`}
+                    </p>
+                    <p className="font-mono text-[11px] text-ink-muted truncate">{rec.sourceTable}</p>
+                  </TableCell>
+                  <TableCell className="max-w-[280px]">
+                    <p className="font-mono text-xs text-red-700 dark:text-red-400 font-medium truncate">{rec.errorCode}</p>
+                    <p className="text-xs text-ink-muted line-clamp-1">{rec.errorMessage}</p>
+                  </TableCell>
+                  <TableCell className="whitespace-nowrap">
+                    <StatusLabel status={rec.status} />
+                  </TableCell>
+                  <TableCell align="end" mono className="text-ink-muted whitespace-nowrap">
+                    {formatDateTime(rec.detectedAt, locale)}
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        )}
+      </TableContainer>
 
       {/* Interactive Correction & Reprocessing Drawer */}
       <Drawer
@@ -422,23 +424,24 @@ export function QuarantinePage({ embedded = false }: { embedded?: boolean }) {
 
             {/* Interactive Field Editor */}
             <div className="space-y-3">
-              <div className="flex items-center justify-between">
-                <h3 className="font-semibold text-slate-900 dark:text-slate-100">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-[length:var(--gradian-fs-card-title)] font-semibold text-ink">
                   Interactive Field Correction
                 </h3>
-                <button
-                  type="button"
-                  onClick={() => {
+                <InlineEditActions
+                  onSave={() => void handleSaveCorrection()}
+                  onCancel={() => {
                     const reset: Record<string, string> = {};
                     for (const [k, v] of Object.entries(selected.originalPayload)) {
                       reset[k] = v == null ? '' : String(v);
                     }
                     setDraftPayload(reset);
+                    setCorrectionNote('');
                   }}
-                  className="inline-flex items-center gap-1 text-[11px] text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 cursor-pointer"
-                >
-                  <RotateCcw className="w-3 h-3" /> Reset to original
-                </button>
+                  saving={busy}
+                  saveLabel="Save correction"
+                  cancelLabel="Discard changes"
+                />
               </div>
 
               {Object.keys(selected.originalPayload).map((col) => {
@@ -492,17 +495,16 @@ export function QuarantinePage({ embedded = false }: { embedded?: boolean }) {
                 />
               </Field>
 
-              <div className="flex flex-wrap items-center gap-2 pt-1">
-                <Button size="sm" variant="secondary" disabled={busy} onClick={() => void handleSaveCorrection()}>
-                  <CheckCircle2 className="w-3.5 h-3.5" />
-                  Save Correction
-                </Button>
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                 <Button size="sm" variant="primary" disabled={busy} onClick={() => void handleReprocess()}>
-                  <Play className="w-3.5 h-3.5" />
+                  <Play className="w-3.5 h-3.5" strokeWidth={1.65} />
                   Validate &amp; Reprocess Record
                 </Button>
+                <span className="text-[length:var(--gradian-fs-meta)] text-ink-subtle">
+                  Use check / X above to save or discard inline field edits.
+                </span>
               </div>
-              <p className="text-[11px] text-slate-500">
+              <p className="text-[length:var(--gradian-fs-meta)] text-ink-muted">
                 Reprocessing executes an idempotent targeted upsert for this single business key without rerunning full source extraction.
               </p>
             </div>

@@ -52,12 +52,18 @@ async function authorize(req: AuthRequest, res: Response, action: PermissionActi
     sendError(res, 401, 'Unauthorized: Missing authentication context.');
     return null;
   }
-  const email = req.user.email ?? 'unknown@user';
+  const email = req.user.email ?? '';
   const user = await upsertUserFromToken({
     uid: req.user.uid,
+    username: req.user.username,
+    authProvider: req.user.authProvider,
     email,
-    displayName: email.split('@')[0] ?? 'Operator',
+    displayName: req.user.name || req.user.username || 'Operator',
   });
+  if (user.status && user.status !== 'active') {
+    sendError(res, 403, 'Forbidden: Your account has been disabled. Contact an administrator.');
+    return null;
+  }
   const role = user.role as UserRole;
   if (!hasPermission(role, action)) {
     sendError(res, 403, `Role "${role}" does not have permission for "${action}".`);

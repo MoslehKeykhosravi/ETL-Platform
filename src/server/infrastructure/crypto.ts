@@ -16,11 +16,23 @@ function resolveCurrentKeyVersion(): number {
   return Number.isInteger(parsed) && parsed > 0 ? parsed : 1;
 }
 
+export class SecretConfigurationError extends Error {
+  readonly code = 'SECRET_ENCRYPTION_KEY_MISSING';
+  constructor(message: string) {
+    super(message);
+    this.name = 'SecretConfigurationError';
+  }
+}
+
+export function isSecretEncryptionConfigured(): boolean {
+  return Boolean(process.env['SECRET_ENCRYPTION_KEY']?.trim());
+}
+
 function resolveEncryptionKey(version?: number): { key: Buffer; version: number } {
   const configured = process.env['SECRET_ENCRYPTION_KEY']?.trim();
   if (!configured) {
-    throw new Error(
-      'SECRET_ENCRYPTION_KEY is not configured. Refusing to encrypt or decrypt secrets with an ephemeral key.',
+    throw new SecretConfigurationError(
+      'SECRET_ENCRYPTION_KEY is not configured. Set SECRET_ENCRYPTION_KEY in the server environment to store or use encrypted passwords.',
     );
   }
   const currentVersion = resolveCurrentKeyVersion();

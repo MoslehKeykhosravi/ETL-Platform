@@ -5,6 +5,7 @@ import { requireAuth, type AuthRequest } from '../../middleware/auth.ts';
 import { isPostgresConfigured } from '../../db/index.ts';
 import {
   backfillPipelineSchema,
+  connectionPreviewSchema,
   createAlertChannelSchema,
   createCdcStreamSchema,
   createConnectionSchema,
@@ -13,14 +14,30 @@ import {
   createPromotionRequestSchema,
   createQualityRuleSchema,
   createTenantSchema,
+  createUserSchema,
+  loginSchema,
   parseLineageSchema,
+  resetUserPasswordSchema,
   reviewPromotionSchema,
   rollbackPipelineVersionSchema,
   runSchemaDriftPollSchema,
   saveGitConfigSchema,
+  setupAdminSchema,
   updateDriftResolutionSchema,
+  updateTenantSchema,
+  updateUserSchema,
+  updateUserTenantsSchema,
   workerHeartbeatSchema,
 } from '../../shared/lib/validation.ts';
+import { hashPassword } from '../auth/password.ts';
+import { issueSessionToken, revokeSessionToken } from '../auth/session.ts';
+import {
+  authenticateWithProvider,
+  getConfiguredAdminUsername,
+  isAdminEnvPasswordConfigured,
+  isLdapConfigured,
+  listAuthProviderConfigs,
+} from '../auth/providers.ts';
 import {
   reconcileAirflowDags,
   validateAlertTarget,
@@ -50,6 +67,7 @@ import {
   type PermissionAction,
 } from '../domain/etl-logic.ts';
 import {
+  claimFirstRunAdmin,
   createAlertChannel,
   createCdcStream,
   createConnection,
@@ -59,18 +77,29 @@ import {
   createQualityRule,
   createQueuedExecution,
   createTenant,
+  createUserRecord,
   deleteAlertChannel,
   deleteCdcStream,
   deleteConnection,
   deleteDataContract,
+  deleteTenantControlled,
+  ensureEnvAdminRecord,
+  findUserByUsername,
   getAirflowSyncState,
   getAlertChannelForDispatch,
   getConnectionById,
+  getConnectionSecretForWorker,
   getDashboardSummaryCounts,
+  getDashboardTrends,
   getDriftPollState,
   getGitConfig,
   getGitTokenForSync,
+  getPipelineById,
   getSettings,
+  getTenantById,
+  getUserById,
+  getUserTenantMemberships,
+  hasLocalAdminPasswordHash,
   listAlertChannels,
   listAuditLogs,
   listCdcStreams,
@@ -93,6 +122,8 @@ import {
   recordConnectionTest,
   recordSchemaDriftEvents,
   recordWorkerHeartbeat,
+  removeUserTenantAssignment,
+  replaceUserTenantAssignments,
   resolveSchemaChange,
   rollbackPipelineVersion,
   saveAirflowSyncState,
@@ -103,15 +134,25 @@ import {
   updateDataContractEvaluation,
   updateGitSyncStatus,
   updatePromotionRequest,
+  updateTenant,
+  updateUserPasswordHash,
+  updateUserRecord,
   updateUserRole,
   upsertSetting,
   upsertUserFromToken,
   writeAuditLog,
 } from '../repositories/platform-repo.ts';
 import { probeTcpConnection } from '../infrastructure/connectivity.ts';
+import { SecretConfigurationError, isSecretEncryptionConfigured } from '../infrastructure/crypto.ts';
 import {
+  discoverColumnsFromWorker,
+  discoverDatabasesFromWorker,
+  discoverObjectsFromWorker,
+  discoverProcedureParametersFromWorker,
   getWorkerIntegrationStatus,
+  previewDataFromWorker,
   submitExecutionToWorker,
+  validateCustomSqlReadOnly,
 } from '../infrastructure/worker-client.ts';
 import {
   fetchAirflowDags,
@@ -125,12 +166,21 @@ import { dispatchAlertNotification } from '../infrastructure/alert-dispatcher.ts
 import { logStructured } from '../infrastructure/logger.ts';
 import { enterpriseRouter } from './enterprise-router.ts';
 import { phase11Router } from './phase11-router.ts';
-import { getConnectionDependencies } from '../repositories/enterprise-repo.ts';
+import { tagsAndNotificationsRouter } from './tags-router.ts';
+import { getConnectionDependencies, getPipelineGraph } from '../repositories/enterprise-repo.ts';
+import { getSourceComponentByConnectionType } from '../domain/component-registry.ts';
+import {
+  compileExecutionPlan,
+  validateStoredProcedureValueByType,
+  type PipelineEdgeDef,
+  type PipelineNodeDef,
+} from '../domain/dag-engine.ts';
 import {
   canAccessTenant,
   resolveTenantScopeForUser,
   type TenantScopeFilter,
 } from '../middleware/tenant-scope.ts';
+import { aiRouter } from './ai-router.ts';
 import type { ServiceHealthItem, UserRole } from '../../shared/types/platform.ts';
 
 export const v1Router = Router();
@@ -154,6 +204,16 @@ function buildInfrastructureStatus(): ServiceHealthItem[] {
         ? 'Cloud SQL for PostgreSQL credentials configured.'
         : 'SQL_HOST / SQL_USER / SQL_PASSWORD / SQL_DB_NAME missing.',
       configuredVia: 'SQL_HOST, SQL_USER, SQL_PASSWORD, SQL_DB_NAME',
+    },
+    {
+      id: 'secret-vault',
+      name: 'Secret Encryption Key',
+      plane: 'Control Plane',
+      status: isSecretEncryptionConfigured() ? 'connected' : 'not_configured',
+      detail: isSecretEncryptionConfigured()
+        ? 'AES-256-GCM encryption key configured for connection credentials.'
+        : 'SECRET_ENCRYPTION_KEY is unset. Saving connection passwords requires this environment variable.',
+      configuredVia: 'SECRET_ENCRYPTION_KEY',
     },
     getWorkerIntegrationStatus(),
     getClickHouseIntegrationStatus(),
@@ -183,11 +243,13 @@ function parseOptionalId(value: unknown): number | undefined {
 }
 
 async function resolveActor(req: AuthRequest) {
-  const email = req.user!.email ?? 'unknown@user';
+  const email = req.user!.email ?? '';
   const user = await upsertUserFromToken({
     uid: req.user!.uid,
+    username: req.user!.username,
+    authProvider: req.user!.authProvider,
     email,
-    displayName: typeof req.user!.name === 'string' ? req.user!.name : undefined,
+    displayName: typeof req.user!.name === 'string' ? req.user!.name : req.user!.username,
   });
   const role = user.role as UserRole;
   const tenantScope: TenantScopeFilter = await resolveTenantScopeForUser(user.id, role);
@@ -204,6 +266,10 @@ async function checkPermissionOrDeny(
   tenantScope: TenantScopeFilter;
 } | null> {
   const actor = await resolveActor(req);
+  if (actor.user.status && actor.user.status !== 'active') {
+    sendError(res, 403, 'Forbidden: Your account has been disabled. Contact an administrator.');
+    return null;
+  }
   if (!hasPermission(actor.role, action)) {
     sendError(res, 403, `Forbidden: Role "${actor.role}" lacks "${action}" permission.`);
     return null;
@@ -236,7 +302,228 @@ function matchesWorkerBearerToken(authHeader: string | undefined): boolean {
   return crypto.timingSafeEqual(presented, expected);
 }
 
-// Worker heartbeat endpoint accepts constant-time ETL_WORKER_API_TOKEN or authenticated Firebase user.
+// Lightweight brute-force throttle for login endpoint (in-memory per username+IP).
+const loginAttempts = new Map<string, { count: number; resetAt: number }>();
+const LOGIN_WINDOW_MS = 10 * 60 * 1000;
+const LOGIN_MAX_ATTEMPTS = 10;
+
+function checkLoginRateLimit(key: string): boolean {
+  const now = Date.now();
+  const entry = loginAttempts.get(key);
+  if (!entry || entry.resetAt <= now) {
+    loginAttempts.set(key, { count: 1, resetAt: now + LOGIN_WINDOW_MS });
+    return true;
+  }
+  if (entry.count >= LOGIN_MAX_ATTEMPTS) return false;
+  entry.count += 1;
+  return true;
+}
+
+function clearLoginRateLimit(key: string) {
+  loginAttempts.delete(key);
+}
+
+// Public auth discovery status (never exposes secrets or hashes).
+v1Router.get('/auth/status', async (_req, res) => {
+  try {
+    const adminUsername = getConfiguredAdminUsername();
+    const envOverrideActive = isAdminEnvPasswordConfigured();
+    const postgresReady = isPostgresConfigured();
+    let dbAdminExists = false;
+    if (postgresReady) {
+      dbAdminExists = await hasLocalAdminPasswordHash().catch(() => false);
+    }
+    const adminConfigured = envOverrideActive || dbAdminExists;
+    res.json({
+      adminUsername,
+      adminConfigured,
+      adminSetupRequired: postgresReady && !adminConfigured,
+      envOverrideActive,
+      postgresConfigured: postgresReady,
+      ldapConfigured: isLdapConfigured(),
+      providers: listAuthProviderConfigs(),
+    });
+  } catch (error) {
+    sendError(res, 500, error instanceof Error ? error.message : 'Unable to determine authentication status.');
+  }
+});
+
+// One-time first-run administrator setup (locked once claimed or when ADMIN_PASSWORD env var is set).
+v1Router.post('/auth/setup-admin', async (req, res) => {
+  try {
+    if (!isPostgresConfigured()) {
+      sendError(res, 503, 'PostgreSQL is not configured yet. Configure database credentials before setting up admin.');
+      return;
+    }
+    if (isAdminEnvPasswordConfigured()) {
+      sendError(
+        res,
+        409,
+        'Initial setup is locked because ADMIN_PASSWORD is already configured on the server.',
+      );
+      return;
+    }
+    const parsed = setupAdminSchema.safeParse(req.body);
+    if (!parsed.success) {
+      sendError(res, 400, parsed.error.issues[0]?.message ?? 'Invalid administrator setup payload.');
+      return;
+    }
+
+    const passwordHash = await hashPassword(parsed.data.password);
+    const created = await claimFirstRunAdmin({
+      username: parsed.data.username,
+      displayName: parsed.data.displayName,
+      passwordHash,
+    });
+    if (!created) {
+      sendError(
+        res,
+        409,
+        'Administrator account has already been initialized. Sign in with your credentials.',
+      );
+      return;
+    }
+
+    const memberships = await getUserTenantMemberships(created.id);
+    const session = issueSessionToken(
+      {
+        uid: created.uid,
+        username: created.username,
+        email: created.email,
+        displayName: created.displayName,
+        authProvider: 'local',
+      },
+      false,
+    );
+
+    await writeAuditLog({
+      actorEmail: created.username,
+      action: 'AUTH_ADMIN_INITIALIZED',
+      resourceType: 'user',
+      resourceId: String(created.id),
+      summary: `Initial administrator "${created.username}" configured.`,
+    });
+
+    res.status(201).json({
+      token: session.token,
+      expiresAt: session.expiresAt,
+      user: {
+        ...created,
+        lastLoginAt: created.lastLoginAt ? created.lastLoginAt.toISOString() : null,
+        createdAt: created.createdAt.toISOString(),
+        memberships,
+      },
+      isPlatformAdmin: true,
+      memberships,
+    });
+  } catch (error) {
+    sendError(res, 500, error instanceof Error ? error.message : 'Failed to initialize administrator account.');
+  }
+});
+
+// Public username/password login (local PostgreSQL/env override + future LDAP/AD provider boundary).
+v1Router.post('/auth/login', async (req, res) => {
+  try {
+    const parsed = loginSchema.safeParse(req.body);
+    if (!parsed.success) {
+      sendError(res, 400, parsed.error.issues[0]?.message ?? 'Invalid login credentials.');
+      return;
+    }
+
+    const normalizedUsername = parsed.data.username.trim().toLowerCase();
+    const rateKey = `${req.ip ?? 'unknown'}:${normalizedUsername}`;
+    if (!checkLoginRateLimit(rateKey)) {
+      sendError(res, 429, 'Too many failed sign-in attempts. Wait a few minutes and try again.');
+      return;
+    }
+
+    if (!isPostgresConfigured() && parsed.data.provider === 'local') {
+      sendError(res, 503, 'PostgreSQL is not configured yet.');
+      return;
+    }
+
+    const authResult = await authenticateWithProvider(
+      parsed.data.provider,
+      normalizedUsername,
+      parsed.data.password,
+      {
+        findLocalUserByUsername: findUserByUsername,
+      },
+    );
+
+    if (!authResult.ok) {
+      sendError(res, authResult.status, authResult.error);
+      return;
+    }
+
+    clearLoginRateLimit(rateKey);
+
+    const dbUser =
+      authResult.source === 'env_admin'
+        ? await ensureEnvAdminRecord({
+            username: authResult.username,
+            displayName: authResult.displayName,
+          })
+        : await findUserByUsername(authResult.username).then((row) =>
+            row
+              ? upsertUserFromToken({
+                  uid: row.uid,
+                  username: row.username ?? authResult.username,
+                  authProvider: authResult.provider,
+                  email: row.email ?? '',
+                  displayName: row.displayName || authResult.displayName,
+                })
+              : null,
+          );
+
+    if (!dbUser) {
+      sendError(res, 401, 'Invalid username or password.');
+      return;
+    }
+    if (dbUser.status && dbUser.status !== 'active') {
+      sendError(res, 403, 'This account has been disabled. Contact your administrator.');
+      return;
+    }
+
+    const memberships = await getUserTenantMemberships(dbUser.id);
+    const isPlatformAdmin = dbUser.role === 'platform_admin';
+    const session = issueSessionToken(
+      {
+        uid: dbUser.uid,
+        username: dbUser.username,
+        email: dbUser.email,
+        displayName: dbUser.displayName,
+        authProvider: dbUser.authProvider,
+      },
+      parsed.data.rememberMe,
+    );
+
+    await writeAuditLog({
+      actorEmail: dbUser.username,
+      action: 'AUTH_LOGIN',
+      resourceType: 'user',
+      resourceId: String(dbUser.id),
+      summary: `User "${dbUser.username}" signed in via ${authResult.provider}.`,
+    });
+
+    res.json({
+      token: session.token,
+      expiresAt: session.expiresAt,
+      user: {
+        ...dbUser,
+        lastLoginAt: dbUser.lastLoginAt ? dbUser.lastLoginAt.toISOString() : null,
+        createdAt: dbUser.createdAt.toISOString(),
+        memberships,
+      },
+      isPlatformAdmin,
+      memberships,
+    });
+  } catch (error) {
+    sendError(res, 500, error instanceof Error ? error.message : 'Unable to sign in. Please try again.');
+  }
+});
+
+// Worker heartbeat endpoint accepts constant-time ETL_WORKER_API_TOKEN or authenticated operator session.
 v1Router.post(
   '/workers/heartbeat',
   (req: AuthRequest, res, next) => {
@@ -270,19 +557,78 @@ v1Router.post(
 v1Router.use(requireAuth);
 v1Router.use('/', enterpriseRouter);
 v1Router.use('/', phase11Router);
+v1Router.use('/', tagsAndNotificationsRouter);
+v1Router.use('/', aiRouter);
 
 v1Router.get('/me', async (req: AuthRequest, res) => {
   try {
-    const { user } = await resolveActor(req);
-    res.json({ user });
+    const actor = await resolveActor(req);
+    if (actor.user.status && actor.user.status !== 'active') {
+      sendError(res, 403, 'Forbidden: Your account has been disabled. Contact an administrator.');
+      return;
+    }
+    const memberships = await getUserTenantMemberships(actor.user.id);
+    const isPlatformAdmin = actor.role === 'platform_admin';
+    res.json({
+      user: {
+        ...actor.user,
+        lastLoginAt: actor.user.lastLoginAt ? actor.user.lastLoginAt.toISOString() : null,
+        createdAt: actor.user.createdAt.toISOString(),
+        memberships,
+      },
+      isPlatformAdmin,
+      memberships,
+    });
   } catch (error) {
     sendError(res, 500, error instanceof Error ? error.message : 'Failed to load profile.');
   }
 });
 
-v1Router.get('/dashboard/summary', async (_req: AuthRequest, res) => {
+v1Router.post('/auth/logout', async (req: AuthRequest, res) => {
   try {
-    const summary = await getDashboardSummaryCounts();
+    revokeSessionToken(req.user?.jti, req.user?.exp);
+    const actor = await resolveActor(req).catch(() => null);
+    if (actor) {
+      await writeAuditLog({
+        actorEmail: actor.user.username || actor.user.email,
+        action: 'AUTH_LOGOUT',
+        resourceType: 'user',
+        resourceId: String(actor.user.id),
+        summary: `User "${actor.user.username}" signed out.`,
+      }).catch(() => undefined);
+    }
+    res.json({ ok: true });
+  } catch (error) {
+    sendError(res, 500, error instanceof Error ? error.message : 'Logout audit failed.');
+  }
+});
+
+v1Router.get('/dashboard/summary', async (req: AuthRequest, res) => {
+  try {
+    const actor = await checkPermissionOrDeny(req, res, 'workspace:read');
+    if (!actor) return;
+    const tenantId = parseOptionalId(req.query.tenantId);
+    const pipelineId = parseOptionalId(req.query.pipelineId);
+    if (tenantId !== undefined && !canAccessTenant(actor.tenantScope, tenantId)) {
+      denyTenant(res);
+      return;
+    }
+    if (pipelineId !== undefined) {
+      const pipe = await getPipelineById(pipelineId);
+      if (!pipe) {
+        sendError(res, 404, 'Pipeline not found.');
+        return;
+      }
+      if (!canAccessTenant(actor.tenantScope, pipe.tenantId)) {
+        denyTenant(res);
+        return;
+      }
+    }
+    const summary = await getDashboardSummaryCounts({
+      tenantId,
+      pipelineId,
+      scope: actor.tenantScope,
+    });
     res.json({
       mode: 'live',
       ...summary,
@@ -293,13 +639,73 @@ v1Router.get('/dashboard/summary', async (_req: AuthRequest, res) => {
   }
 });
 
-// Tenants
-v1Router.get('/tenants', async (_req: AuthRequest, res) => {
+v1Router.get('/dashboard/trends', async (req: AuthRequest, res) => {
   try {
-    const rows = await listTenants();
+    const actor = await checkPermissionOrDeny(req, res, 'workspace:read');
+    if (!actor) return;
+    const tenantId = parseOptionalId(req.query.tenantId);
+    const pipelineId = parseOptionalId(req.query.pipelineId);
+    const days = parseOptionalId(req.query.days) ?? 14;
+    if (tenantId !== undefined && !canAccessTenant(actor.tenantScope, tenantId)) {
+      denyTenant(res);
+      return;
+    }
+    if (pipelineId !== undefined) {
+      const pipe = await getPipelineById(pipelineId);
+      if (!pipe) {
+        sendError(res, 404, 'Pipeline not found.');
+        return;
+      }
+      if (!canAccessTenant(actor.tenantScope, pipe.tenantId)) {
+        denyTenant(res);
+        return;
+      }
+    }
+    const trends = await getDashboardTrends({
+      tenantId,
+      pipelineId,
+      scope: actor.tenantScope,
+      days: Math.min(Math.max(days, 1), 90),
+    });
+    res.json({ trends });
+  } catch (error) {
+    sendError(res, 500, error instanceof Error ? error.message : 'Failed to load dashboard trends.');
+  }
+});
+
+// Tenants (scoped to assigned tenants for non-admins; full CRUD for platform_admin)
+v1Router.get('/tenants', async (req: AuthRequest, res) => {
+  try {
+    const actor = await checkPermissionOrDeny(req, res, 'workspace:read');
+    if (!actor) return;
+    const rows = await listTenants(actor.tenantScope);
     res.json({ tenants: rows });
   } catch (error) {
     sendError(res, 500, error instanceof Error ? error.message : 'Failed to list tenants.');
+  }
+});
+
+v1Router.get('/tenants/:id', async (req: AuthRequest, res) => {
+  try {
+    const actor = await checkPermissionOrDeny(req, res, 'workspace:read');
+    if (!actor) return;
+    const id = parseOptionalId(req.params.id);
+    if (!id) {
+      sendError(res, 400, 'Invalid tenant id.');
+      return;
+    }
+    if (!canAccessTenant(actor.tenantScope, id)) {
+      denyTenant(res);
+      return;
+    }
+    const tenant = await getTenantById(id);
+    if (!tenant) {
+      sendError(res, 404, 'Tenant not found.');
+      return;
+    }
+    res.json({ tenant });
+  } catch (error) {
+    sendError(res, 500, error instanceof Error ? error.message : 'Failed to load tenant.');
   }
 });
 
@@ -315,11 +721,11 @@ v1Router.post('/tenants', async (req: AuthRequest, res) => {
     const created = await createTenant(parsed.data);
     await writeAuditLog({
       tenantId: created.id,
-      actorEmail: actor.user.email,
+      actorEmail: actor.user.username || actor.user.email,
       action: 'TENANT_CREATED',
       resourceType: 'tenant',
-      resourceId: created.code,
-      summary: `Created tenant ${created.name} (${created.code}).`,
+      resourceId: String(created.id),
+      summary: `Created tenant ${created.name} (#${created.id}, ${created.code}).`,
     });
     logStructured({
       tenantId: created.id,
@@ -327,11 +733,40 @@ v1Router.post('/tenants', async (req: AuthRequest, res) => {
       moduleName: 'tenant-management',
       logLevel: 'INFO',
       eventCode: 'TENANT_CREATED',
-      message: `Tenant ${created.code} created.`,
+      message: `Tenant #${created.id} (${created.code}) created with timezone ${created.timezone}.`,
     });
     res.status(201).json({ tenant: created });
   } catch (error) {
     sendError(res, 500, error instanceof Error ? error.message : 'Failed to create tenant.');
+  }
+});
+
+v1Router.patch('/tenants/:id', async (req: AuthRequest, res) => {
+  try {
+    const actor = await checkPermissionOrDeny(req, res, 'tenant:manage');
+    if (!actor) return;
+    const id = parseOptionalId(req.params.id);
+    const parsed = updateTenantSchema.safeParse(req.body);
+    if (!id || !parsed.success) {
+      sendError(res, 400, parsed.success ? 'Invalid tenant id.' : (parsed.error.issues[0]?.message ?? 'Invalid tenant payload.'));
+      return;
+    }
+    const updated = await updateTenant(id, parsed.data);
+    if (!updated) {
+      sendError(res, 404, 'Tenant not found.');
+      return;
+    }
+    await writeAuditLog({
+      tenantId: updated.id,
+      actorEmail: actor.user.username || actor.user.email,
+      action: 'TENANT_UPDATED',
+      resourceType: 'tenant',
+      resourceId: String(updated.id),
+      summary: `Updated tenant ${updated.name} (#${updated.id}, ${updated.code}).`,
+    });
+    res.json({ tenant: updated });
+  } catch (error) {
+    sendError(res, 500, error instanceof Error ? error.message : 'Failed to update tenant.');
   }
 });
 
@@ -353,11 +788,11 @@ v1Router.patch('/tenants/:id/status', async (req: AuthRequest, res) => {
     }
     await writeAuditLog({
       tenantId: updated.id,
-      actorEmail: actor.user.email,
+      actorEmail: actor.user.username || actor.user.email,
       action: 'TENANT_STATUS_UPDATED',
       resourceType: 'tenant',
-      resourceId: updated.code,
-      summary: `Set tenant ${updated.code} status to ${parsed.data.status}.`,
+      resourceId: String(updated.id),
+      summary: `Set tenant #${updated.id} (${updated.code}) status to ${parsed.data.status}.`,
     });
     res.json({ tenant: updated });
   } catch (error) {
@@ -365,13 +800,254 @@ v1Router.patch('/tenants/:id/status', async (req: AuthRequest, res) => {
   }
 });
 
-// Users & Roles
-v1Router.get('/users', async (_req: AuthRequest, res) => {
+v1Router.delete('/tenants/:id', async (req: AuthRequest, res) => {
   try {
-    const rows = await listUsers();
+    const actor = await checkPermissionOrDeny(req, res, 'tenant:manage');
+    if (!actor) return;
+    const id = parseOptionalId(req.params.id);
+    if (!id) {
+      sendError(res, 400, 'Invalid tenant id.');
+      return;
+    }
+    const existing = await getTenantById(id);
+    if (!existing) {
+      sendError(res, 404, 'Tenant not found.');
+      return;
+    }
+    const permanent = req.query.permanent === 'true';
+    const confirmCode = typeof req.query.confirm === 'string' ? req.query.confirm.trim().toUpperCase() : '';
+    if (permanent && confirmCode !== existing.code.toUpperCase()) {
+      sendError(
+        res,
+        400,
+        `Permanent deletion requires confirm=${existing.code}. Leave permanent=false to deactivate safely.`,
+      );
+      return;
+    }
+    const result = await deleteTenantControlled(id, permanent);
+    if (!result) {
+      sendError(res, 404, 'Tenant not found.');
+      return;
+    }
+    await writeAuditLog({
+      tenantId: permanent ? null : id,
+      actorEmail: actor.user.username || actor.user.email,
+      action: permanent ? 'TENANT_PERMANENTLY_DELETED' : 'TENANT_DEACTIVATED',
+      resourceType: 'tenant',
+      resourceId: String(existing.id),
+      summary: permanent
+        ? `Permanently deleted tenant ${existing.name} (#${existing.id}, ${existing.code}) along with dependent records.`
+        : `Soft-deactivated tenant ${existing.name} (#${existing.id}, ${existing.code}).`,
+    });
+    res.json(result);
+  } catch (error) {
+    sendError(res, 500, error instanceof Error ? error.message : 'Failed to delete tenant.');
+  }
+});
+
+// Users & Roles (admin-protected; tenant_admin strictly scoped to own tenants)
+v1Router.get('/users', async (req: AuthRequest, res) => {
+  try {
+    const actor = await checkPermissionOrDeny(req, res, 'user:manage');
+    if (!actor) return;
+    const rows = await listUsers(actor.tenantScope);
     res.json({ users: rows });
   } catch (error) {
     sendError(res, 500, error instanceof Error ? error.message : 'Failed to list users.');
+  }
+});
+
+v1Router.post('/users', async (req: AuthRequest, res) => {
+  try {
+    const actor = await checkPermissionOrDeny(req, res, 'user:manage');
+    if (!actor) return;
+    const parsed = createUserSchema.safeParse(req.body);
+    if (!parsed.success) {
+      sendError(res, 400, parsed.error.issues[0]?.message ?? 'Invalid user payload.');
+      return;
+    }
+    // Only platform_admin may assign platform_admin role or assign arbitrary tenants.
+    const isPlatformAdmin = actor.role === 'platform_admin';
+    if (!isPlatformAdmin && parsed.data.role === 'platform_admin') {
+      sendError(res, 403, 'Only an administrator can grant the platform_admin role.');
+      return;
+    }
+    for (const assign of parsed.data.tenantAssignments) {
+      if (!canAccessTenant(actor.tenantScope, assign.tenantId)) {
+        denyTenant(res);
+        return;
+      }
+    }
+
+    const normalizedUsername = parsed.data.username.trim().toLowerCase();
+    const existingByUsername = await findUserByUsername(normalizedUsername);
+    if (existingByUsername) {
+      sendError(res, 409, `Username "${normalizedUsername}" is already in use.`);
+      return;
+    }
+
+    const authProvider = parsed.data.authProvider;
+    const uid = `${authProvider}:${normalizedUsername}`;
+    let passwordHash: string | null = null;
+    let authProvisioned = false;
+    let authWarning: string | undefined;
+
+    if (authProvider === 'local') {
+      if (parsed.data.initialPassword) {
+        passwordHash = await hashPassword(parsed.data.initialPassword);
+        authProvisioned = true;
+      } else {
+        authWarning =
+          'Local user created without a password. Set a password using "Reset Password" before this user can sign in.';
+      }
+    } else {
+      authWarning = isLdapConfigured()
+        ? 'LDAP user created. Sign-in requires live Active Directory bind transport to be enabled.'
+        : 'LDAP user created for future Active Directory authentication (LDAP_URL is not configured yet).';
+    }
+
+    const created = await createUserRecord({
+      uid,
+      username: normalizedUsername,
+      authProvider,
+      passwordHash,
+      ldapDn: parsed.data.ldapDn || null,
+      email: parsed.data.email || '',
+      displayName: parsed.data.displayName,
+      role: parsed.data.role as UserRole,
+      status: parsed.data.status,
+      tenantAssignments: parsed.data.tenantAssignments.map((a) => ({
+        tenantId: a.tenantId,
+        role: a.role as UserRole,
+      })),
+    });
+    const memberships = await getUserTenantMemberships(created.id);
+
+    await writeAuditLog({
+      actorEmail: actor.user.username || actor.user.email,
+      action: 'USER_CREATED',
+      resourceType: 'user',
+      resourceId: created.username,
+      summary: `Created ${authProvider} user "${created.username}" (role=${created.role}, tenants=${memberships.length}).`,
+    });
+
+    res.status(201).json({
+      user: {
+        ...created,
+        memberships,
+        lastLoginAt: created.lastLoginAt ? created.lastLoginAt.toISOString() : null,
+        createdAt: created.createdAt.toISOString(),
+      },
+      authProvisioned,
+      warning: authWarning,
+    });
+  } catch (error) {
+    sendError(res, 500, error instanceof Error ? error.message : 'Failed to create user.');
+  }
+});
+
+v1Router.patch('/users/:id', async (req: AuthRequest, res) => {
+  try {
+    const actor = await checkPermissionOrDeny(req, res, 'user:manage');
+    if (!actor) return;
+    const id = parseOptionalId(req.params.id);
+    const parsed = updateUserSchema.safeParse(req.body);
+    if (!id || !parsed.success) {
+      sendError(res, 400, parsed.success ? 'Invalid user id.' : (parsed.error.issues[0]?.message ?? 'Invalid update payload.'));
+      return;
+    }
+    const target = await getUserById(id);
+    if (!target) {
+      sendError(res, 404, 'User not found.');
+      return;
+    }
+    if (actor.role !== 'platform_admin') {
+      if (target.role === 'platform_admin' || parsed.data.role === 'platform_admin') {
+        sendError(res, 403, 'Only an administrator can modify platform_admin users or roles.');
+        return;
+      }
+      const targetMemberships = await getUserTenantMemberships(target.id);
+      if (!targetMemberships.some((m) => canAccessTenant(actor.tenantScope, m.tenantId))) {
+        denyTenant(res);
+        return;
+      }
+    }
+    const updated = await updateUserRecord(id, parsed.data);
+    if (!updated) {
+      sendError(res, 404, 'User not found.');
+      return;
+    }
+    const memberships = await getUserTenantMemberships(updated.id);
+    await writeAuditLog({
+      actorEmail: actor.user.username || actor.user.email,
+      action: 'USER_UPDATED',
+      resourceType: 'user',
+      resourceId: updated.username,
+      summary: `Updated user "${updated.username}" (status=${updated.status}, role=${updated.role}, provider=${updated.authProvider}).`,
+    });
+    res.json({
+      user: {
+        ...updated,
+        memberships,
+        lastLoginAt: updated.lastLoginAt ? updated.lastLoginAt.toISOString() : null,
+        createdAt: updated.createdAt.toISOString(),
+      },
+    });
+  } catch (error) {
+    sendError(res, 500, error instanceof Error ? error.message : 'Failed to update user.');
+  }
+});
+
+v1Router.patch('/users/:id/password', async (req: AuthRequest, res) => {
+  try {
+    const actor = await checkPermissionOrDeny(req, res, 'user:manage');
+    if (!actor) return;
+    const id = parseOptionalId(req.params.id);
+    const parsed = resetUserPasswordSchema.safeParse(req.body);
+    if (!id || !parsed.success) {
+      sendError(
+        res,
+        400,
+        parsed.success ? 'Invalid user id.' : (parsed.error.issues[0]?.message ?? 'Invalid password payload.'),
+      );
+      return;
+    }
+    const target = await getUserById(id);
+    if (!target) {
+      sendError(res, 404, 'User not found.');
+      return;
+    }
+    if (actor.role !== 'platform_admin') {
+      if (target.role === 'platform_admin') {
+        sendError(res, 403, 'Only an administrator can reset a platform_admin password.');
+        return;
+      }
+      const targetMemberships = await getUserTenantMemberships(target.id);
+      if (!targetMemberships.some((m) => canAccessTenant(actor.tenantScope, m.tenantId))) {
+        denyTenant(res);
+        return;
+      }
+    }
+    if (target.authProvider === 'ldap') {
+      sendError(res, 400, 'LDAP / Active Directory passwords must be changed in your directory server.');
+      return;
+    }
+    const passwordHash = await hashPassword(parsed.data.password);
+    const updated = await updateUserPasswordHash(id, passwordHash);
+    if (!updated) {
+      sendError(res, 404, 'User not found.');
+      return;
+    }
+    await writeAuditLog({
+      actorEmail: actor.user.username || actor.user.email,
+      action: 'USER_PASSWORD_RESET',
+      resourceType: 'user',
+      resourceId: updated.username,
+      summary: `Password reset for local user "${updated.username}".`,
+    });
+    res.json({ ok: true });
+  } catch (error) {
+    sendError(res, 500, error instanceof Error ? error.message : 'Failed to reset user password.');
   }
 });
 
@@ -396,6 +1072,22 @@ v1Router.patch('/users/:id/role', async (req: AuthRequest, res) => {
       sendError(res, 400, 'Invalid role update request.');
       return;
     }
+    const target = await getUserById(id);
+    if (!target) {
+      sendError(res, 404, 'User not found.');
+      return;
+    }
+    if (actor.role !== 'platform_admin') {
+      if (target.role === 'platform_admin' || parsed.data.role === 'platform_admin') {
+        sendError(res, 403, 'Only an administrator can manage platform_admin roles.');
+        return;
+      }
+      const targetMemberships = await getUserTenantMemberships(target.id);
+      if (!targetMemberships.some((m) => canAccessTenant(actor.tenantScope, m.tenantId))) {
+        denyTenant(res);
+        return;
+      }
+    }
     const updated = await updateUserRole(id, parsed.data.role);
     if (!updated) {
       sendError(res, 404, 'User not found.');
@@ -414,10 +1106,83 @@ v1Router.patch('/users/:id/role', async (req: AuthRequest, res) => {
   }
 });
 
+v1Router.patch('/users/:id/tenants', async (req: AuthRequest, res) => {
+  try {
+    const actor = await checkPermissionOrDeny(req, res, 'user:manage');
+    if (!actor) return;
+    const id = parseOptionalId(req.params.id);
+    const parsed = updateUserTenantsSchema.safeParse(req.body);
+    if (!id || !parsed.success) {
+      sendError(res, 400, parsed.success ? 'Invalid user id.' : (parsed.error.issues[0]?.message ?? 'Invalid tenant assignments.'));
+      return;
+    }
+    const target = await getUserById(id);
+    if (!target) {
+      sendError(res, 404, 'User not found.');
+      return;
+    }
+    for (const a of parsed.data.assignments) {
+      if (!canAccessTenant(actor.tenantScope, a.tenantId)) {
+        denyTenant(res);
+        return;
+      }
+    }
+    const allowedTenantIds = actor.tenantScope.mode === 'ids' ? actor.tenantScope.tenantIds : undefined;
+    const memberships = await replaceUserTenantAssignments(
+      id,
+      parsed.data.assignments.map((a) => ({ tenantId: a.tenantId, role: a.role as UserRole })),
+      allowedTenantIds,
+    );
+    await writeAuditLog({
+      actorEmail: actor.user.email,
+      action: 'USER_TENANTS_UPDATED',
+      resourceType: 'user',
+      resourceId: target.email,
+      summary: `Updated tenant memberships for ${target.email} (${memberships.length} assigned).`,
+    });
+    res.json({ userId: id, memberships });
+  } catch (error) {
+    sendError(res, 500, error instanceof Error ? error.message : 'Failed to update tenant assignments.');
+  }
+});
+
+v1Router.delete('/users/:id/tenants/:tenantId', async (req: AuthRequest, res) => {
+  try {
+    const actor = await checkPermissionOrDeny(req, res, 'user:manage');
+    if (!actor) return;
+    const id = parseOptionalId(req.params.id);
+    const tenantId = parseOptionalId(req.params.tenantId);
+    if (!id || !tenantId) {
+      sendError(res, 400, 'Invalid userId or tenantId.');
+      return;
+    }
+    if (!canAccessTenant(actor.tenantScope, tenantId)) {
+      denyTenant(res);
+      return;
+    }
+    const deleted = await removeUserTenantAssignment(id, tenantId);
+    if (!deleted) {
+      sendError(res, 404, 'Tenant membership not found.');
+      return;
+    }
+    await writeAuditLog({
+      tenantId,
+      actorEmail: actor.user.email,
+      action: 'USER_REMOVED_FROM_TENANT',
+      resourceType: 'user',
+      resourceId: String(id),
+      summary: `Removed user #${id} from tenant #${tenantId}.`,
+    });
+    res.json({ removed: true, userId: id, tenantId });
+  } catch (error) {
+    sendError(res, 500, error instanceof Error ? error.message : 'Failed to remove tenant assignment.');
+  }
+});
+
 // Connections
 v1Router.get('/connections', async (req: AuthRequest, res) => {
   try {
-    const actor = await checkPermissionOrDeny(req, res, 'audit:read');
+    const actor = await checkPermissionOrDeny(req, res, 'workspace:read');
     if (!actor) return;
     const tenantId = parseOptionalId(req.query.tenantId);
     if (tenantId !== undefined && !canAccessTenant(actor.tenantScope, tenantId)) {
@@ -444,20 +1209,27 @@ v1Router.post('/connections', async (req: AuthRequest, res) => {
       denyTenant(res);
       return;
     }
+    const actorLabel = actor.user.username || actor.user.email;
     const created = await createConnection({
       ...parsed.data,
-      updatedBy: actor.user.email,
+      updatedBy: actorLabel,
     });
     await writeAuditLog({
       tenantId: created.tenantId,
-      actorEmail: actor.user.email,
+      actorEmail: actorLabel,
       action: 'CONNECTION_CREATED',
       resourceType: 'connection',
       resourceId: created.code,
-      summary: `Registered ${created.type} connection ${created.name} (secret encrypted via AES-256-GCM).`,
+      summary: created.hasSecret
+        ? `Registered ${created.type} connection ${created.name} (secret encrypted via AES-256-GCM).`
+        : `Registered ${created.type} connection ${created.name} (no stored password).`,
     });
     res.status(201).json({ connection: created });
   } catch (error) {
+    if (error instanceof SecretConfigurationError) {
+      sendError(res, 503, error.message);
+      return;
+    }
     sendError(res, 500, error instanceof Error ? error.message : 'Failed to create connection.');
   }
 });
@@ -498,7 +1270,7 @@ v1Router.post('/connections/:id/test', async (req: AuthRequest, res) => {
     });
     await writeAuditLog({
       tenantId: conn.tenantId,
-      actorEmail: actor.user.email,
+      actorEmail: actor.user.username || actor.user.email,
       action: 'CONNECTION_TESTED',
       resourceType: 'connection',
       resourceId: conn.code,
@@ -544,7 +1316,7 @@ v1Router.delete('/connections/:id', async (req: AuthRequest, res) => {
     }
     await writeAuditLog({
       tenantId: deleted.tenantId,
-      actorEmail: actor.user.email,
+      actorEmail: actor.user.username || actor.user.email,
       action: 'CONNECTION_DELETED',
       resourceType: 'connection',
       resourceId: deleted.code,
@@ -556,10 +1328,651 @@ v1Router.delete('/connections/:id', async (req: AuthRequest, res) => {
   }
 });
 
+// Metadata discovery & live preview (live Python Data Plane worker, with real PostgreSQL catalog fallback when worker is unconfigured)
+v1Router.get('/connections/:id/databases', async (req: AuthRequest, res) => {
+  try {
+    const actor = await checkPermissionOrDeny(req, res, 'workspace:read');
+    if (!actor) return;
+    const id = parseOptionalId(req.params.id);
+    if (!id) {
+      sendError(res, 400, 'Invalid connection id.');
+      return;
+    }
+    const conn = await getConnectionById(id);
+    if (!conn) {
+      sendError(res, 404, 'Connection not found.');
+      return;
+    }
+    if (!canAccessTenant(actor.tenantScope, conn.tenantId)) {
+      denyTenant(res);
+      return;
+    }
+    const password = await getConnectionSecretForWorker(conn.secretRefKey);
+    const result = await discoverDatabasesFromWorker({
+      tenantId: conn.tenantId,
+      connectionId: conn.id,
+      connectorType: conn.type,
+      host: conn.host,
+      port: conn.port,
+      databaseName: conn.databaseName || 'master',
+      username: conn.username,
+      password,
+      sslEnabled: conn.sslEnabled,
+      timeoutSeconds: conn.timeoutSeconds,
+    });
+    if (!result.ok) {
+      if (!result.configured) {
+        const assets = await listMetadataAssets(conn.tenantId, actor.tenantScope);
+        const catalogDbs = Array.from(
+          new Set(
+            assets
+              .filter((a) => a.connectionId === conn.id && a.databaseName.trim())
+              .map((a) => a.databaseName.trim()),
+          ),
+        ).sort();
+        if (catalogDbs.length > 0) {
+          res.json({ configured: true, source: 'catalog', databases: catalogDbs });
+          return;
+        }
+        if (conn.databaseName?.trim()) {
+          res.json({
+            configured: true,
+            source: 'connection',
+            databases: [conn.databaseName.trim()],
+          });
+          return;
+        }
+      }
+      res.status(result.configured ? 503 : 200).json({
+        configured: result.configured,
+        source: 'none',
+        databases: [],
+        error: result.error,
+      });
+      return;
+    }
+    res.json({ configured: true, source: 'worker', databases: result.data?.databases ?? [] });
+  } catch (error) {
+    sendError(res, 500, error instanceof Error ? error.message : 'Failed to discover databases.');
+  }
+});
+
+v1Router.get('/connections/:id/objects', async (req: AuthRequest, res) => {
+  try {
+    const actor = await checkPermissionOrDeny(req, res, 'workspace:read');
+    if (!actor) return;
+    const id = parseOptionalId(req.params.id);
+    const database = typeof req.query.database === 'string' ? req.query.database.trim() : '';
+    if (!id || !database) {
+      sendError(res, 400, 'Valid connection id and database query parameter are required.');
+      return;
+    }
+    const conn = await getConnectionById(id);
+    if (!conn) {
+      sendError(res, 404, 'Connection not found.');
+      return;
+    }
+    if (!canAccessTenant(actor.tenantScope, conn.tenantId)) {
+      denyTenant(res);
+      return;
+    }
+    const objectTypeRaw = typeof req.query.type === 'string' ? req.query.type.toLowerCase() : 'all';
+    const objectType: 'all' | 'table' | 'view' | 'stored_procedure' =
+      objectTypeRaw === 'table' || objectTypeRaw === 'view' || objectTypeRaw === 'stored_procedure'
+        ? objectTypeRaw
+        : 'all';
+    const search = typeof req.query.search === 'string' ? req.query.search.trim() : '';
+    const password = await getConnectionSecretForWorker(conn.secretRefKey);
+    const result = await discoverObjectsFromWorker(
+      {
+        tenantId: conn.tenantId,
+        connectionId: conn.id,
+        connectorType: conn.type,
+        host: conn.host,
+        port: conn.port,
+        databaseName: database,
+        username: conn.username,
+        password,
+        sslEnabled: conn.sslEnabled,
+        timeoutSeconds: conn.timeoutSeconds,
+      },
+      { database, objectType, search },
+    );
+    if (!result.ok) {
+      if (!result.configured) {
+        const assets = await listMetadataAssets(conn.tenantId, actor.tenantScope);
+        const searchLower = search.toLowerCase();
+        const catalogObjects = assets
+          .filter((a) => a.connectionId === conn.id && a.databaseName.toLowerCase() === database.toLowerCase())
+          .map((a) => {
+            const normalizedType: 'table' | 'view' = a.assetType === 'table' ? 'table' : 'view';
+            return {
+              objectId: `${a.schemaName}.${a.tableName}`,
+              schema: a.schemaName,
+              name: a.tableName,
+              type: normalizedType,
+              objectType: normalizedType,
+              rowCountEstimate: a.rowCountEstimate,
+            };
+          })
+          .filter((o) => {
+            if (objectType !== 'all' && o.objectType !== objectType) return false;
+            if (!searchLower) return true;
+            return (
+              o.name.toLowerCase().includes(searchLower) ||
+              o.schema.toLowerCase().includes(searchLower)
+            );
+          })
+          .sort((a, b) => a.name.localeCompare(b.name) || a.schema.localeCompare(b.schema));
+        if (catalogObjects.length > 0 || assets.some((a) => a.connectionId === conn.id && a.databaseName.toLowerCase() === database.toLowerCase())) {
+          res.json({ configured: true, source: 'catalog', objects: catalogObjects });
+          return;
+        }
+      }
+      res.status(result.configured ? 503 : 200).json({
+        configured: result.configured,
+        source: 'none',
+        objects: [],
+        error: result.error,
+      });
+      return;
+    }
+    const normalizedObjects = (result.data?.objects ?? []).map((obj) => {
+      const rawObj = obj as unknown as Record<string, unknown>;
+      const rawType = String(rawObj.objectType ?? rawObj.type ?? 'table').toLowerCase();
+      const t: 'table' | 'view' | 'stored_procedure' =
+        rawType === 'stored_procedure' || rawType === 'procedure'
+          ? 'stored_procedure'
+          : rawType === 'view'
+            ? 'view'
+            : 'table';
+      const schema = String(rawObj.schema ?? '').trim();
+      const name = String(rawObj.name ?? '').trim();
+      return {
+        objectId: String(rawObj.objectId ?? (schema ? `${schema}.${name}` : name)),
+        schema,
+        name,
+        type: t,
+        objectType: t,
+        rowCountEstimate: typeof rawObj.rowCountEstimate === 'number' ? rawObj.rowCountEstimate : null,
+      };
+    });
+    res.json({ configured: true, source: 'worker', objects: normalizedObjects });
+  } catch (error) {
+    sendError(res, 500, error instanceof Error ? error.message : 'Failed to discover objects.');
+  }
+});
+
+v1Router.get('/connections/:id/objects/:objectId/parameters', async (req: AuthRequest, res) => {
+  try {
+    const actor = await checkPermissionOrDeny(req, res, 'workspace:read');
+    if (!actor) return;
+    const id = parseOptionalId(req.params.id);
+    const objectId = decodeURIComponent(req.params.objectId || '').trim();
+    const database = typeof req.query.database === 'string' ? req.query.database.trim() : '';
+    const [parsedSchema, parsedProc] = objectId.includes('.') ? objectId.split('.', 2) : ['', objectId];
+    const schema = (typeof req.query.schema === 'string' ? req.query.schema.trim() : '') || parsedSchema || 'dbo';
+    const procedure = (typeof req.query.procedure === 'string' ? req.query.procedure.trim() : '') || parsedProc || '';
+    if (!id || !database || !procedure) {
+      sendError(res, 400, 'Connection id, database, and procedure name are required.');
+      return;
+    }
+    const conn = await getConnectionById(id);
+    if (!conn) {
+      sendError(res, 404, 'Connection not found.');
+      return;
+    }
+    if (!canAccessTenant(actor.tenantScope, conn.tenantId)) {
+      denyTenant(res);
+      return;
+    }
+    const password = await getConnectionSecretForWorker(conn.secretRefKey);
+    const result = await discoverProcedureParametersFromWorker(
+      {
+        tenantId: conn.tenantId,
+        connectionId: conn.id,
+        connectorType: conn.type,
+        host: conn.host,
+        port: conn.port,
+        databaseName: database,
+        username: conn.username,
+        password,
+        sslEnabled: conn.sslEnabled,
+        timeoutSeconds: conn.timeoutSeconds,
+      },
+      { database, schema, procedure },
+    );
+    if (!result.ok) {
+      res.status(result.configured ? 503 : 200).json({
+        configured: result.configured,
+        source: 'none',
+        parameters: [],
+        error: result.error,
+      });
+      return;
+    }
+    res.json({
+      configured: true,
+      source: 'worker',
+      parameters: result.data?.parameters ?? [],
+    });
+  } catch (error) {
+    sendError(res, 500, error instanceof Error ? error.message : 'Failed to discover stored procedure parameters.');
+  }
+});
+
+v1Router.post('/connections/:id/validate-procedure', async (req: AuthRequest, res) => {
+  try {
+    const actor = await checkPermissionOrDeny(req, res, 'workspace:read');
+    if (!actor) return;
+    const id = parseOptionalId(req.params.id);
+    if (!id) {
+      sendError(res, 400, 'Valid connection id is required.');
+      return;
+    }
+    const conn = await getConnectionById(id);
+    if (!conn) {
+      sendError(res, 404, 'Connection not found.');
+      return;
+    }
+    if (!canAccessTenant(actor.tenantScope, conn.tenantId)) {
+      denyTenant(res);
+      return;
+    }
+    const body = req.body as {
+      parameters?: Array<{
+        name: string;
+        dataType: string;
+        nullable?: boolean;
+        hasDefault?: boolean;
+        direction?: 'IN' | 'OUT' | 'INOUT';
+        valueMode?: 'constant' | 'dynamic' | 'variable';
+        constantValue?: unknown;
+        upstreamNodeId?: string;
+        upstreamOutputField?: string;
+        variableName?: string;
+      }>;
+    };
+    const errors: Array<{ parameter: string; message: string }> = [];
+    const safeParamRegex = /^@?[A-Za-z_][A-Za-z0-9_]*$/;
+    for (const p of body.parameters ?? []) {
+      const name = String(p.name ?? '').trim();
+      if (!safeParamRegex.test(name)) {
+        errors.push({ parameter: name || '(unnamed)', message: 'Invalid SQL parameter identifier.' });
+        continue;
+      }
+      if (p.direction === 'OUT') continue;
+      const mode = p.valueMode ?? 'constant';
+      const required = !p.nullable && !p.hasDefault;
+      if (mode === 'constant') {
+        const empty = p.constantValue === undefined || p.constantValue === null || String(p.constantValue).trim() === '';
+        if (required && empty) {
+          errors.push({ parameter: name, message: `Required ${p.dataType} parameter needs a value.` });
+        } else if (!empty) {
+          const typeErr = validateStoredProcedureValueByType(p.dataType, p.constantValue);
+          if (typeErr) errors.push({ parameter: name, message: typeErr });
+        }
+      } else if (mode === 'dynamic') {
+        if (!p.upstreamNodeId?.trim() || !p.upstreamOutputField?.trim()) {
+          errors.push({ parameter: name, message: 'Select an upstream component and output field.' });
+        }
+      } else if (mode === 'variable') {
+        if (!p.variableName?.trim()) {
+          errors.push({ parameter: name, message: 'Specify a pipeline variable name.' });
+        }
+      }
+    }
+    res.json({ valid: errors.length === 0, errors });
+  } catch (error) {
+    sendError(res, 500, error instanceof Error ? error.message : 'Failed to validate stored procedure parameters.');
+  }
+});
+
+v1Router.get('/connections/:id/objects/:objectId/columns', async (req: AuthRequest, res) => {
+  try {
+    const actor = await checkPermissionOrDeny(req, res, 'workspace:read');
+    if (!actor) return;
+    const id = parseOptionalId(req.params.id);
+    const objectId = decodeURIComponent(req.params.objectId || '').trim();
+    const database = typeof req.query.database === 'string' ? req.query.database.trim() : '';
+    const [parsedSchema, parsedTable] = objectId.includes('.') ? objectId.split('.', 2) : ['', objectId];
+    const schema = (typeof req.query.schema === 'string' ? req.query.schema.trim() : '') || parsedSchema || '';
+    const table = (typeof req.query.table === 'string' ? req.query.table.trim() : '') || parsedTable || '';
+    if (!id || !database || !table) {
+      sendError(res, 400, 'Connection id, database, and table/object identifier are required.');
+      return;
+    }
+    const conn = await getConnectionById(id);
+    if (!conn) {
+      sendError(res, 404, 'Connection not found.');
+      return;
+    }
+    if (!canAccessTenant(actor.tenantScope, conn.tenantId)) {
+      denyTenant(res);
+      return;
+    }
+    const password = await getConnectionSecretForWorker(conn.secretRefKey);
+    const result = await discoverColumnsFromWorker(
+      {
+        tenantId: conn.tenantId,
+        connectionId: conn.id,
+        connectorType: conn.type,
+        host: conn.host,
+        port: conn.port,
+        databaseName: database,
+        username: conn.username,
+        password,
+        sslEnabled: conn.sslEnabled,
+        timeoutSeconds: conn.timeoutSeconds,
+      },
+      { database, schema, table },
+    );
+    if (!result.ok) {
+      if (!result.configured) {
+        const assets = await listMetadataAssets(conn.tenantId, actor.tenantScope);
+        const match = assets.find(
+          (a) =>
+            a.connectionId === conn.id &&
+            a.databaseName.toLowerCase() === database.toLowerCase() &&
+            (!schema || a.schemaName.toLowerCase() === schema.toLowerCase()) &&
+            a.tableName.toLowerCase() === table.toLowerCase(),
+        );
+        if (match && Array.isArray(match.columnsJson) && match.columnsJson.length > 0) {
+          res.json({
+            configured: true,
+            source: 'catalog',
+            columns: match.columnsJson.map((col, idx) => ({
+              name: col.name,
+              dataType: col.dataType,
+              nullable: Boolean(col.nullable),
+              isPrimaryKey: Boolean(col.primaryKey),
+              primaryKey: Boolean(col.primaryKey),
+              ordinal: idx + 1,
+              ordinalPosition: idx + 1,
+            })),
+          });
+          return;
+        }
+      }
+      res.status(result.configured ? 503 : 200).json({
+        configured: result.configured,
+        source: 'none',
+        columns: [],
+        error: result.error,
+      });
+      return;
+    }
+    const normalizedCols = (result.data?.columns ?? []).map((col, idx) => {
+      const rawCol = col as unknown as Record<string, unknown>;
+      const pk = Boolean(rawCol.isPrimaryKey ?? rawCol.primaryKey);
+      const ord = Number(rawCol.ordinal ?? rawCol.ordinalPosition ?? idx + 1);
+      return {
+        name: String(rawCol.name ?? ''),
+        dataType: String(rawCol.dataType ?? 'unknown'),
+        nullable: Boolean(rawCol.nullable),
+        isPrimaryKey: pk,
+        primaryKey: pk,
+        ordinal: ord,
+        ordinalPosition: ord,
+      };
+    });
+    res.json({ configured: true, source: 'worker', columns: normalizedCols });
+  } catch (error) {
+    sendError(res, 500, error instanceof Error ? error.message : 'Failed to discover columns.');
+  }
+});
+
+v1Router.post('/connections/:id/preview', async (req: AuthRequest, res) => {
+  try {
+    const actor = await checkPermissionOrDeny(req, res, 'workspace:read');
+    if (!actor) return;
+    const id = parseOptionalId(req.params.id);
+    const parsed = connectionPreviewSchema.safeParse(req.body ?? {});
+    if (!id || !parsed.success) {
+      sendError(res, 400, parsed.success ? 'Invalid connection id.' : (parsed.error.issues[0]?.message ?? 'Invalid preview request.'));
+      return;
+    }
+    const conn = await getConnectionById(id);
+    if (!conn) {
+      sendError(res, 404, 'Connection not found.');
+      return;
+    }
+    if (!canAccessTenant(actor.tenantScope, conn.tenantId)) {
+      denyTenant(res);
+      return;
+    }
+    if (parsed.data.customSql?.trim()) {
+      const sqlCheck = validateCustomSqlReadOnly(parsed.data.customSql);
+      if (!sqlCheck.valid) {
+        sendError(res, 400, sqlCheck.reason ?? 'Custom SQL query rejected.');
+        return;
+      }
+    }
+    const password = await getConnectionSecretForWorker(conn.secretRefKey);
+    const result = await previewDataFromWorker(
+      {
+        tenantId: conn.tenantId,
+        connectionId: conn.id,
+        connectorType: conn.type,
+        host: conn.host,
+        port: conn.port,
+        databaseName: parsed.data.database || conn.databaseName || 'master',
+        username: conn.username,
+        password,
+        sslEnabled: conn.sslEnabled,
+        timeoutSeconds: conn.timeoutSeconds,
+      },
+      parsed.data,
+    );
+    if (!result.ok) {
+      res.status(result.configured ? 503 : 200).json({
+        configured: result.configured,
+        columns: [],
+        rows: [],
+        rowCount: 0,
+        error: result.error,
+      });
+      return;
+    }
+    res.json({
+      configured: true,
+      columns: result.data?.columns ?? [],
+      rows: result.data?.rows ?? [],
+      rowCount: result.data?.rowCount ?? 0,
+    });
+  } catch (error) {
+    sendError(res, 500, error instanceof Error ? error.message : 'Failed to load data preview.');
+  }
+});
+
+v1Router.post('/connections/:id/validate-source', async (req: AuthRequest, res) => {
+  try {
+    const actor = await checkPermissionOrDeny(req, res, 'workspace:read');
+    if (!actor) return;
+    const id = parseOptionalId(req.params.id);
+    if (!id) {
+      sendError(res, 400, 'Invalid connection id.');
+      return;
+    }
+    const conn = await getConnectionById(id);
+    if (!conn) {
+      sendError(res, 404, 'Connection not found.');
+      return;
+    }
+    if (!canAccessTenant(actor.tenantScope, conn.tenantId)) {
+      denyTenant(res);
+      return;
+    }
+    const cfg = (req.body ?? {}) as Record<string, unknown>;
+    const checks: Array<{ key: string; label: string; status: 'pass' | 'fail' | 'warn'; detail: string }> = [];
+    const roleOk = conn.role === 'source' || conn.role === 'both';
+    const isDisabled = conn.status === 'disabled';
+    checks.push({
+      key: 'connection',
+      label: 'Connection Availability & Role',
+      status: !roleOk || isDisabled ? 'fail' : conn.status === 'error' ? 'warn' : 'pass',
+      detail: !roleOk
+        ? `Connection role "${conn.role}" cannot be used as a source.`
+        : isDisabled
+          ? `Connection "${conn.name}" is disabled.`
+          : `Connection ${conn.name} (${conn.type}, status=${conn.status}, role=${conn.role}).`,
+    });
+
+    const dbName = String(cfg.database ?? '').trim();
+    const schemaName = String(cfg.schema ?? '').trim();
+    const tableName = String(cfg.table ?? '').trim();
+    const driver = String(cfg.driver ?? '').trim();
+    const extractionMode = String(cfg.extractionMode ?? 'full').trim();
+    const customSql = String(cfg.customSql ?? '').trim();
+    const sourceComp = getSourceComponentByConnectionType(conn.type);
+
+    checks.push({
+      key: 'database',
+      label: 'Database Accessibility',
+      status: dbName || conn.databaseName ? 'pass' : 'fail',
+      detail: dbName || conn.databaseName ? `Target database: ${dbName || conn.databaseName}` : 'No database selected.',
+    });
+
+    if (sourceComp?.supportedDrivers && sourceComp.supportedDrivers.length > 0) {
+      const driverOk = !driver || sourceComp.supportedDrivers.includes(driver);
+      checks.push({
+        key: 'driver',
+        label: 'Extraction Driver Compatibility',
+        status: driverOk ? 'pass' : 'fail',
+        detail: driverOk
+          ? `Driver "${driver || sourceComp.defaultConfig.driver || sourceComp.supportedDrivers[0]}" is compatible with ${sourceComp.name}.`
+          : `Driver "${driver}" is unsupported for ${sourceComp.name}. Allowed: ${sourceComp.supportedDrivers.join(', ')}.`,
+      });
+    }
+
+    if (sourceComp?.supportedExtractionModes && sourceComp.supportedExtractionModes.length > 0) {
+      const modeOk = sourceComp.supportedExtractionModes.includes(extractionMode);
+      checks.push({
+        key: 'extractionMode',
+        label: 'Extraction Mode',
+        status: modeOk ? 'pass' : 'fail',
+        detail: modeOk
+          ? `Mode "${extractionMode}" is supported for ${sourceComp.name}.`
+          : `Mode "${extractionMode}" is unsupported for ${sourceComp.name}. Allowed: ${sourceComp.supportedExtractionModes.join(', ')}.`,
+      });
+    }
+
+    if (extractionMode === 'custom_sql' || customSql) {
+      const sqlCheck = validateCustomSqlReadOnly(customSql);
+      checks.push({
+        key: 'customSql',
+        label: 'Custom SQL (Read-Only)',
+        status: sqlCheck.valid ? 'pass' : 'fail',
+        detail: sqlCheck.valid ? 'Read-only SELECT query syntax guard passed.' : (sqlCheck.reason ?? 'Unsafe SQL.'),
+      });
+    } else {
+      checks.push({
+        key: 'object',
+        label: 'Object Existence & Selection',
+        status: tableName ? 'pass' : 'fail',
+        detail: tableName ? `Source object: ${schemaName ? `${schemaName}.` : ''}${tableName}` : 'Select a table/view or provide Custom SQL.',
+      });
+    }
+
+    if ((extractionMode === 'incremental' || extractionMode === 'watermark' || extractionMode === 'composite_watermark') && !String(cfg.watermarkColumn ?? '').trim()) {
+      checks.push({
+        key: 'watermark',
+        label: 'Watermark Column',
+        status: 'fail',
+        detail: `Extraction mode "${extractionMode}" requires a watermark column.`,
+      });
+    }
+
+    if (extractionMode === 'date_range') {
+      const hasRange = Boolean(String(cfg.dateFrom ?? '').trim() || String(cfg.dateTo ?? '').trim());
+      const hasDateCol = Boolean(String(cfg.watermarkColumn ?? '').trim());
+      if (!hasDateCol || !hasRange) {
+        checks.push({
+          key: 'dateRange',
+          label: 'Date-Range Parameters',
+          status: 'fail',
+          detail: 'Date-range extraction requires a date/watermark column and at least a start or end date.',
+        });
+      }
+    }
+
+    const selectedCols = Array.isArray(cfg.selectedColumns)
+      ? cfg.selectedColumns.map((c) => String(c).trim()).filter(Boolean)
+      : [];
+    const assets = await listMetadataAssets(conn.tenantId, actor.tenantScope);
+    const catalogAsset = tableName
+      ? assets.find(
+          (a) =>
+            a.connectionId === conn.id &&
+            a.databaseName.toLowerCase() === (dbName || conn.databaseName).toLowerCase() &&
+            (!schemaName || a.schemaName.toLowerCase() === schemaName.toLowerCase()) &&
+            a.tableName.toLowerCase() === tableName.toLowerCase(),
+        )
+      : undefined;
+
+    if (catalogAsset) {
+      const knownCols = new Set(catalogAsset.columnsJson.map((c) => c.name.toLowerCase()));
+      const unknownCols = selectedCols.filter((c) => !knownCols.has(c.toLowerCase()));
+      checks.push({
+        key: 'catalogObject',
+        label: 'Catalog Object & Column Validity',
+        status: unknownCols.length === 0 ? 'pass' : 'fail',
+        detail:
+          unknownCols.length === 0
+            ? `Verified ${catalogAsset.schemaName}.${catalogAsset.tableName} against synced catalog metadata (${catalogAsset.columnsJson.length} column(s)).`
+            : `Unknown column(s) not found in catalog: ${unknownCols.join(', ')}.`,
+      });
+    } else {
+      checks.push({
+        key: 'columns',
+        label: 'Selected Columns',
+        status: selectedCols.length > 0 ? 'pass' : 'warn',
+        detail:
+          selectedCols.length > 0
+            ? `${selectedCols.length} column(s) explicitly selected.`
+            : 'No explicit column filter selected (all columns will be read).',
+      });
+    }
+
+    const batchSize = Number(cfg.batchSize ?? 50000);
+    const fetchSize = Number(cfg.fetchSize ?? 10000);
+    const queryTimeout = Number(cfg.queryTimeoutSec ?? cfg.queryTimeout ?? 120);
+    const parallelReaders = Number(cfg.parallelism ?? 2);
+    const boundsErrors: string[] = [];
+    if (!Number.isFinite(batchSize) || batchSize < 100 || batchSize > 1000000) boundsErrors.push('Batch Size (100–1,000,000)');
+    if (!Number.isFinite(fetchSize) || fetchSize < 100 || fetchSize > 500000) boundsErrors.push('Fetch Size (100–500,000)');
+    if (!Number.isFinite(queryTimeout) || queryTimeout < 5 || queryTimeout > 3600) boundsErrors.push('Query Timeout (5–3,600s)');
+    if (!Number.isFinite(parallelReaders) || parallelReaders < 1 || parallelReaders > 32) boundsErrors.push('Parallel Readers (1–32)');
+    checks.push({
+      key: 'advanced',
+      label: 'Advanced Parameters',
+      status: boundsErrors.length === 0 ? 'pass' : 'fail',
+      detail: boundsErrors.length === 0 ? 'All numeric bounds are valid.' : `Out of range: ${boundsErrors.join(', ')}`,
+    });
+
+    const workerUrl = Boolean((process.env['ETL_WORKER_API_URL'] ?? process.env['ETL_WORKER_URL'])?.trim());
+    checks.push({
+      key: 'worker',
+      label: 'Data Plane Worker Compatibility',
+      status: workerUrl ? 'pass' : 'warn',
+      detail: workerUrl
+        ? 'Python ETL Worker endpoint is configured for live verification and extraction.'
+        : 'ETL_WORKER_API_URL is unset; live connectivity & extraction require worker configuration.',
+    });
+
+    res.json({
+      valid: checks.every((c) => c.status !== 'fail'),
+      checks,
+    });
+  } catch (error) {
+    sendError(res, 500, error instanceof Error ? error.message : 'Failed to validate source configuration.');
+  }
+});
+
 // Metadata & Schema Drift
 v1Router.get('/metadata', async (req: AuthRequest, res) => {
   try {
-    const actor = await checkPermissionOrDeny(req, res, 'audit:read');
+    const actor = await checkPermissionOrDeny(req, res, 'workspace:read');
     if (!actor) return;
     const tenantId = parseOptionalId(req.query.tenantId);
     if (tenantId !== undefined && !canAccessTenant(actor.tenantScope, tenantId)) {
@@ -579,7 +1992,7 @@ v1Router.get('/metadata', async (req: AuthRequest, res) => {
 // Pipelines & Versions
 v1Router.get('/pipelines', async (req: AuthRequest, res) => {
   try {
-    const actor = await checkPermissionOrDeny(req, res, 'audit:read');
+    const actor = await checkPermissionOrDeny(req, res, 'workspace:read');
     if (!actor) return;
     const tenantId = parseOptionalId(req.query.tenantId);
     if (tenantId !== undefined && !canAccessTenant(actor.tenantScope, tenantId)) {
@@ -640,6 +2053,15 @@ v1Router.post('/pipelines/:id/publish', async (req: AuthRequest, res) => {
       sendError(res, 400, 'Invalid pipeline id.');
       return;
     }
+    const targetPipe = await getPipelineById(id);
+    if (!targetPipe) {
+      sendError(res, 404, 'Pipeline not found.');
+      return;
+    }
+    if (!canAccessTenant(actor.tenantScope, targetPipe.tenantId)) {
+      denyTenant(res);
+      return;
+    }
     const summarySchema = z.object({ changeSummary: z.string().trim().min(2).max(240).default('Published version') });
     const parsed = summarySchema.safeParse(req.body ?? {});
     const result = await publishPipelineVersion(
@@ -667,9 +2089,26 @@ v1Router.post('/pipelines/:id/publish', async (req: AuthRequest, res) => {
 
 v1Router.get('/pipeline-versions', async (req: AuthRequest, res) => {
   try {
+    const actor = await checkPermissionOrDeny(req, res, 'workspace:read');
+    if (!actor) return;
     const pipelineId = parseOptionalId(req.query.pipelineId);
+    if (pipelineId !== undefined) {
+      const targetPipe = await getPipelineById(pipelineId);
+      if (!targetPipe) {
+        sendError(res, 404, 'Pipeline not found.');
+        return;
+      }
+      if (!canAccessTenant(actor.tenantScope, targetPipe.tenantId)) {
+        denyTenant(res);
+        return;
+      }
+    }
     const rows = await listPipelineVersions(pipelineId);
-    res.json({ versions: rows });
+    const scoped =
+      actor.tenantScope.mode === 'all'
+        ? rows
+        : rows.filter((v) => canAccessTenant(actor.tenantScope, v.tenantId));
+    res.json({ versions: scoped });
   } catch (error) {
     sendError(res, 500, error instanceof Error ? error.message : 'Failed to load pipeline versions.');
   }
@@ -681,11 +2120,22 @@ v1Router.get('/pipeline-templates', (_req: AuthRequest, res) => {
 
 v1Router.get('/pipelines/:id/versions/diff', async (req: AuthRequest, res) => {
   try {
+    const actor = await checkPermissionOrDeny(req, res, 'workspace:read');
+    if (!actor) return;
     const pipelineId = parseOptionalId(req.params.id);
     const baseVersion = parseOptionalId(req.query.base);
     const targetVersion = parseOptionalId(req.query.target);
     if (!pipelineId || !baseVersion || !targetVersion) {
       sendError(res, 400, 'pipeline id, base, and target version numbers are required.');
+      return;
+    }
+    const targetPipe = await getPipelineById(pipelineId);
+    if (!targetPipe) {
+      sendError(res, 404, 'Pipeline not found.');
+      return;
+    }
+    if (!canAccessTenant(actor.tenantScope, targetPipe.tenantId)) {
+      denyTenant(res);
       return;
     }
     const versions = await listPipelineVersions(pipelineId);
@@ -715,6 +2165,15 @@ v1Router.post('/pipelines/:id/rollback', async (req: AuthRequest, res) => {
     const id = parseOptionalId(req.params.id);
     if (!id) {
       sendError(res, 400, 'Invalid pipeline id.');
+      return;
+    }
+    const targetPipe = await getPipelineById(id);
+    if (!targetPipe) {
+      sendError(res, 404, 'Pipeline not found.');
+      return;
+    }
+    if (!canAccessTenant(actor.tenantScope, targetPipe.tenantId)) {
+      denyTenant(res);
       return;
     }
     const parsed = rollbackPipelineVersionSchema.safeParse(req.body);
@@ -753,6 +2212,15 @@ v1Router.post('/pipelines/:id/backfill', async (req: AuthRequest, res) => {
     const id = parseOptionalId(req.params.id);
     if (!id) {
       sendError(res, 400, 'Invalid pipeline id.');
+      return;
+    }
+    const targetPipe = await getPipelineById(id);
+    if (!targetPipe) {
+      sendError(res, 404, 'Pipeline not found.');
+      return;
+    }
+    if (!canAccessTenant(actor.tenantScope, targetPipe.tenantId)) {
+      denyTenant(res);
       return;
     }
     const parsed = backfillPipelineSchema.safeParse(req.body);
@@ -839,14 +2307,15 @@ v1Router.post('/pipelines/:id/backfill', async (req: AuthRequest, res) => {
 // Executions
 v1Router.get('/executions', async (req: AuthRequest, res) => {
   try {
-    const actor = await checkPermissionOrDeny(req, res, 'audit:read');
+    const actor = await checkPermissionOrDeny(req, res, 'workspace:read');
     if (!actor) return;
     const tenantId = parseOptionalId(req.query.tenantId);
+    const pipelineId = parseOptionalId(req.query.pipelineId);
     if (tenantId !== undefined && !canAccessTenant(actor.tenantScope, tenantId)) {
       denyTenant(res);
       return;
     }
-    const rows = await listExecutions(tenantId, actor.tenantScope);
+    const rows = await listExecutions(tenantId, actor.tenantScope, pipelineId);
     res.json({ executions: rows });
   } catch (error) {
     sendError(res, 500, error instanceof Error ? error.message : 'Failed to load executions.');
@@ -860,6 +2329,15 @@ v1Router.post('/pipelines/:id/execute', async (req: AuthRequest, res) => {
     const id = parseOptionalId(req.params.id);
     if (!id) {
       sendError(res, 400, 'Invalid pipeline id.');
+      return;
+    }
+    const targetPipe = await getPipelineById(id);
+    if (!targetPipe) {
+      sendError(res, 404, 'Pipeline not found.');
+      return;
+    }
+    if (!canAccessTenant(actor.tenantScope, targetPipe.tenantId)) {
+      denyTenant(res);
       return;
     }
     const triggerSchema = z.object({
@@ -880,19 +2358,54 @@ v1Router.post('/pipelines/:id/execute', async (req: AuthRequest, res) => {
       return;
     }
 
+    const graphRecord = await getPipelineGraph(id);
+    const compiledGraph =
+      graphRecord && Array.isArray(graphRecord.nodes) && graphRecord.nodes.length > 0
+        ? compileExecutionPlan({
+            nodes: graphRecord.nodes as unknown as PipelineNodeDef[],
+            edges: (graphRecord.edges ?? []) as unknown as PipelineEdgeDef[],
+          })
+        : null;
+
+    if (compiledGraph && !compiledGraph.valid) {
+      sendError(
+        res,
+        400,
+        compiledGraph.validation.issues.find((i) => i.severity === 'error')?.message ??
+          'Pipeline DAG validation failed.',
+      );
+      return;
+    }
+
+    const derivedSourceTable =
+      queued.pipeline.sourceTable ||
+      (compiledGraph?.sourceObjects ?? [])
+        .map((s) => (s.schema ? `${s.schema}.${s.table}` : s.table))
+        .join(', ');
+
     const dispatch = await submitExecutionToWorker({
       executionCode: queued.execution.executionCode,
       tenantId: queued.pipeline.tenantId,
       pipelineId: queued.pipeline.id,
+      pipelineCode: queued.pipeline.code,
       pipelineVersionNumber: queued.pipeline.currentVersion,
       extractionStrategy: queued.pipeline.extractionStrategy,
       loadStrategy: queued.pipeline.loadStrategy,
-      sourceTable: queued.pipeline.sourceTable,
+      sourceTable: derivedSourceTable,
       destinationTable: queued.pipeline.destinationTable,
       batchSize: queued.pipeline.batchSize,
       parallelism: queued.pipeline.parallelism,
       windowStart: parsed.success ? parsed.data.windowStart : undefined,
       windowEnd: parsed.success ? parsed.data.windowEnd : undefined,
+      ...(compiledGraph
+        ? {
+            sourceObjects: compiledGraph.sourceObjects,
+            executionPlan: {
+              stages: compiledGraph.validation.stages,
+              steps: compiledGraph.steps as unknown as Array<Record<string, unknown>>,
+            },
+          }
+        : {}),
     });
 
     await writeAuditLog({
@@ -916,7 +2429,7 @@ v1Router.post('/pipelines/:id/execute', async (req: AuthRequest, res) => {
 // Data Quality
 v1Router.get('/quality-rules', async (req: AuthRequest, res) => {
   try {
-    const actor = await checkPermissionOrDeny(req, res, 'audit:read');
+    const actor = await checkPermissionOrDeny(req, res, 'workspace:read');
     if (!actor) return;
     const tenantId = parseOptionalId(req.query.tenantId);
     if (tenantId !== undefined && !canAccessTenant(actor.tenantScope, tenantId)) {
@@ -1005,8 +2518,10 @@ const RESERVED_SETTING_KEYS = new Set([
   'cdc_streams',
 ]);
 
-v1Router.get('/settings', async (_req: AuthRequest, res) => {
+v1Router.get('/settings', async (req: AuthRequest, res) => {
   try {
+    const actor = await checkPermissionOrDeny(req, res, 'settings:manage');
+    if (!actor) return;
     const settings = await getSettings();
     const sanitized: Record<string, Record<string, unknown>> = {};
     for (const [k, v] of Object.entries(settings)) {
@@ -1053,8 +2568,10 @@ v1Router.put('/settings/:key', async (req: AuthRequest, res) => {
 });
 
 // Phase 4: Workers, Live Airflow DAG Sync & Alerting Webhooks
-v1Router.get('/workers', async (_req: AuthRequest, res) => {
+v1Router.get('/workers', async (req: AuthRequest, res) => {
   try {
+    const actor = await checkPermissionOrDeny(req, res, 'workspace:read');
+    if (!actor) return;
     const workers = await listWorkers();
     res.json({ workers });
   } catch (error) {
@@ -1062,10 +2579,17 @@ v1Router.get('/workers', async (_req: AuthRequest, res) => {
   }
 });
 
-v1Router.get('/airflow/dags', async (_req: AuthRequest, res) => {
+v1Router.get('/airflow/dags', async (req: AuthRequest, res) => {
   try {
+    const actor = await checkPermissionOrDeny(req, res, 'workspace:read');
+    if (!actor) return;
+    const tenantId = parseOptionalId(req.query.tenantId);
+    if (tenantId !== undefined && !canAccessTenant(actor.tenantScope, tenantId)) {
+      denyTenant(res);
+      return;
+    }
     const [pipelineRows, remote, syncState] = await Promise.all([
-      listPipelines(),
+      listPipelines(tenantId, actor.tenantScope),
       fetchAirflowDags(),
       getAirflowSyncState(),
     ]);
@@ -1179,8 +2703,10 @@ v1Router.patch('/airflow/dags/:dagId/pause', async (req: AuthRequest, res) => {
   }
 });
 
-v1Router.get('/alerts/channels', async (_req: AuthRequest, res) => {
+v1Router.get('/alerts/channels', async (req: AuthRequest, res) => {
   try {
+    const actor = await checkPermissionOrDeny(req, res, 'settings:manage');
+    if (!actor) return;
     const channels = await listAlertChannels();
     res.json({ channels });
   } catch (error) {
@@ -1231,7 +2757,7 @@ v1Router.post('/alerts/channels/:id/test', async (req: AuthRequest, res) => {
       target: record.target,
       event: 'test_notification',
       severity: 'INFO',
-      title: 'Meridian DataOps Test Alert',
+      title: 'Meridian Test Alert',
       message: `Connectivity verification requested by ${actor.user.email} for channel "${record.channel.name}".`,
       resource: record.channel.name,
     });
@@ -1273,9 +2799,14 @@ v1Router.delete('/alerts/channels/:id', async (req: AuthRequest, res) => {
 });
 
 // Phase 5: Column-Level Lineage, Automated Schema Drift Polling & Data Contracts
-v1Router.get('/lineage/graph', async (_req: AuthRequest, res) => {
+v1Router.get('/lineage/graph', async (req: AuthRequest, res) => {
   try {
-    const [pipelineRows, assets] = await Promise.all([listPipelines(), listMetadataAssets()]);
+    const actor = await checkPermissionOrDeny(req, res, 'workspace:read');
+    if (!actor) return;
+    const [pipelineRows, assets] = await Promise.all([
+      listPipelines(undefined, actor.tenantScope),
+      listMetadataAssets(undefined, actor.tenantScope),
+    ]);
     const edges: ColumnLineageEdge[] = [];
     for (const p of pipelineRows) {
       const matched = assets.find((a) => {
@@ -1322,9 +2853,14 @@ v1Router.post('/lineage/parse', (req: AuthRequest, res) => {
   res.json(result);
 });
 
-v1Router.get('/schema-drift/status', async (_req: AuthRequest, res) => {
+v1Router.get('/schema-drift/status', async (req: AuthRequest, res) => {
   try {
-    const [changes, pollState] = await Promise.all([listSchemaChanges(), getDriftPollState()]);
+    const actor = await checkPermissionOrDeny(req, res, 'workspace:read');
+    if (!actor) return;
+    const [changes, pollState] = await Promise.all([
+      listSchemaChanges(undefined, actor.tenantScope),
+      getDriftPollState(),
+    ]);
     res.json({
       pollState,
       summary: {
@@ -1452,13 +2988,15 @@ v1Router.patch('/schema-changes/:id/resolve', async (req: AuthRequest, res) => {
   }
 });
 
-v1Router.get('/contracts', async (_req: AuthRequest, res) => {
+v1Router.get('/contracts', async (req: AuthRequest, res) => {
   try {
+    const actor = await checkPermissionOrDeny(req, res, 'workspace:read');
+    if (!actor) return;
     const [contracts, assets, executions, changes] = await Promise.all([
       listDataContracts(),
-      listMetadataAssets(),
-      listExecutions(),
-      listSchemaChanges(),
+      listMetadataAssets(undefined, actor.tenantScope),
+      listExecutions(undefined, actor.tenantScope),
+      listSchemaChanges(undefined, actor.tenantScope),
     ]);
     const evaluated = contracts.map((c) => ({
       ...c,
@@ -1556,8 +3094,10 @@ v1Router.delete('/contracts/:id', async (req: AuthRequest, res) => {
 });
 
 // Phase 6: CDC Log Readers, Git Integration & Environment Promotion Approvals
-v1Router.get('/cdc/streams', async (_req: AuthRequest, res) => {
+v1Router.get('/cdc/streams', async (req: AuthRequest, res) => {
   try {
+    const actor = await checkPermissionOrDeny(req, res, 'workspace:read');
+    if (!actor) return;
     const streams = await listCdcStreams();
     res.json({
       workerConfigured: Boolean(process.env['ETL_WORKER_API_URL']?.trim()),
@@ -1657,8 +3197,10 @@ v1Router.delete('/cdc/streams/:id', async (req: AuthRequest, res) => {
   }
 });
 
-v1Router.get('/git/config', async (_req: AuthRequest, res) => {
+v1Router.get('/git/config', async (req: AuthRequest, res) => {
   try {
+    const actor = await checkPermissionOrDeny(req, res, 'settings:manage');
+    if (!actor) return;
     const config = await getGitConfig();
     res.json({ config });
   } catch (error) {
@@ -1711,13 +3253,24 @@ v1Router.put('/git/config', async (req: AuthRequest, res) => {
 
 v1Router.get('/git/export/:pipelineId', async (req: AuthRequest, res) => {
   try {
+    const actor = await checkPermissionOrDeny(req, res, 'workspace:read');
+    if (!actor) return;
     const pipelineId = parseOptionalId(req.params.pipelineId);
     if (!pipelineId) {
       sendError(res, 400, 'Valid pipelineId is required.');
       return;
     }
+    const targetPipe = await getPipelineById(pipelineId);
+    if (!targetPipe) {
+      sendError(res, 404, 'Pipeline not found.');
+      return;
+    }
+    if (!canAccessTenant(actor.tenantScope, targetPipe.tenantId)) {
+      denyTenant(res);
+      return;
+    }
     const [pipelineRows, versionRows, gitConfig] = await Promise.all([
-      listPipelines(),
+      listPipelines(targetPipe.tenantId, actor.tenantScope),
       listPipelineVersions(pipelineId),
       getGitConfig(),
     ]);
@@ -1799,8 +3352,10 @@ v1Router.post('/git/sync', async (req: AuthRequest, res) => {
   }
 });
 
-v1Router.get('/promotions', async (_req: AuthRequest, res) => {
+v1Router.get('/promotions', async (req: AuthRequest, res) => {
   try {
+    const actor = await checkPermissionOrDeny(req, res, 'workspace:read');
+    if (!actor) return;
     const requests = await listPromotionRequests();
     res.json({ promotions: requests });
   } catch (error) {

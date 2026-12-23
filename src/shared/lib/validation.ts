@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { PLATFORM_TENANT_DEFAULTS, PLATFORM_TIMEZONE } from '../config/platform-defaults.ts';
 
 const BLOCKED_METADATA_HOSTS = new Set([
   '169.254.169.254',
@@ -40,20 +41,20 @@ export function isValidCronExpression(expr: string): boolean {
 }
 
 export const createTenantSchema = z.object({
+  name: z.string().trim().min(2, 'Tenant name must be at least 2 characters.').max(120),
+  description: z.string().trim().max(500).optional().default(''),
+  status: z.enum(['active', 'inactive', 'suspended']).optional().default('active'),
+  // Optional legacy fields retained strictly for backward compatibility with older API clients;
+  // timezone, language, storage, concurrency, and retention are always assigned centrally by the backend.
   code: z
     .string()
     .trim()
     .min(2)
     .max(32)
-    .regex(/^[A-Z0-9_-]+$/i, 'Use letters, numbers, hyphens, or underscores.'),
-  name: z.string().trim().min(2).max(120),
-  industry: z.string().trim().min(2).max(80).default('Pharmaceutical'),
-  timezone: z.string().trim().min(2).max(60).default('UTC'),
-  language: z.enum(['en', 'fa']).default('en'),
-  storageQuotaGb: z.number().int().min(10).max(100000).default(500),
-  maxConcurrentPipelines: z.number().int().min(1).max(200).default(10),
-  retentionDays: z.number().int().min(7).max(3650).default(90),
-  environment: z.enum(['development', 'test', 'staging', 'production']).default('production'),
+    .regex(/^[A-Z0-9_-]+$/i, 'Use letters, numbers, hyphens, or underscores.')
+    .optional(),
+  industry: z.string().trim().min(2).max(80).optional(),
+  environment: z.enum(['development', 'test', 'staging', 'production']).optional(),
 });
 
 const connectionTypeEnum = z.enum([
@@ -92,7 +93,8 @@ export const createConnectionSchema = z
       .trim()
       .min(2)
       .max(40)
-      .regex(/^[A-Z0-9_-]+$/i, 'Use letters, numbers, hyphens, or underscores.'),
+      .regex(/^[A-Z0-9_-]+$/i, 'Use letters, numbers, hyphens, or underscores.')
+      .optional(),
     name: z.string().trim().min(2).max(120),
     type: connectionTypeEnum,
     role: z.enum(['source', 'destination', 'both']).default('source'),
@@ -156,12 +158,14 @@ export const updateConnectionSchema = z.object({
 
 export const createPipelineSchema = z.object({
   tenantId: z.number().int().positive(),
+  // Optional for backward compatibility with older API clients; generated automatically when omitted.
   code: z
     .string()
     .trim()
     .min(2)
     .max(60)
-    .regex(/^[A-Z0-9_-]+$/i, 'Use letters, numbers, hyphens, or underscores.'),
+    .regex(/^[A-Z0-9_-]+$/i, 'Use letters, numbers, hyphens, or underscores.')
+    .optional(),
   name: z.string().trim().min(2).max(140),
   description: z.string().trim().max(500).default(''),
   pipelineType: z
@@ -171,9 +175,9 @@ export const createPipelineSchema = z.object({
   owner: z.string().trim().max(100).default('Data Engineering'),
   tags: z.array(z.string().trim().max(32)).max(12).default([]),
   sourceConnectionId: z.number().int().positive().nullable().optional(),
-  sourceTable: z.string().trim().min(1).max(200),
+  sourceTable: z.string().trim().max(200).optional().default(''),
   destinationConnectionId: z.number().int().positive().nullable().optional(),
-  destinationTable: z.string().trim().min(1).max(200),
+  destinationTable: z.string().trim().max(200).optional().default(''),
   extractionStrategy: z
     .enum(['full', 'watermark', 'composite_watermark', 'key_range', 'time_window', 'cdc', 'snapshot'])
     .default('watermark'),
@@ -417,7 +421,7 @@ export const savePipelineScheduleSchema = z.object({
   dayOfWeek: z.number().int().min(0).max(6).nullable().optional(),
   dayOfMonth: z.number().int().min(1).max(31).nullable().optional(),
   oneTimeAt: z.string().trim().max(64).nullable().optional(),
-  timezone: z.string().trim().min(1).max(64).default('UTC'),
+  timezone: z.string().trim().min(1).max(64).default(PLATFORM_TIMEZONE),
   startDate: z.string().trim().max(64).nullable().optional(),
   endDate: z.string().trim().max(64).nullable().optional(),
   retryCount: z.number().int().min(0).max(10).default(2),
@@ -457,3 +461,143 @@ export const updateNotificationSchema = z.object({
   status: z.enum(['unread', 'reviewed', 'approved', 'dismissed']),
 });
 
+export const userRoleEnum = z.enum([
+  'platform_admin',
+  'tenant_admin',
+  'data_engineer',
+  'operator',
+  'data_analyst',
+  'data_steward',
+  'auditor',
+]);
+
+export const tenantRoleEnum = z.enum([
+  'tenant_admin',
+  'data_engineer',
+  'operator',
+  'data_analyst',
+  'data_steward',
+  'auditor',
+]);
+
+export const updateTenantSchema = z.object({
+  code: z
+    .string()
+    .trim()
+    .min(2)
+    .max(32)
+    .regex(/^[A-Z0-9_-]+$/i, 'Use letters, numbers, hyphens, or underscores.')
+    .optional(),
+  name: z.string().trim().min(2).max(120).optional(),
+  description: z.string().trim().max(500).optional(),
+  industry: z.string().trim().min(2).max(80).optional(),
+  storageQuotaGb: z.number().int().min(0).max(100000).optional(),
+  maxConcurrentPipelines: z.number().int().min(0).max(200).optional(),
+  retentionDays: z.number().int().min(0).max(3650).optional(),
+  environment: z.enum(['development', 'test', 'staging', 'production']).optional(),
+  status: z.enum(['active', 'inactive', 'suspended']).optional(),
+});
+
+export { PLATFORM_TENANT_DEFAULTS };
+
+const usernameRegex = /^[a-zA-Z0-9._-]+$/;
+
+export const loginSchema = z.object({
+  username: z
+    .string()
+    .trim()
+    .min(2, 'Enter your username.')
+    .max(64, 'Username is too long.')
+    .regex(usernameRegex, 'Use letters, numbers, dots, hyphens, or underscores.'),
+  password: z.string().min(1, 'Enter your password.').max(128),
+  rememberMe: z.boolean().optional().default(false),
+  provider: z.enum(['local', 'ldap']).optional().default('local'),
+});
+
+export const setupAdminSchema = z.object({
+  username: z
+    .string()
+    .trim()
+    .min(3, 'Username must be at least 3 characters.')
+    .max(64)
+    .regex(usernameRegex, 'Use letters, numbers, dots, hyphens, or underscores.'),
+  displayName: z.string().trim().min(2).max(120).optional().default('Administrator'),
+  password: z.string().min(8, 'Password must be at least 8 characters.').max(128),
+});
+
+export const resetUserPasswordSchema = z.object({
+  password: z.string().min(8, 'Password must be at least 8 characters.').max(128),
+});
+
+export const createUserSchema = z.object({
+  displayName: z.string().trim().min(2).max(120),
+  username: z
+    .string()
+    .trim()
+    .min(3, 'Username must be at least 3 characters.')
+    .max(64)
+    .regex(usernameRegex, 'Use letters, numbers, dots, hyphens, or underscores.'),
+  authProvider: z.enum(['local', 'ldap']).default('local'),
+  ldapDn: z.string().trim().max(300).optional().default(''),
+  email: z
+    .string()
+    .trim()
+    .max(200)
+    .optional()
+    .default('')
+    .refine((val) => !val || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(val), {
+      message: 'Enter a valid email address or leave blank.',
+    }),
+  initialPassword: z.string().min(8, 'Password must be at least 8 characters.').max(128).optional(),
+  status: z.enum(['active', 'disabled']).default('active'),
+  role: userRoleEnum.default('data_analyst'),
+  tenantAssignments: z
+    .array(
+      z.object({
+        tenantId: z.number().int().positive(),
+        role: tenantRoleEnum,
+      }),
+    )
+    .max(50)
+    .default([]),
+});
+
+export const updateUserSchema = z.object({
+  displayName: z.string().trim().min(2).max(120).optional(),
+  email: z
+    .string()
+    .trim()
+    .max(200)
+    .optional()
+    .refine((val) => val === undefined || !val || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(val), {
+      message: 'Enter a valid email address or leave blank.',
+    }),
+  authProvider: z.enum(['local', 'ldap']).optional(),
+  ldapDn: z.string().trim().max(300).optional(),
+  status: z.enum(['active', 'disabled']).optional(),
+  role: userRoleEnum.optional(),
+});
+
+export const updateUserTenantsSchema = z.object({
+  assignments: z
+    .array(
+      z.object({
+        tenantId: z.number().int().positive(),
+        role: tenantRoleEnum,
+      }),
+    )
+    .max(50),
+});
+
+export const updateScheduleStatusSchema = z.object({
+  enabled: z.boolean(),
+});
+
+export const connectionPreviewSchema = z.object({
+  database: z.string().trim().min(1).max(128).optional(),
+  schema: z.string().trim().min(1).max(128).optional(),
+  table: z.string().trim().min(1).max(128).optional(),
+  columns: z.array(z.string().trim().min(1).max(128)).max(200).optional(),
+  customSql: z.string().trim().max(8000).optional(),
+  limit: z.number().int().min(1).max(200).default(25),
+});

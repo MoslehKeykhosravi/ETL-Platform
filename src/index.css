@@ -5,6 +5,145 @@
   --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
   --font-fa: "Estedad", "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+  /* Centralized semantic tokens exposed to Tailwind utilities */
+  --color-canvas: var(--gradian-canvas);
+  --color-surface: var(--gradian-surface);
+  --color-surface-subtle: var(--gradian-surface-subtle);
+  --color-surface-muted: var(--gradian-surface-muted);
+  --color-surface-hover: var(--gradian-surface-hover);
+  --color-line: var(--gradian-border);
+  --color-line-subtle: var(--gradian-border-subtle);
+  --color-line-strong: var(--gradian-border-strong);
+  --color-ink: var(--gradian-text);
+  --color-ink-secondary: var(--gradian-text-secondary);
+  --color-ink-muted: var(--gradian-text-muted);
+  --color-ink-subtle: var(--gradian-text-subtle);
+  --color-accent-soft: var(--gradian-primary-soft);
+  --color-accent-ink: var(--gradian-primary-ink);
+  --color-obsidian: var(--gradian-obsidian);
+}
+
+:root {
+  /* Palette — light mode (sampled from Cinnagen Gradian reference) */
+  --gradian-canvas: #efeff3;
+  --gradian-surface: #ffffff;
+  --gradian-surface-subtle: #f7f7fa;
+  --gradian-surface-muted: #f1f1f5;
+  --gradian-surface-hover: #f5f4f9;
+
+  --gradian-border: #e5e5ec;
+  --gradian-border-subtle: #f0f0f5;
+  --gradian-border-strong: #d4d4df;
+
+  --gradian-text: #101116;
+  --gradian-text-secondary: #434756;
+  --gradian-text-muted: #6f7384;
+  --gradian-text-subtle: #979baa;
+
+  --gradian-primary: #7c3aed;
+  --gradian-primary-hover: #6d28d9;
+  --gradian-primary-soft: #f4f2fe;
+  --gradian-primary-soft-hover: #eae5fd;
+  --gradian-primary-border: #ddd6fe;
+  --gradian-primary-ink: #5b21b6;
+
+  --gradian-obsidian: #100f13;
+  --gradian-obsidian-hover: #222126;
+  --gradian-obsidian-fg: #ffffff;
+
+  --gradian-success: #059669;
+  --gradian-warning: #d97706;
+  --gradian-danger: #e11d48;
+  --gradian-info: #0284c7;
+
+  /* Radii */
+  --gradian-radius-shell: 28px;
+  --gradian-radius-hero: 24px;
+  --gradian-radius-card: 20px;
+  --gradian-radius-popover: 16px;
+  --gradian-radius-control: 12px;
+  --gradian-radius-sm: 8px;
+  --gradian-radius-pill: 9999px;
+
+  /* Typography scale — refined density aligned with Cinnagen Gradian */
+  --gradian-fs-hero: 1.25rem;          /* 20px */
+  --gradian-fs-page-title: 0.9375rem;  /* 15px */
+  --gradian-fs-card-title: 0.8125rem;  /* 13px */
+  --gradian-fs-dialog-title: 0.9375rem;/* 15px */
+  --gradian-fs-nav: 0.78125rem;        /* 12.5px */
+  --gradian-fs-body: 0.78125rem;       /* 12.5px */
+  --gradian-fs-table-body: 0.75rem;    /* 12px */
+  --gradian-fs-table-head: 0.65625rem; /* 10.5px */
+  --gradian-fs-label: 0.71875rem;      /* 11.5px */
+  --gradian-fs-input: 0.75rem;         /* 12px */
+  --gradian-fs-btn: 0.75rem;           /* 12px */
+  --gradian-fs-btn-sm: 0.71875rem;     /* 11.5px */
+  --gradian-fs-meta: 0.6875rem;        /* 11px */
+  --gradian-fs-badge: 0.625rem;        /* 10px */
+
+  /* Component dimensions */
+  --gradian-sidebar-w: 252px;
+  --gradian-sidebar-collapsed-w: 72px;
+  --gradian-header-h: 60px;
+  --gradian-control-h: 34px;
+  --gradian-control-h-sm: 30px;
+  --gradian-table-head-h: 36px;
+  --gradian-table-row-h: 44px;
+
+  /* Elevation & shadows */
+  --gradian-shadow-card: 0 2px 14px -6px rgba(16, 17, 22, 0.055), 0 1px 2px rgba(16, 17, 22, 0.025);
+  --gradian-shadow-card-hover: 0 10px 26px -10px rgba(16, 17, 22, 0.1), 0 2px 6px rgba(124, 58, 237, 0.06);
+  --gradian-shadow-popover: 0 16px 40px -12px rgba(16, 17, 22, 0.16), 0 2px 6px rgba(16, 17, 22, 0.04);
+  --gradian-shadow-modal: 0 26px 64px -16px rgba(16, 17, 22, 0.28);
+  --gradian-shadow-active-nav: 0 6px 16px -6px rgba(16, 15, 19, 0.42);
+  --gradian-shadow-primary: 0 4px 14px -4px rgba(124, 58, 237, 0.42);
+  --gradian-focus-ring: 0 0 0 3px rgba(124, 58, 237, 0.22);
+
+  /* Motion */
+  --gradian-ease: cubic-bezier(0.16, 1, 0.3, 1);
+  --gradian-duration-fast: 150ms;
+  --gradian-duration-base: 200ms;
+
+  /* Z-index layers */
+  --gradian-z-header: 30;
+  --gradian-z-dropdown: 40;
+  --gradian-z-modal: 50;
+  --gradian-z-toast: 60;
+}
+
+html.dark {
+  --gradian-canvas: #07080d;
+  --gradian-surface: #0f1118;
+  --gradian-surface-subtle: #131620;
+  --gradian-surface-muted: #171b26;
+  --gradian-surface-hover: #191d29;
+
+  --gradian-border: #1e2332;
+  --gradian-border-subtle: #161a25;
+  --gradian-border-strong: #2c3347;
+
+  --gradian-text: #f3f4f8;
+  --gradian-text-secondary: #cbd5e1;
+  --gradian-text-muted: #8e95a8;
+  --gradian-text-subtle: #646b80;
+
+  --gradian-primary: #8b5cf6;
+  --gradian-primary-hover: #7c3aed;
+  --gradian-primary-soft: rgba(139, 92, 246, 0.16);
+  --gradian-primary-soft-hover: rgba(139, 92, 246, 0.24);
+  --gradian-primary-border: rgba(139, 92, 246, 0.38);
+  --gradian-primary-ink: #c4b5fd;
+
+  --gradian-obsidian: #ffffff;
+  --gradian-obsidian-hover: #e2e8f0;
+  --gradian-obsidian-fg: #0b0d12;
+
+  --gradian-shadow-card: 0 8px 30px -12px rgba(0, 0, 0, 0.65);
+  --gradian-shadow-card-hover: 0 14px 36px -12px rgba(0, 0, 0, 0.78), 0 0 0 1px rgba(139, 92, 246, 0.22);
+  --gradian-shadow-popover: 0 18px 44px -10px rgba(0, 0, 0, 0.78);
+  --gradian-shadow-modal: 0 28px 70px -14px rgba(0, 0, 0, 0.85);
+  --gradian-shadow-active-nav: 0 6px 18px -6px rgba(255, 255, 255, 0.2);
 }
 
 @layer base {
@@ -19,11 +158,154 @@
 
   body {
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    font-size: var(--gradian-fs-body);
+    line-height: 1.45;
+    background-color: var(--gradian-canvas);
+    color: var(--gradian-text);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
   }
 
   .tabular-nums {
     font-variant-numeric: tabular-nums;
   }
+}
+
+/* Signature Gradian Obsidian Surfaces (exact radial stops sampled from reference) */
+.brand-hero-card {
+  background:
+    radial-gradient(120% 95% at 10% 8%, rgba(88, 66, 138, 0.62) 0%, rgba(56, 45, 83, 0.16) 44%, rgba(16, 15, 18, 0) 70%),
+    radial-gradient(85% 95% at 96% 96%, rgba(120, 114, 128, 0.22) 0%, rgba(16, 15, 18, 0) 58%),
+    linear-gradient(155deg, #171520 0%, #0e0d12 52%, #0a090d 100%);
+}
+
+.dashboard-hero-obsidian {
+  background:
+    radial-gradient(58% 115% at 24% 4%, rgba(114, 82, 186, 0.34) 0%, rgba(46, 34, 78, 0.12) 45%, rgba(10, 11, 16, 0) 72%),
+    radial-gradient(55% 105% at 94% 12%, rgba(168, 108, 68, 0.26) 0%, rgba(75, 48, 30, 0.1) 46%, rgba(10, 11, 16, 0) 72%),
+    radial-gradient(52% 90% at 8% 102%, rgba(20, 184, 166, 0.16) 0%, rgba(20, 184, 166, 0) 56%),
+    linear-gradient(135deg, #13111b 0%, #0c0c11 48%, #0a0a0e 100%);
+}
+
+.gradian-section-banner {
+  background:
+    radial-gradient(62% 145% at 12% 0%, rgba(124, 58, 237, 0.32) 0%, rgba(56, 40, 88, 0.16) 44%, rgba(15, 14, 19, 0) 75%),
+    radial-gradient(52% 130% at 92% 10%, rgba(158, 106, 68, 0.26) 0%, rgba(69, 53, 40, 0.12) 48%, rgba(15, 14, 19, 0) 75%),
+    linear-gradient(125deg, #181423 0%, #100f14 52%, #131114 100%);
+}
+
+/* Subtle Warm & Violet Ambient Corner Glows (matching Open Tasks / Shortcuts cards) */
+.gradian-card-glow-amber {
+  background:
+    radial-gradient(85% 95% at 92% 6%, rgba(254, 215, 170, 0.34) 0%, rgba(255, 247, 237, 0.18) 38%, rgba(255, 255, 255, 0) 70%),
+    var(--gradian-surface);
+}
+
+html.dark .gradian-card-glow-amber {
+  background:
+    radial-gradient(85% 95% at 92% 6%, rgba(245, 158, 11, 0.12) 0%, rgba(245, 158, 11, 0.03) 42%, rgba(15, 17, 24, 0) 72%),
+    var(--gradian-surface);
+}
+
+.gradian-card-glow-violet {
+  background:
+    radial-gradient(90% 100% at 94% 6%, rgba(221, 214, 254, 0.36) 0%, rgba(245, 243, 255, 0.16) 40%, rgba(255, 255, 255, 0) 72%),
+    var(--gradian-surface);
+}
+
+html.dark .gradian-card-glow-violet {
+  background:
+    radial-gradient(90% 100% at 94% 6%, rgba(139, 92, 246, 0.14) 0%, rgba(139, 92, 246, 0.03) 42%, rgba(15, 17, 24, 0) 72%),
+    var(--gradian-surface);
+}
+
+.login-canvas-light {
+  background:
+    radial-gradient(65% 55% at 12% 8%, rgba(237, 233, 254, 0.45) 0%, rgba(255, 255, 255, 0) 65%),
+    radial-gradient(55% 45% at 88% 92%, rgba(224, 242, 254, 0.35) 0%, rgba(255, 255, 255, 0) 65%),
+    #ffffff;
+}
+
+html.dark .login-canvas-dark {
+  background:
+    radial-gradient(65% 55% at 15% 15%, rgba(109, 40, 217, 0.18) 0%, rgba(10, 6, 18, 0) 60%),
+    radial-gradient(55% 55% at 85% 90%, rgba(76, 29, 149, 0.16) 0%, rgba(10, 6, 18, 0) 62%),
+    linear-gradient(145deg, #0c0716 0%, #08060e 58%, #07080d 100%);
+}
+
+.login-arcs-panel {
+  background:
+    radial-gradient(75% 75% at 50% 42%, rgba(255, 255, 255, 0.96) 0%, rgba(243, 239, 255, 0.88) 42%, rgba(224, 215, 254, 0.65) 100%),
+    linear-gradient(160deg, #faf9ff 0%, #ede8ff 50%, #e4dcfe 100%);
+}
+
+html.dark .login-arcs-panel {
+  background:
+    radial-gradient(72% 72% at 50% 44%, rgba(124, 58, 237, 0.24) 0%, rgba(46, 16, 101, 0.2) 45%, rgba(10, 7, 18, 0.98) 100%),
+    linear-gradient(160deg, #120a24 0%, #0b0716 55%, #07060d 100%);
+}
+
+.soft-surface-card {
+  box-shadow: var(--gradian-shadow-card);
+}
+
+.soft-surface-card-hover {
+  transition:
+    box-shadow var(--gradian-duration-base) var(--gradian-ease),
+    border-color var(--gradian-duration-base) var(--gradian-ease),
+    transform var(--gradian-duration-fast) var(--gradian-ease);
+}
+
+.soft-surface-card-hover:hover {
+  box-shadow: var(--gradian-shadow-card-hover);
+}
+
+/* Uniform custom scrollbar matching the video's clean slim dropdown/sidebar scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(111, 115, 132, 0.24);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(111, 115, 132, 0.42);
+}
+
+html.dark ::-webkit-scrollbar-thumb {
+  background: rgba(142, 149, 168, 0.24);
+}
+
+html.dark ::-webkit-scrollbar-thumb:hover {
+  background: rgba(142, 149, 168, 0.42);
+}
+
+@keyframes meridianPopoverIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes dash {
+  to {
+    stroke-dashoffset: -120;
+  }
+}
+
+.meridian-popover-enter {
+  animation: meridianPopoverIn 150ms var(--gradian-ease) both;
 }
 
 @media (prefers-reduced-motion: reduce) {

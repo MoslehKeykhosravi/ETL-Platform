@@ -1,13 +1,25 @@
 import { useEffect, useState } from 'react';
-import { Plus } from 'lucide-react';
+import { Plus, RefreshCw, ShieldCheck } from 'lucide-react';
 import { apiRequest } from '../../shared/api/client';
 import { DEMO_QUALITY_RULES, DEMO_TENANTS } from '../../shared/api/demo-seed';
 import { useApp } from '../../shared/lib/app-context';
 import type { QualityRuleDTO, TenantDTO } from '../../shared/types/platform';
 import { Button } from '../../shared/ui/Button';
+import {
+  SegmentedTabs,
+  Table,
+  TableBody,
+  TableCell,
+  TableContainer,
+  TableHead,
+  TableHeaderCell,
+  TableIdCell,
+  TableRow,
+  TableToolbar,
+} from '../../shared/ui/DataTable';
 import { Dialog } from '../../shared/ui/Dialog';
-import { Field, inputClass } from '../../shared/ui/FormPrimitives';
-import { Panel } from '../../shared/ui/Panel';
+import { EmptyState, Field, inputClass } from '../../shared/ui/FormPrimitives';
+import { SectionHero } from '../../shared/ui/SectionHero';
 import { StatusLabel } from '../../shared/ui/StatusLabel';
 import { QuarantinePage } from './QuarantinePage';
 import { QualityReportsSection } from './QualityReportsSection';
@@ -15,8 +27,8 @@ import { QualityReportsSection } from './QualityReportsSection';
 export function QualityPage() {
   const { isLiveMode, notify, t } = useApp();
   const [activeTab, setActiveTab] = useState<'rules' | 'quarantine' | 'reports'>('rules');
-  const [rules, setRules] = useState<QualityRuleDTO[]>(DEMO_QUALITY_RULES);
-  const [tenants, setTenants] = useState<TenantDTO[]>(DEMO_TENANTS);
+  const [rules, setRules] = useState<QualityRuleDTO[]>(() => (isLiveMode ? [] : DEMO_QUALITY_RULES));
+  const [tenants, setTenants] = useState<TenantDTO[]>(() => (isLiveMode ? [] : DEMO_TENANTS));
   const [open, setOpen] = useState(false);
   const [form, setForm] = useState({
     tenantId: 1,
@@ -73,96 +85,102 @@ export function QualityPage() {
   };
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <h1 className="text-xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">
-            {t.nav.quality}
-          </h1>
-          <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
-            Completeness, uniqueness, validity, freshness checks, and quarantine failure actions.
-          </p>
-        </div>
-        {activeTab === 'rules' && (
-          <Button variant="primary" onClick={() => setOpen(true)}>
-            <Plus className="w-4 h-4" />
-            New Rule
-          </Button>
-        )}
-      </div>
+    <div className="space-y-5">
+      <SectionHero
+        eyebrow="DATA QUALITY"
+        title={t.nav.quality}
+        description="Completeness, uniqueness, validity, freshness checks, and quarantine failure actions."
+        countLabel={`${rules.length} rules`}
+        icon={ShieldCheck}
+      />
 
-      <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg w-fit">
-        {[
-          { id: 'rules', label: 'Validation Rules' },
+      <SegmentedTabs
+        ariaLabel="Quality sections"
+        value={activeTab}
+        onChange={(tab) => setActiveTab(tab)}
+        options={[
+          { id: 'rules', label: 'Validation Rules', count: rules.length },
           { id: 'quarantine', label: 'Quarantined Records' },
           { id: 'reports', label: 'Quality Reports' },
-        ].map((tab) => (
-          <button
-            key={tab.id}
-            type="button"
-            onClick={() => setActiveTab(tab.id as 'rules' | 'quarantine' | 'reports')}
-            className={`px-3 py-1.5 text-xs font-medium rounded-md cursor-pointer whitespace-nowrap ${
-              activeTab === tab.id
-                ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
-                : 'text-slate-600 dark:text-slate-400'
-            }`}
-          >
-            {tab.label}
-          </button>
-        ))}
-      </div>
+        ]}
+      />
 
       {activeTab === 'quarantine' ? (
         <QuarantinePage embedded />
       ) : activeTab === 'reports' ? (
         <QualityReportsSection />
       ) : (
-      <Panel>
-        <div className="overflow-x-auto">
-          <table className="w-full text-sm">
-            <thead>
-              <tr className="border-b border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
-                <th className="text-start font-medium px-5 py-3">Rule</th>
-                <th className="text-start font-medium px-3 py-3">Dimension / Type</th>
-                <th className="text-start font-medium px-3 py-3">Target</th>
-                <th className="text-start font-medium px-3 py-3">On Failure</th>
-                <th className="text-end font-medium px-5 py-3">Last Result</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
-              {rules.length === 0 ? (
+        <TableContainer
+          toolbar={
+            <TableToolbar
+              className="!border-0 !rounded-none !shadow-none !bg-transparent !p-0"
+              title="Validation Rules"
+              subtitle="Completeness, uniqueness, validity, and freshness policies."
+              actions={
+                <>
+                  <Button size="sm" variant="secondary" onClick={() => void load()}>
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    Refresh
+                  </Button>
+                  <Button size="sm" variant="primary" onClick={() => setOpen(true)}>
+                    <Plus className="w-3.5 h-3.5" />
+                    New Rule
+                  </Button>
+                </>
+              }
+            />
+          }
+        >
+          {rules.length === 0 ? (
+            <EmptyState
+              title="No data quality rules defined yet"
+              description="Add completeness, uniqueness, or validity rules to guard downstream datasets."
+              icon={ShieldCheck}
+              action={
+                <Button size="sm" variant="primary" onClick={() => setOpen(true)}>
+                  New Rule
+                </Button>
+              }
+            />
+          ) : (
+            <Table>
+              <TableHead>
                 <tr>
-                  <td colSpan={5} className="px-5 py-10 text-center text-xs text-slate-500">
-                    No data quality rules defined yet.
-                  </td>
+                  <TableHeaderCell className="w-[76px]">ID</TableHeaderCell>
+                  <TableHeaderCell>Rule</TableHeaderCell>
+                  <TableHeaderCell>Dimension / Type</TableHeaderCell>
+                  <TableHeaderCell>Target</TableHeaderCell>
+                  <TableHeaderCell>On Failure</TableHeaderCell>
+                  <TableHeaderCell align="end">Last Result</TableHeaderCell>
                 </tr>
-              ) : (
-                rules.map((r) => (
-                  <tr key={r.id}>
-                    <td className="px-5 py-3.5">
-                      <p className="text-xs font-medium text-slate-900 dark:text-slate-100">{r.name}</p>
-                      <p className="text-[11px] font-mono text-slate-500 mt-0.5">{r.expression}</p>
-                    </td>
-                    <td className="px-3 py-3.5 text-xs text-slate-600 dark:text-slate-300 capitalize">
+              </TableHead>
+              <TableBody>
+                {rules.map((r) => (
+                  <TableRow key={r.id}>
+                    <TableIdCell id={r.id} />
+                    <TableCell className="max-w-[260px]">
+                      <p className="text-[13px] font-medium text-ink truncate">{r.name}</p>
+                      <p className="text-[11px] font-mono text-ink-muted mt-0.5 truncate">{r.expression}</p>
+                    </TableCell>
+                    <TableCell className="text-xs capitalize whitespace-nowrap">
                       {r.dimension.replace(/_/g, ' ')} · {r.ruleType.replace(/_/g, ' ')}
-                    </td>
-                    <td className="px-3 py-3.5 font-mono text-xs text-slate-600 dark:text-slate-400">
+                    </TableCell>
+                    <TableCell mono className="text-ink-muted whitespace-nowrap">
                       {r.targetTable}
                       {r.targetColumn ? `.${r.targetColumn}` : ''}
-                    </td>
-                    <td className="px-3 py-3.5 text-xs text-slate-600 dark:text-slate-300 capitalize">
+                    </TableCell>
+                    <TableCell className="text-xs capitalize whitespace-nowrap">
                       {r.failureAction.replace(/_/g, ' ')}
-                    </td>
-                    <td className="px-5 py-3.5 text-end">
+                    </TableCell>
+                    <TableCell align="end" className="whitespace-nowrap">
                       <StatusLabel status={r.lastStatus} />
-                    </td>
-                  </tr>
-                ))
-              )}
-            </tbody>
-          </table>
-        </div>
-      </Panel>
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          )}
+        </TableContainer>
       )}
 
       <Dialog open={open} title="Create Data Quality Rule" onClose={() => setOpen(false)}>

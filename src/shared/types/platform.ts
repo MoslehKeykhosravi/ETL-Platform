@@ -14,6 +14,7 @@ export interface TenantDTO {
   id: number;
   code: string;
   name: string;
+  description?: string;
   industry: string;
   status: 'active' | 'inactive' | 'suspended';
   timezone: string;
@@ -22,19 +23,35 @@ export interface TenantDTO {
   maxConcurrentPipelines: number;
   retentionDays: number;
   environment: string;
+  userCount?: number;
   connectionCount?: number;
   pipelineCount?: number;
   createdAt: string;
   updatedAt: string;
 }
 
+export interface TenantMembershipDTO {
+  tenantId: number;
+  tenantCode: string;
+  tenantName: string;
+  timezone: string;
+  status: 'active' | 'inactive' | 'suspended';
+  role: UserRole;
+}
+
+export type AuthProviderType = 'local' | 'ldap';
+
 export interface UserDTO {
   id: number;
   uid: string;
+  username: string;
+  authProvider: AuthProviderType;
+  ldapDn?: string | null;
   email: string;
   displayName: string;
   role: UserRole;
   status: string;
+  memberships?: TenantMembershipDTO[];
   lastLoginAt: string | null;
   createdAt: string;
 }
@@ -45,8 +62,10 @@ export type ConnectionType =
   | 'mysql'
   | 'oracle'
   | 'mariadb'
+  | 'sqlite'
   | 'clickhouse'
   | 'duckdb'
+  | 'sharepoint'
   | 'rest_api'
   | 's3'
   | 'parquet'
@@ -288,6 +307,14 @@ export interface ServiceHealthItem {
   configuredVia: string;
 }
 
+export interface DashboardTrendPoint {
+  bucket: string;
+  succeeded: number;
+  failed: number;
+  extracted: number;
+  loaded: number;
+}
+
 export interface DashboardSummaryDTO {
   mode: 'live' | 'preview';
   kpis: {
@@ -306,9 +333,82 @@ export interface DashboardSummaryDTO {
     recordsRejected: number;
     avgDurationMs: number;
     avgFreshnessMinutes: number;
+    successRatePct?: number;
   };
+  trends?: DashboardTrendPoint[];
   infrastructure: ServiceHealthItem[];
   recentExecutions: ExecutionDTO[];
   recentSchemaChanges: SchemaChangeDTO[];
   recentAudit: AuditLogDTO[];
 }
+
+export type DiscoveryObjectType = 'table' | 'view' | 'materialized_view' | 'stored_procedure';
+
+export interface StoredProcedureParameterDTO {
+  name: string;
+  ordinal: number;
+  dataType: string;
+  maxLength: number | null;
+  precision: number | null;
+  scale: number | null;
+  nullable: boolean;
+  hasDefault: boolean;
+  defaultValue: string | null;
+  direction: 'IN' | 'OUT' | 'INOUT';
+}
+
+export type ParameterValueMode = 'constant' | 'dynamic' | 'variable';
+
+export interface StoredProcedureParameterBinding {
+  name: string;
+  dataType: string;
+  direction: 'IN' | 'OUT' | 'INOUT';
+  nullable: boolean;
+  hasDefault?: boolean;
+  valueMode: ParameterValueMode;
+  constantValue?: string | number | boolean | null;
+  upstreamNodeId?: string;
+  upstreamOutputField?: string;
+  variableName?: string;
+}
+
+export type TagEntityType =
+  | 'connection'
+  | 'pipeline'
+  | 'schedule'
+  | 'execution'
+  | 'tenant'
+  | 'infrastructure';
+
+export interface TagDTO {
+  id: number;
+  tenantId: number | null;
+  name: string;
+  slug: string;
+  color: string;
+  description: string | null;
+  usageCount?: number;
+  createdBy: string | null;
+  createdAt: string;
+}
+
+export type NotificationCategory =
+  | 'execution_failure'
+  | 'pipeline_event'
+  | 'connection_issue'
+  | 'schedule'
+  | 'system_alert';
+
+export interface NotificationFeedItemDTO {
+  id: string;
+  category: NotificationCategory;
+  severity: 'info' | 'warning' | 'error' | 'critical';
+  title: string;
+  message: string;
+  resourceType?: string;
+  resourceId?: string | number;
+  route?: string;
+  timestamp: string;
+  read: boolean;
+}
+

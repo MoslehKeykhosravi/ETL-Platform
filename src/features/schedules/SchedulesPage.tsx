@@ -1,46 +1,64 @@
-import { useCallback, useEffect, useState } from 'react';
-import { CalendarClock, Pause, Play, RefreshCw } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { CalendarClock, Eye, Play, RefreshCw } from 'lucide-react';
+import {
+  estimateNextRunAt,
+  formatScheduleRuntime,
+  formatScheduleType,
+} from '../../server/domain/schedule-logic';
 import { apiRequest } from '../../shared/api/client';
-import { DEMO_AIRFLOW_DAGS, DEMO_PIPELINES } from '../../shared/api/demo-seed';
-import { DEMO_SCHEDULES } from '../../shared/api/demo-seed-enterprise';
 import { useApp } from '../../shared/lib/app-context';
 import { formatDateTime } from '../../shared/lib/format';
 import type { AirflowDagSyncRow } from '../../shared/lib/phase4-ops';
+import { useEntityTags } from '../../shared/lib/use-entity-tags';
 import type { PipelineScheduleDTO } from '../../shared/types/enterprise';
 import type { PipelineDTO } from '../../shared/types/platform';
 import { Button } from '../../shared/ui/Button';
-import { Panel } from '../../shared/ui/Panel';
+import {
+  ActionIconButton,
+  SegmentedTabs,
+  Table,
+  TableBody,
+  TableCell,
+  TableContainer,
+  TableHead,
+  TableHeaderCell,
+  TableIdCell,
+  TablePagination,
+  TableRow,
+  TableToolbar,
+} from '../../shared/ui/DataTable';
+import { Dialog } from '../../shared/ui/Dialog';
+import { EmptyState } from '../../shared/ui/FormPrimitives';
+import { SectionHero } from '../../shared/ui/SectionHero';
 import { StatusLabel } from '../../shared/ui/StatusLabel';
+import { TagFilterBar, TagList, TagPicker } from '../../shared/ui/TagManager';
 import { ScheduleModal } from '../designer/ScheduleModal';
-
-interface AirflowSyncState {
-  lastSyncedAt: string | null;
-  status: 'synced' | 'error' | 'not_configured';
-  message: string;
-  remoteDagCount: number;
-  syncedCount: number;
-  missingCount: number;
-  mismatchCount: number;
-  pausedCount: number;
-}
 
 interface AirflowDagsResponse {
   configured: boolean;
   status: 'ok' | 'error' | 'not_configured';
   message: string;
-  syncState: AirflowSyncState | null;
   dags: AirflowDagSyncRow[];
 }
 
 export function SchedulesPage() {
-  const { isLiveMode, infrastructure, locale, notify, t } = useApp();
-  const [pipelines, setPipelines] = useState<PipelineDTO[]>(DEMO_PIPELINES);
-  const [dags, setDags] = useState<AirflowDagSyncRow[]>(DEMO_AIRFLOW_DAGS);
-  const [syncState, setSyncState] = useState<AirflowSyncState | null>(null);
+  const { infrastructure, locale, notify, activeTenantId, globalSearch, t } = useApp();
+  const [pipelines, setPipelines] = useState<PipelineDTO[]>([]);
+  const [dags, setDags] = useState<AirflowDagSyncRow[]>([]);
+  const [schedules, setSchedules] = useState<PipelineScheduleDTO[]>([]);
   const [airflowConfigured, setAirflowConfigured] = useState(false);
   const [syncing, setSyncing] = useState(false);
-  const [busyDagId, setBusyDagId] = useState<string | null>(null);
-  const [schedules, setSchedules] = useState<PipelineScheduleDTO[]>(DEMO_SCHEDULES);
+  const [togglingId, setTogglingId] = useState<number | null>(null);
+  const [triggeringDagId, setTriggeringDagId] = useState<string | null>(null);
+  const [statusFilter, setStatusFilter] = useState<'all' | 'enabled' | 'disabled' | 'unscheduled'>('all');
+  const [localSearch, setLocalSearch] = useState('');
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(10);
+  const [detailTarget, setDetailTarget] = useState<{
+    pipeline: PipelineDTO;
+    schedule: PipelineScheduleDTO | null;
+    dag: AirflowDagSyncRow | null;
+  } | null>(null);
   const [editScheduleTarget, setEditScheduleTarget] = useState<{
     pipelineId: number;
     pipelineName: string;
@@ -50,45 +68,50 @@ export function SchedulesPage() {
   const airflow = infrastructure.find((i) => i.id === 'airflow');
 
   const load = useCallback(async () => {
-    if (!isLiveMode) {
-      setPipelines(DEMO_PIPELINES);
-      setDags(DEMO_AIRFLOW_DAGS);
-      setSchedules(DEMO_SCHEDULES);
-      setSyncState(null);
-      setAirflowConfigured(false);
-      return;
-    }
     try {
+      const tenantQuery = typeof activeTenantId === 'number' ? `?tenantId=${activeTenantId}` : '';
       const [pipeRes, dagRes, schRes] = await Promise.all([
-        apiRequest<{ pipelines: PipelineDTO[] }>('/pipelines'),
-        apiRequest<AirflowDagsResponse>('/airflow/dags'),
-        apiRequest<{ schedules: PipelineScheduleDTO[] }>('/schedules').catch(() => ({ schedules: [] })),
+        apiRequest<{ pipelines: PipelineDTO[] }>(`/pipelines${tenantQuery}`),
+        apiRequest<AirflowDagsResponse>('/airflow/dags').catch(() => ({
+          configured: false,
+          status: 'not_configured' as const,
+          message: '',
+          dags: [],
+        })),
+        apiRequest<{ schedules: PipelineScheduleDTO[] }>(`/schedules${tenantQuery}`).catch(() => ({
+          schedules: [],
+        })),
       ]);
       setPipelines(pipeRes.pipelines);
       setDags(dagRes.dags);
       setSchedules(schRes.schedules);
-      setSyncState(dagRes.syncState);
       setAirflowConfigured(dagRes.configured);
-    } catch {
-      setPipelines([]);
-      setDags([]);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Failed to load schedules.', 'error');
     }
-  }, [isLiveMode]);
+  }, [activeTenantId, notify]);
 
   useEffect(() => {
     void load();
   }, [load]);
 
+  const scheduleIds = useMemo(() => schedules.map((s) => s.id), [schedules]);
+  const {
+    availableTags,
+    selectedTagId,
+    setSelectedTagId,
+    getTagsFor,
+    matchesTagFilter,
+    createTag,
+    assignTag,
+    unassignTag,
+  } = useEntityTags('schedule', scheduleIds);
+
   const handleSync = async () => {
-    if (!isLiveMode) {
-      notify('Preview mode: Sign in with Google to run live Apache Airflow DAG sync.', 'warning');
-      return;
-    }
     setSyncing(true);
     try {
       const res = await apiRequest<AirflowDagsResponse>('/airflow/sync', { method: 'POST' });
       setDags(res.dags);
-      setSyncState(res.syncState);
       setAirflowConfigured(res.configured);
       notify(res.message, res.status === 'ok' ? 'success' : 'warning');
     } catch (err) {
@@ -98,258 +121,370 @@ export function SchedulesPage() {
     }
   };
 
-  const handleTrigger = async (dagId: string) => {
-    if (!isLiveMode) {
-      notify(`Preview mode: Configure AIRFLOW_API_URL to trigger ${dagId}.`, 'warning');
-      return;
-    }
-    setBusyDagId(dagId);
+  const handleToggleEnabled = async (schedule: PipelineScheduleDTO) => {
+    const nextEnabled = !schedule.enabled;
+    setTogglingId(schedule.id);
     try {
-      const res = await apiRequest<{ ok: boolean; configured: boolean; message: string }>(
+      const res = await apiRequest<{ schedule: PipelineScheduleDTO; airflowNotice?: string }>(
+        `/schedules/${schedule.id}/status`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({ enabled: nextEnabled }),
+        },
+      );
+      setSchedules((prev) => prev.map((s) => (s.id === schedule.id ? res.schedule : s)));
+      notify(
+        res.airflowNotice
+          ? `Schedule ${nextEnabled ? 'enabled' : 'disabled'}. ${res.airflowNotice}`
+          : `Schedule ${nextEnabled ? 'enabled' : 'disabled'}.`,
+        res.airflowNotice ? 'warning' : 'success',
+      );
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Failed to update schedule status.', 'error');
+    } finally {
+      setTogglingId(null);
+    }
+  };
+
+  const handleTrigger = async (dagId: string) => {
+    setTriggeringDagId(dagId);
+    try {
+      const res = await apiRequest<{ ok: boolean; message: string }>(
         `/airflow/dags/${encodeURIComponent(dagId)}/trigger`,
         { method: 'POST' },
       );
       notify(res.message, res.ok ? 'success' : 'warning');
       await load();
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Failed to trigger Airflow DAG.', 'error');
+      notify(err instanceof Error ? err.message : 'Failed to trigger DAG.', 'error');
     } finally {
-      setBusyDagId(null);
+      setTriggeringDagId(null);
     }
   };
 
-  const handleTogglePause = async (dag: AirflowDagSyncRow) => {
-    const nextPaused = !(dag.isPaused ?? false);
-    if (!isLiveMode) {
-      notify(
-        `Preview mode: Configure AIRFLOW_API_URL to ${nextPaused ? 'pause' : 'resume'} ${dag.dagId}.`,
-        'warning',
-      );
-      return;
-    }
-    setBusyDagId(dag.dagId);
-    try {
-      const res = await apiRequest<{ ok: boolean; configured: boolean; message: string }>(
-        `/airflow/dags/${encodeURIComponent(dag.dagId)}/pause`,
-        {
-          method: 'PATCH',
-          body: JSON.stringify({ isPaused: nextPaused }),
-        },
-      );
-      notify(res.message, res.ok ? 'success' : 'warning');
-      await load();
-    } catch (err) {
-      notify(err instanceof Error ? err.message : 'Failed to update DAG state.', 'error');
-    } finally {
-      setBusyDagId(null);
-    }
-  };
+  const rows = useMemo(() => {
+    const q = (localSearch || globalSearch).trim().toLowerCase();
+    return pipelines
+      .map((p) => {
+        const sch = schedules.find((s) => s.pipelineId === p.id) ?? null;
+        const dag = dags.find((d) => d.pipelineId === p.id) ?? null;
+        return { pipeline: p, schedule: sch, dag };
+      })
+      .filter(({ pipeline, schedule }) => {
+        if (statusFilter === 'enabled' && (!schedule || !schedule.enabled)) return false;
+        if (statusFilter === 'disabled' && (!schedule || schedule.enabled)) return false;
+        if (statusFilter === 'unscheduled' && schedule !== null) return false;
+        if (selectedTagId !== null && (!schedule || !matchesTagFilter(schedule.id))) return false;
+        if (!q) return true;
+        return (
+          String(schedule?.id ?? pipeline.id).includes(q) ||
+          pipeline.name.toLowerCase().includes(q) ||
+          pipeline.code.toLowerCase().includes(q)
+        );
+      });
+  }, [pipelines, schedules, dags, statusFilter, localSearch, globalSearch, selectedTagId, matchesTagFilter]);
 
-  const pipelineById = new Map(pipelines.map((p) => [p.id, p]));
-  const syncedCount = dags.filter((d) => d.syncStatus === 'synced').length;
-  const missingCount = dags.filter((d) => d.syncStatus === 'missing_in_airflow').length;
-  const mismatchCount = dags.filter((d) => d.syncStatus === 'schedule_mismatch').length;
-  const pausedCount = dags.filter((d) => d.syncStatus === 'paused_in_airflow').length;
+  const paged = rows.slice((page - 1) * pageSize, page * pageSize);
+
+  const enabledCount = pipelines.filter((p) => schedules.some((s) => s.pipelineId === p.id && s.enabled)).length;
+  const disabledCount = pipelines.filter((p) => schedules.some((s) => s.pipelineId === p.id && !s.enabled)).length;
+  const unscheduledCount = pipelines.filter((p) => !schedules.some((s) => s.pipelineId === p.id)).length;
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <h1 className="text-xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">
-            {t.nav.schedules}
-          </h1>
-          <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
-            Cron schedules, backfill windows, and live Apache Airflow DAG reconciliation.
-          </p>
-        </div>
-        <div className="flex items-center gap-3">
-          <StatusLabel status={airflowConfigured ? 'connected' : airflow?.status ?? 'not_configured'} />
-          <Button variant="primary" onClick={handleSync} disabled={syncing}>
-            <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
-            {syncing ? 'Syncing...' : 'Sync Airflow DAGs'}
-          </Button>
-        </div>
-      </div>
+    <div className="space-y-5 min-w-0 max-w-full">
+      <SectionHero
+        eyebrow="ORCHESTRATION"
+        title={t.nav.schedules}
+        description="Readable pipeline execution policies with inline status toggles synced to PostgreSQL and Airflow."
+        countLabel={`${pipelines.length} policies`}
+        icon={CalendarClock}
+      />
 
       {!airflowConfigured && airflow?.status !== 'connected' && (
-        <div className="rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/30 px-4 py-3 text-xs text-amber-800 dark:text-amber-300">
-          Apache Airflow is not yet connected (configure <span className="font-mono">AIRFLOW_API_URL</span> and optional <span className="font-mono">AIRFLOW_API_TOKEN</span> or <span className="font-mono">AIRFLOW_API_USER</span>/<span className="font-mono">AIRFLOW_API_PASSWORD</span>). DAG triggers and pause actions report honest unconfigured status until linked.
+        <div className="rounded-[var(--gradian-radius-popover)] border border-amber-200 dark:border-amber-900/60 bg-amber-50/80 dark:bg-amber-950/30 px-4 py-3 text-xs text-amber-800 dark:text-amber-300">
+          Apache Airflow is not yet connected (configure <span className="font-mono">AIRFLOW_API_URL</span>). Schedules are saved in PostgreSQL and will reconcile automatically once Airflow is connected.
         </div>
       )}
 
-      <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-3">
-          <p className="text-[11px] text-slate-500 dark:text-slate-400">Last Sync</p>
-          <p className="text-xs font-medium text-slate-900 dark:text-slate-100 mt-1 tabular-nums">
-            {syncState?.lastSyncedAt ? formatDateTime(syncState.lastSyncedAt, locale) : 'Never synced'}
-          </p>
-        </div>
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-3">
-          <p className="text-[11px] text-slate-500 dark:text-slate-400">Synced DAGs</p>
-          <p className="text-lg font-semibold text-emerald-700 dark:text-emerald-400 tabular-nums mt-0.5">
-            {syncedCount}
-          </p>
-        </div>
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-3">
-          <p className="text-[11px] text-slate-500 dark:text-slate-400">Missing in Airflow</p>
-          <p className="text-lg font-semibold text-slate-900 dark:text-slate-100 tabular-nums mt-0.5">
-            {missingCount}
-          </p>
-        </div>
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-3">
-          <p className="text-[11px] text-slate-500 dark:text-slate-400">Schedule Mismatch</p>
-          <p className="text-lg font-semibold text-amber-700 dark:text-amber-400 tabular-nums mt-0.5">
-            {mismatchCount}
-          </p>
-        </div>
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-3">
-          <p className="text-[11px] text-slate-500 dark:text-slate-400">Paused</p>
-          <p className="text-lg font-semibold text-slate-900 dark:text-slate-100 tabular-nums mt-0.5">
-            {pausedCount}
-          </p>
-        </div>
-      </div>
-
-      <Panel title="Airflow DAG Reconciliation">
-        <div className="overflow-x-auto">
-          <table className="w-full text-sm">
-            <thead>
-              <tr className="border-b border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
-                <th className="text-start font-medium px-5 py-3">Pipeline</th>
-                <th className="text-start font-medium px-3 py-3">Airflow DAG ID</th>
-                <th className="text-start font-medium px-3 py-3">Expected / Remote Cron</th>
-                <th className="text-start font-medium px-3 py-3">Sync Status</th>
-                <th className="text-start font-medium px-3 py-3">Last Outcome</th>
-                <th className="text-end font-medium px-5 py-3">Actions</th>
+      <TableContainer
+        toolbar={
+          <div className="flex flex-col gap-3">
+            <TableToolbar
+              className="!border-0 !rounded-none !shadow-none !bg-transparent !p-0"
+              searchValue={localSearch}
+              onSearchChange={(val) => {
+                setLocalSearch(val);
+                setPage(1);
+              }}
+              searchPlaceholder="Search schedules by ID, pipeline name, or code..."
+              filters={
+                <SegmentedTabs
+                  ariaLabel="Filter schedules by status"
+                  value={statusFilter}
+                  onChange={(val) => {
+                    setStatusFilter(val);
+                    setPage(1);
+                  }}
+                  options={[
+                    { id: 'all', label: 'All', count: pipelines.length },
+                    { id: 'enabled', label: 'Enabled', count: enabledCount },
+                    { id: 'disabled', label: 'Disabled', count: disabledCount },
+                    { id: 'unscheduled', label: 'Unscheduled', count: unscheduledCount },
+                  ]}
+                />
+              }
+              actions={
+                <>
+                  <Button size="sm" variant="secondary" onClick={() => void load()}>
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    Refresh
+                  </Button>
+                  <Button size="sm" variant="primary" onClick={handleSync} disabled={syncing}>
+                    <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
+                    {syncing ? 'Syncing...' : 'Sync Airflow'}
+                  </Button>
+                </>
+              }
+            />
+            <TagFilterBar
+              tags={availableTags}
+              selectedTagId={selectedTagId}
+              onSelect={(id) => {
+                setSelectedTagId(id);
+                setPage(1);
+              }}
+            />
+          </div>
+        }
+        footer={
+          rows.length > 0 ? (
+            <TablePagination
+              page={page}
+              pageSize={pageSize}
+              totalItems={rows.length}
+              onPageChange={setPage}
+              onPageSizeChange={(n) => {
+                setPageSize(n);
+                setPage(1);
+              }}
+            />
+          ) : undefined
+        }
+      >
+        {rows.length === 0 ? (
+          <EmptyState
+            title="No schedule policies found"
+            description="No pipelines matched your current search or filter criteria."
+            icon={CalendarClock}
+          />
+        ) : (
+          <Table>
+            <TableHead>
+              <tr>
+                <TableHeaderCell className="w-[76px]">ID</TableHeaderCell>
+                <TableHeaderCell>Pipeline Name</TableHeaderCell>
+                <TableHeaderCell>Schedule Type</TableHeaderCell>
+                <TableHeaderCell>Runtime</TableHeaderCell>
+                <TableHeaderCell>Tags</TableHeaderCell>
+                <TableHeaderCell>Status</TableHeaderCell>
+                <TableHeaderCell>Last Run</TableHeaderCell>
+                <TableHeaderCell>Next Run</TableHeaderCell>
+                <TableHeaderCell align="end">Actions</TableHeaderCell>
               </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
-              {dags.length === 0 ? (
-                <tr>
-                  <td colSpan={6} className="px-5 py-10 text-center text-xs text-slate-500">
-                    No scheduled pipelines configured yet.
-                  </td>
-                </tr>
-              ) : (
-                dags.map((dag) => {
-                  const pipe = pipelineById.get(dag.pipelineId);
-                  const isBusy = busyDagId === dag.dagId;
-                  return (
-                    <tr key={dag.dagId}>
-                      <td className="px-5 py-3.5">
-                        <p className="text-xs font-medium text-slate-900 dark:text-slate-100">
-                          {dag.pipelineName}
-                        </p>
-                        <p className="text-[11px] font-mono text-slate-500">{dag.pipelineCode}</p>
-                      </td>
-                      <td className="px-3 py-3.5 font-mono text-xs text-slate-700 dark:text-slate-300">
-                        {dag.dagId}
-                      </td>
-                      <td className="px-3 py-3.5 font-mono text-xs text-slate-700 dark:text-slate-300">
-                        <div>{dag.expectedSchedule ?? '—'}</div>
-                        {dag.remoteSchedule && dag.remoteSchedule !== dag.expectedSchedule && (
-                          <div className="text-[11px] text-amber-600 dark:text-amber-400">
-                            remote: {dag.remoteSchedule}
-                          </div>
-                        )}
-                      </td>
-                      <td className="px-3 py-3.5">
-                        <StatusLabel status={dag.syncStatus} />
-                      </td>
-                      <td className="px-3 py-3.5">
-                        <StatusLabel status={dag.lastRunState ?? pipe?.lastExecutionStatus ?? 'untested'} />
-                      </td>
-                      <td className="px-5 py-3.5">
-                        <div className="flex items-center justify-end gap-2">
-                          <Button
-                            variant="secondary"
-                            size="sm"
-                            disabled={isBusy}
-                            onClick={() => handleTrigger(dag.dagId)}
-                          >
-                            <Play className="w-3 h-3" />
-                            Trigger
-                          </Button>
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            disabled={isBusy}
-                            onClick={() => handleTogglePause(dag)}
-                          >
-                            {dag.isPaused ? <Play className="w-3 h-3" /> : <Pause className="w-3 h-3" />}
-                            {dag.isPaused ? 'Resume' : 'Pause'}
-                          </Button>
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })
-              )}
-            </tbody>
-          </table>
-        </div>
-      </Panel>
+            </TableHead>
+            <TableBody>
+              {paged.map(({ pipeline: p, schedule: sch, dag }) => {
+                const typeLabel = sch ? formatScheduleType(sch) : 'Manual Only';
+                const runtimeLabel = sch ? formatScheduleRuntime(sch) : 'On demand';
+                const nextRunIso = sch ? estimateNextRunAt(sch) : null;
+                const lastRunAt = sch?.lastRunAt ?? p.lastExecutedAt ?? null;
+                const lastRunStatus = sch?.lastRunStatus ?? p.lastExecutionStatus ?? null;
+                const isBusy = togglingId === sch?.id;
+                const rowTags = sch ? getTagsFor(sch.id) : [];
 
-      <Panel title="Pipeline Schedule Policies">
-        <div className="overflow-x-auto">
-          <table className="w-full text-sm">
-            <thead>
-              <tr className="border-b border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
-                <th className="text-start font-medium px-5 py-3">Pipeline</th>
-                <th className="text-start font-medium px-3 py-3">Mode / Cron</th>
-                <th className="text-start font-medium px-3 py-3">Timezone</th>
-                <th className="text-start font-medium px-3 py-3">Retries / Concurrency</th>
-                <th className="text-start font-medium px-3 py-3">Status</th>
-                <th className="text-end font-medium px-5 py-3">Configure</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
-              {pipelines.map((p) => {
-                const sch = schedules.find((s) => s.pipelineId === p.id) ?? null;
                 return (
-                  <tr key={p.id}>
-                    <td className="px-5 py-3">
-                      <p className="text-xs font-medium text-slate-900 dark:text-slate-100">{p.name}</p>
-                      <p className="text-[11px] font-mono text-slate-500">{p.code}</p>
-                    </td>
-                    <td className="px-3 py-3 text-xs">
-                      <span className="capitalize font-medium">{sch?.mode.replace(/_/g, ' ') ?? 'manual'}</span>
-                      <span className="ms-2 font-mono text-slate-500" dir="ltr">
-                        {sch?.cronExpression ?? p.scheduleCron ?? '—'}
-                      </span>
-                    </td>
-                    <td className="px-3 py-3 font-mono text-xs text-slate-600 dark:text-slate-400">
-                      {sch?.timezone ?? 'UTC'}
-                    </td>
-                    <td className="px-3 py-3 font-mono text-xs tabular-nums text-slate-600 dark:text-slate-400">
-                      {sch ? `${sch.retryCount} retries · max ${sch.maxConcurrentRuns}` : '—'}
-                    </td>
-                    <td className="px-3 py-3">
-                      <StatusLabel status={sch?.enabled ? 'active' : 'disabled'} />
-                    </td>
-                    <td className="px-5 py-3 text-end">
-                      <Button
-                        size="sm"
-                        variant="secondary"
-                        onClick={() =>
-                          setEditScheduleTarget({
-                            pipelineId: p.id,
-                            pipelineName: p.name,
-                            schedule: sch,
-                          })
-                        }
-                      >
-                        <CalendarClock className="w-3.5 h-3.5" />
-                        {sch ? 'Edit' : 'Set Schedule'}
-                      </Button>
-                    </td>
-                  </tr>
+                  <TableRow
+                    key={p.id}
+                    interactive
+                    selected={detailTarget?.pipeline.id === p.id}
+                    onClick={() => setDetailTarget({ pipeline: p, schedule: sch, dag })}
+                  >
+                    <TableIdCell id={sch?.id ?? null} />
+                    <TableCell className="max-w-[240px]">
+                      <p className="font-medium text-ink truncate" title={p.name}>{p.name}</p>
+                      <p className="text-[11px] font-mono text-ink-muted truncate">{p.code}</p>
+                    </TableCell>
+                    <TableCell className="text-xs font-medium text-ink whitespace-nowrap">
+                      {typeLabel}
+                    </TableCell>
+                    <TableCell className="text-xs text-ink-muted whitespace-nowrap">
+                      {runtimeLabel}
+                    </TableCell>
+                    <TableCell className="min-w-[130px]">
+                      {sch ? (
+                        <div className="flex items-center gap-1 flex-wrap" onClick={(e) => e.stopPropagation()}>
+                          <TagList
+                            tags={rowTags}
+                            maxVisible={2}
+                            emptyLabel=""
+                            onRemove={(tag) => void unassignTag(tag.id, 'schedule', sch.id)}
+                          />
+                          <TagPicker
+                            entityType="schedule"
+                            entityId={sch.id}
+                            availableTags={availableTags}
+                            assignedTags={rowTags}
+                            onAssign={assignTag}
+                            onUnassign={unassignTag}
+                            onCreateTag={createTag}
+                            align="start"
+                          />
+                        </div>
+                      ) : (
+                        <span className="text-[11px] text-ink-subtle">—</span>
+                      )}
+                    </TableCell>
+                    <TableCell className="whitespace-nowrap">
+                      <div onClick={(e) => e.stopPropagation()}>
+                        {sch ? (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void handleToggleEnabled(sch)}
+                            className={`inline-flex items-center gap-2 rounded-md px-2.5 py-1 text-[11px] font-medium border transition-colors cursor-pointer ${
+                              sch.enabled
+                                ? 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300'
+                                : 'border-line bg-surface-muted text-ink-muted'
+                            }`}
+                          >
+                            <span
+                              className={`w-1.5 h-1.5 rounded-full ${
+                                sch.enabled ? 'bg-emerald-500' : 'bg-slate-400'
+                              }`}
+                            />
+                            {sch.enabled ? 'Enabled' : 'Disabled'}
+                          </button>
+                        ) : (
+                          <span className="text-[11px] text-ink-subtle">Unscheduled</span>
+                        )}
+                      </div>
+                    </TableCell>
+                    <TableCell className="text-xs whitespace-nowrap">
+                      {lastRunAt ? (
+                        <div className="space-y-0.5">
+                          <span className="tabular-nums text-ink-secondary block">
+                            {formatDateTime(lastRunAt, locale)}
+                          </span>
+                          {lastRunStatus && <StatusLabel status={lastRunStatus} />}
+                        </div>
+                      ) : (
+                        <span className="text-ink-subtle">—</span>
+                      )}
+                    </TableCell>
+                    <TableCell mono className="text-ink-muted whitespace-nowrap">
+                      {nextRunIso ? formatDateTime(nextRunIso, locale) : '—'}
+                    </TableCell>
+                    <TableCell align="end" className="whitespace-nowrap">
+                      <div className="inline-flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
+                        <ActionIconButton
+                          label={`Inspect ${p.name}`}
+                          onClick={() => setDetailTarget({ pipeline: p, schedule: sch, dag })}
+                        >
+                          <Eye className="w-4 h-4" strokeWidth={1.7} />
+                        </ActionIconButton>
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          onClick={() =>
+                            setEditScheduleTarget({
+                              pipelineId: p.id,
+                              pipelineName: p.name,
+                              schedule: sch,
+                            })
+                          }
+                        >
+                          <CalendarClock className="w-3.5 h-3.5" />
+                          {sch ? 'Edit' : 'Schedule'}
+                        </Button>
+                      </div>
+                    </TableCell>
+                  </TableRow>
                 );
               })}
-            </tbody>
-          </table>
-        </div>
-      </Panel>
+            </TableBody>
+          </Table>
+        )}
+      </TableContainer>
+
+      <Dialog
+        open={Boolean(detailTarget)}
+        title={detailTarget ? detailTarget.pipeline.name : ''}
+        description="Schedule policy and Airflow orchestration details"
+        onClose={() => setDetailTarget(null)}
+        maxWidthClass="max-w-lg"
+      >
+        {detailTarget && (
+          <div className="space-y-4 text-xs">
+            <div className="grid grid-cols-2 gap-3">
+              <div className="rounded-lg border border-line p-3">
+                <p className="text-ink-muted">Schedule Type</p>
+                <p className="mt-1 font-medium text-ink">
+                  {detailTarget.schedule ? formatScheduleType(detailTarget.schedule) : 'Manual Only'}
+                </p>
+              </div>
+              <div className="rounded-lg border border-line p-3">
+                <p className="text-ink-muted">Runtime</p>
+                <p className="mt-1 font-medium text-ink">
+                  {detailTarget.schedule ? formatScheduleRuntime(detailTarget.schedule) : 'On demand'}
+                </p>
+              </div>
+              <div className="rounded-lg border border-line p-3">
+                <p className="text-ink-muted">Airflow DAG ID</p>
+                <p className="mt-1 font-mono text-ink break-all">
+                  {detailTarget.dag?.dagId ?? detailTarget.schedule?.airflowDagId ?? 'Not synced'}
+                </p>
+              </div>
+              <div className="rounded-lg border border-line p-3">
+                <p className="text-ink-muted">Sync Status</p>
+                <div className="mt-1">
+                  <StatusLabel status={detailTarget.dag?.syncStatus ?? 'not_configured'} />
+                </div>
+              </div>
+              <div className="rounded-lg border border-line p-3">
+                <p className="text-ink-muted">Cron Expression</p>
+                <p className="mt-1 font-mono text-ink">
+                  {detailTarget.schedule?.cronExpression ?? '—'}
+                </p>
+              </div>
+              <div className="rounded-lg border border-line p-3">
+                <p className="text-ink-muted">Timezone</p>
+                <p className="mt-1 font-mono text-ink">
+                  {detailTarget.schedule?.timezone ?? 'UTC'}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between pt-2 border-t border-line-subtle">
+              {detailTarget.dag?.dagId ? (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={triggeringDagId === detailTarget.dag.dagId}
+                  onClick={() => void handleTrigger(detailTarget.dag!.dagId)}
+                >
+                  <Play className="w-3.5 h-3.5" />
+                  Trigger DAG
+                </Button>
+              ) : (
+                <span className="text-[11px] text-ink-subtle">Configure Airflow to trigger DAGs directly.</span>
+              )}
+              <Button variant="secondary" onClick={() => setDetailTarget(null)}>
+                Close
+              </Button>
+            </div>
+          </div>
+        )}
+      </Dialog>
 
       <ScheduleModal
         open={Boolean(editScheduleTarget)}
@@ -357,16 +492,8 @@ export function SchedulesPage() {
         pipelineName={editScheduleTarget?.pipelineName ?? ''}
         initialSchedule={editScheduleTarget?.schedule ?? null}
         onClose={() => setEditScheduleTarget(null)}
-        onSaved={(saved) => {
-          setSchedules((prev) => {
-            const idx = prev.findIndex((s) => s.pipelineId === saved.pipelineId);
-            if (idx >= 0) {
-              const next = [...prev];
-              next[idx] = saved;
-              return next;
-            }
-            return [saved, ...prev];
-          });
+        onSaved={() => {
+          void load();
         }}
       />
     </div>

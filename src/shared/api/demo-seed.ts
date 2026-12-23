@@ -710,6 +710,8 @@ export const DEMO_USERS: UserDTO[] = [
   {
     id: 1,
     uid: 'demo-admin',
+    username: 'admin',
+    authProvider: 'local',
     email: 'admin@meridian.example',
     displayName: 'Elena Vance',
     role: 'platform_admin',
@@ -720,6 +722,8 @@ export const DEMO_USERS: UserDTO[] = [
   {
     id: 2,
     uid: 'demo-eng',
+    username: 'sara.lindqvist',
+    authProvider: 'local',
     email: 'sara.lindqvist@novapharma.example',
     displayName: 'Sara Lindqvist',
     role: 'data_engineer',
@@ -730,6 +734,8 @@ export const DEMO_USERS: UserDTO[] = [
   {
     id: 3,
     uid: 'demo-steward',
+    username: 'reza.karimi',
+    authProvider: 'local',
     email: 'reza.karimi@apexbio.example',
     displayName: 'Reza Karimi',
     role: 'data_steward',
@@ -740,6 +746,8 @@ export const DEMO_USERS: UserDTO[] = [
   {
     id: 4,
     uid: 'demo-auditor',
+    username: 'audit',
+    authProvider: 'local',
     email: 'audit@meridian.example',
     displayName: 'Marcus Weber',
     role: 'auditor',
@@ -1059,7 +1067,7 @@ export const DEMO_AIRFLOW_DAGS: AirflowDagSyncRow[] = [
 export const DEMO_ALERT_CHANNELS: AlertChannelDTO[] = [
   {
     id: 'ach_demo_slack',
-    name: 'DataOps Incidents (#etl-alerts)',
+    name: 'Meridian Incidents (#etl-alerts)',
     channelType: 'slack',
     targetMasked: 'https://hooks.slack.com/***X9K2',
     enabled: true,

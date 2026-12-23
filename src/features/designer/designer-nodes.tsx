@@ -1,31 +1,20 @@
 import { memo } from 'react';
 import { Handle, Position, type Node, type NodeProps } from '@xyflow/react';
 import {
-  Activity,
   AlertTriangle,
-  Archive,
-  Bell,
   CheckCircle2,
-  Code2,
-  Database,
-  FileCode2,
-  FileJson,
-  FileSpreadsheet,
-  FileText,
-  Filter,
-  GitBranch,
-  HardDrive,
-  Layers,
   MinusCircle,
   Play,
-  ShieldAlert,
-  ShieldCheck,
-  Sparkles,
-  Table,
   XCircle,
-  Zap,
 } from 'lucide-react';
-import type { ComponentCategory, NodeConfigStatus } from '../../server/domain/component-registry';
+import {
+  getComponentById,
+  type ComponentCategory,
+  type NodeConfigStatus,
+} from '../../server/domain/component-registry';
+import { ConnectorIcon, ObjectTypeIcon } from '../../shared/ui/ConnectorIcon';
+import { PIPELINE_ROLE_TONES, SEMANTIC_TONES } from '../../shared/ui/semantic-colors';
+import { CATEGORY_ROLE_LABEL, PipelineComponentIcon } from './component-icons';
 
 export interface DesignerNodeData extends Record<string, unknown> {
   componentId: string;
@@ -40,109 +29,123 @@ export interface DesignerNodeData extends Record<string, unknown> {
   hasInputs: boolean;
   hasOutputs: boolean;
   runtimeKey?: string;
+  connectionName?: string | null;
+  connectionType?: string | null;
 }
 
 export type DesignerFlowNode = Node<DesignerNodeData, 'etlNode'>;
 
-const CATEGORY_ICON: Record<ComponentCategory, React.ComponentType<{ className?: string }>> = {
-  sources: Database,
-  transformations: Sparkles,
-  data_quality: ShieldCheck,
-  custom_code: Code2,
-  destinations: HardDrive,
-  utilities: Archive,
-};
-
-const COMPONENT_ICON_MAP: Record<string, React.ComponentType<{ className?: string }>> = {
-  src_sqlserver: Database,
-  src_postgresql: Database,
-  src_mysql: Database,
-  src_clickhouse: Database,
-  src_duckdb: Zap,
-  src_parquet: Layers,
-  src_csv: FileText,
-  src_json: FileJson,
-  src_excel: FileSpreadsheet,
-  tr_polars: Zap,
-  tr_duckdb_sql: Table,
-  tr_pyarrow: Layers,
-  tr_pandas: Table,
-  tr_filter_rows: Filter,
-  tr_join: GitBranch,
-  dq_error_classify: ShieldAlert,
-  code_python: FileCode2,
-  code_sql: Code2,
-  util_notify: Bell,
-  util_checkpoint: Activity,
-  util_quarantine_sink: Archive,
-};
-
 const STATUS_STYLE: Record<
   NodeConfigStatus,
-  { border: string; badge: string; text: string; icon: React.ComponentType<{ className?: string }>; label: string }
+  { border: string; badge: string; icon: React.ComponentType<{ className?: string; strokeWidth?: number }>; label: string }
 > = {
   not_configured: {
     border: 'border-amber-300 dark:border-amber-700',
     badge: 'text-amber-700 dark:text-amber-400',
-    text: 'text-amber-700 dark:text-amber-400',
     icon: AlertTriangle,
     label: 'Not configured',
   },
   configured: {
-    border: 'border-slate-300 dark:border-slate-700',
-    badge: 'text-slate-600 dark:text-slate-300',
-    text: 'text-slate-600 dark:text-slate-400',
+    border: 'border-line',
+    badge: 'text-ink-muted',
     icon: CheckCircle2,
     label: 'Configured',
   },
   running: {
     border: 'border-sky-500 dark:border-sky-400',
     badge: 'text-sky-700 dark:text-sky-300',
-    text: 'text-sky-700 dark:text-sky-400',
     icon: Play,
     label: 'Running',
   },
   succeeded: {
     border: 'border-emerald-500 dark:border-emerald-600',
     badge: 'text-emerald-700 dark:text-emerald-400',
-    text: 'text-emerald-700 dark:text-emerald-400',
     icon: CheckCircle2,
     label: 'Succeeded',
   },
   failed: {
     border: 'border-red-500 dark:border-red-500',
     badge: 'text-red-700 dark:text-red-400',
-    text: 'text-red-700 dark:text-red-400',
     icon: XCircle,
     label: 'Failed',
   },
   warning: {
     border: 'border-amber-500 dark:border-amber-500',
     badge: 'text-amber-700 dark:text-amber-400',
-    text: 'text-amber-700 dark:text-amber-400',
     icon: AlertTriangle,
     label: 'Warning',
   },
   disabled: {
-    border: 'border-slate-200 dark:border-slate-800 border-dashed opacity-60',
-    badge: 'text-slate-400 dark:text-slate-500',
-    text: 'text-slate-400 dark:text-slate-500',
+    border: 'border-line border-dashed opacity-60',
+    badge: 'text-ink-subtle',
     icon: MinusCircle,
     label: 'Disabled',
   },
+};
+
+const ROLE_BORDER_TINT: Record<ComponentCategory, string> = {
+  sources: 'border-s-[3px] border-s-blue-500 dark:border-s-blue-400',
+  destinations: 'border-s-[3px] border-s-emerald-500 dark:border-s-emerald-400',
+  transformations: 'border-s-[3px] border-s-violet-500 dark:border-s-violet-400',
+  data_quality: 'border-s-[3px] border-s-teal-500 dark:border-s-teal-400',
+  custom_code: 'border-s-[3px] border-s-amber-500 dark:border-s-amber-400',
+  utilities: 'border-s-[3px] border-s-slate-400 dark:border-s-slate-500',
 };
 
 function EtlNodeComponent({ data, selected }: NodeProps<DesignerFlowNode>) {
   const effectiveStatus: NodeConfigStatus = data.disabled ? 'disabled' : data.status;
   const style = STATUS_STYLE[effectiveStatus] ?? STATUS_STYLE.configured;
   const StatusIcon = style.icon;
-  const CompIcon = COMPONENT_ICON_MAP[data.componentId] ?? CATEGORY_ICON[data.category] ?? Database;
+  const def = getComponentById(data.componentId);
+  const roleTone = SEMANTIC_TONES[PIPELINE_ROLE_TONES[data.category] ?? 'slate'];
+  const roleLabel = CATEGORY_ROLE_LABEL[data.category] ?? data.category;
+  const isConnectorSource = data.category === 'sources' && Boolean(def?.requiresConnection);
+  const isDestination = data.category === 'destinations';
+  const tableName = String(data.config.table ?? '').trim();
+  const schemaName = String(data.config.schema ?? '').trim();
+  const rawObjType = String(data.config.objectType ?? 'table').toLowerCase();
+  const isStoredProcedure = rawObjType === 'stored_procedure' || rawObjType === 'procedure';
+  const objectTypeLabel = isStoredProcedure
+    ? 'Stored Procedure'
+    : rawObjType === 'view'
+      ? 'View'
+      : rawObjType === 'materialized_view'
+        ? 'Mat. View'
+        : 'Table';
+  const isSourceObjectNode = isConnectorSource && Boolean(tableName) && data.config._sourceSetup !== true;
+  const paramCount = Array.isArray(data.config.parameters) ? data.config.parameters.length : 0;
+
+  const secondaryLine = isSourceObjectNode
+    ? `${schemaName ? `${schemaName}.` : ''}${tableName}`
+    : isConnectorSource
+      ? 'Select connection & objects'
+      : data.componentId === 'tr_join'
+        ? `${String(data.config.joinType ?? 'INNER').toUpperCase()} JOIN`
+        : tableName
+          ? `${schemaName ? `${schemaName}.` : ''}${tableName}`
+          : data.shortDescription ?? data.componentId;
+
+  const driverOrRuntime =
+    isSourceObjectNode && isStoredProcedure
+      ? `${paramCount} param${paramCount === 1 ? '' : 's'}`
+      : isSourceObjectNode && data.config.driver
+        ? String(data.config.driver)
+        : data.runtimeKey;
+
+  const tooltip = isSourceObjectNode
+    ? `${schemaName ? `${schemaName}.` : ''}${tableName} (${objectTypeLabel})${data.connectionName ? ` · ${data.connectionName}` : ''}${data.config.database ? ` · ${String(data.config.database)}` : ''}`
+    : undefined;
 
   return (
     <div
-      className={`w-[232px] rounded-xl border bg-white dark:bg-slate-900 shadow-sm transition-shadow ${
+      title={tooltip}
+      className={`w-[244px] rounded-[14px] border bg-surface soft-surface-card transition-all ${
         style.border
-      } ${selected ? 'ring-2 ring-violet-600/80 shadow-md' : 'hover:shadow-md'}`}
+      } ${ROLE_BORDER_TINT[data.category] ?? ''} ${
+        selected
+          ? 'ring-2 ring-violet-500/70 border-[var(--gradian-primary-border)] shadow-md'
+          : 'hover:border-[var(--gradian-primary-border)] hover:shadow-md'
+      }`}
     >
       {data.hasInputs && (
         <Handle
@@ -152,38 +155,72 @@ function EtlNodeComponent({ data, selected }: NodeProps<DesignerFlowNode>) {
         />
       )}
 
-      <div className="px-3.5 py-2.5 flex items-start gap-2.5">
-        <div className="mt-0.5 p-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 shrink-0">
-          <CompIcon className="w-4 h-4" />
-        </div>
+      {/* Role indicator strip */}
+      <div className="px-3 pt-2 pb-1 flex items-center justify-between gap-2">
+        <span
+          className={`inline-flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wide ${roleTone.iconColor}`}
+        >
+          <span className={`w-1.5 h-1.5 rounded-full ${roleTone.dot}`} aria-hidden="true" />
+          {roleLabel}
+        </span>
+        {(isSourceObjectNode || (isDestination && tableName)) && (
+          <span className="inline-flex items-center gap-1 text-[10px] font-medium text-ink-muted shrink-0">
+            <ObjectTypeIcon objectType={rawObjType} className="w-3 h-3" />
+            {objectTypeLabel}
+          </span>
+        )}
+      </div>
+
+      <div className="px-3 pb-2.5 flex items-start gap-2.5">
+        {data.connectionType ? (
+          <ConnectorIcon type={data.connectionType} className="w-7 h-7 mt-0.5" />
+        ) : (
+          <PipelineComponentIcon
+            componentId={data.componentId}
+            category={data.category}
+            size="md"
+            className="mt-0.5"
+          />
+        )}
         <div className="min-w-0 flex-1">
-          <div className="flex items-center justify-between gap-1">
-            <p className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
-              {data.label}
-            </p>
-          </div>
-          <p className="text-[11px] text-slate-500 dark:text-slate-400 line-clamp-1 mt-0.5">
-            {data.shortDescription ?? data.componentId}
+          <p className="text-[length:var(--gradian-fs-table-body)] font-semibold text-ink truncate leading-snug">
+            {data.label}
           </p>
+          <p
+            className="text-[length:var(--gradian-fs-meta)] text-ink-muted line-clamp-1 mt-0.5 font-mono"
+            title={secondaryLine}
+          >
+            {secondaryLine}
+          </p>
+          {data.connectionName && (
+            <p
+              className="text-[10px] text-ink-subtle truncate mt-0.5"
+              title={data.connectionName}
+            >
+              {data.connectionName}
+            </p>
+          )}
         </div>
       </div>
 
-      <div className="px-3.5 py-1.5 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2 text-[10px]">
+      <div className="px-3 py-1.5 border-t border-line-subtle flex items-center justify-between gap-2 text-[length:var(--gradian-fs-badge)]">
         <span className={`inline-flex items-center gap-1 font-medium ${style.badge}`}>
-          <StatusIcon className="w-3 h-3 shrink-0" />
-          {style.label}
+          <StatusIcon className="w-3 h-3 shrink-0" strokeWidth={1.65} />
+          {isSourceObjectNode && effectiveStatus === 'configured' ? 'Ready' : style.label}
         </span>
-        {data.runtimeKey && (
-          <span className="font-mono uppercase text-slate-400 dark:text-slate-500">
-            {data.runtimeKey}
+        {driverOrRuntime && (
+          <span className="font-mono uppercase text-ink-subtle truncate max-w-[100px]">
+            {driverOrRuntime}
           </span>
         )}
       </div>
 
       {(data.lastRunInfo || data.errorMessage) && (
         <div
-          className={`px-3.5 py-1.5 border-t border-slate-100 dark:border-slate-800 text-[10px] truncate ${
-            data.errorMessage ? 'text-red-600 dark:text-red-400' : 'text-slate-500 dark:text-slate-400 font-mono tabular-nums'
+          className={`px-3 py-1.5 border-t border-line-subtle text-[length:var(--gradian-fs-badge)] truncate ${
+            data.errorMessage
+              ? 'text-red-600 dark:text-red-400'
+              : 'text-ink-muted font-mono tabular-nums'
           }`}
           title={data.errorMessage ?? data.lastRunInfo ?? ''}
         >

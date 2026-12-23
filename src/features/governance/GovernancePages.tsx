@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Plus, Send, Trash2 } from 'lucide-react';
+import { Bell, GitBranch, Plus, RefreshCw, Send, Trash2 } from 'lucide-react';
 import { apiRequest } from '../../shared/api/client';
 import { DEMO_ALERT_CHANNELS, DEMO_PIPELINES, DEMO_VERSIONS } from '../../shared/api/demo-seed';
 import { useApp } from '../../shared/lib/app-context';
@@ -17,9 +17,21 @@ import {
 } from '../../shared/lib/phase4-ops';
 import type { PipelineDTO, PipelineVersionDTO } from '../../shared/types/platform';
 import { Button } from '../../shared/ui/Button';
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableContainer,
+  TableHead,
+  TableHeaderCell,
+  TableIdCell,
+  TableRow,
+  TableToolbar,
+} from '../../shared/ui/DataTable';
 import { Dialog } from '../../shared/ui/Dialog';
-import { Field, inputClass } from '../../shared/ui/FormPrimitives';
+import { EmptyState, Field, inputClass } from '../../shared/ui/FormPrimitives';
 import { Panel } from '../../shared/ui/Panel';
+import { SectionHero } from '../../shared/ui/SectionHero';
 import { StatusLabel } from '../../shared/ui/StatusLabel';
 import { VersionDiffViewer } from '../pipelines/VersionDiffViewer';
 
@@ -33,7 +45,9 @@ const ALERT_EVENT_OPTIONS: Array<{ value: AlertEventType; label: string }> = [
 
 export function NotificationsPage() {
   const { isLiveMode, locale, notify, t } = useApp();
-  const [channels, setChannels] = useState<AlertChannelDTO[]>(DEMO_ALERT_CHANNELS);
+  const [channels, setChannels] = useState<AlertChannelDTO[]>(() =>
+    isLiveMode ? [] : DEMO_ALERT_CHANNELS,
+  );
   const [dialogOpen, setDialogOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [testingId, setTestingId] = useState<string | null>(null);
@@ -166,96 +180,115 @@ export function NotificationsPage() {
   };
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <h1 className="text-xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">
-            {t.nav.notifications}
-          </h1>
-          <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
-            Encrypted webhook targets for Slack, Microsoft Teams, email relay, and custom HTTPS alert receivers.
-          </p>
-        </div>
-        <Button variant="primary" onClick={() => setDialogOpen(true)}>
-          <Plus className="w-3.5 h-3.5" />
-          Add Channel
-        </Button>
-      </div>
+    <div className="space-y-6 min-w-0 max-w-full">
+      <SectionHero
+        eyebrow="Alerting & Delivery"
+        title={t.nav.notifications}
+        description="Encrypted webhook targets for Slack, Microsoft Teams, email relay, and custom HTTPS alert receivers."
+        countLabel={`${channels.length} ${channels.length === 1 ? 'channel' : 'channels'}`}
+        icon={Bell}
+      />
 
-      <Panel title="Configured Alert Channels">
-        <div className="overflow-x-auto">
-          <table className="w-full text-sm">
-            <thead>
-              <tr className="border-b border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
-                <th className="text-start font-medium px-5 py-3">Channel</th>
-                <th className="text-start font-medium px-3 py-3">Type</th>
-                <th className="text-start font-medium px-3 py-3">Target (Masked)</th>
-                <th className="text-start font-medium px-3 py-3">Subscribed Events</th>
-                <th className="text-start font-medium px-3 py-3">Last Delivery</th>
-                <th className="text-end font-medium px-5 py-3">Actions</th>
+      <TableContainer
+        toolbar={
+          <TableToolbar
+            className="!border-0 !rounded-none !shadow-none !bg-transparent !p-0"
+            title="Configured Alert Channels"
+            subtitle="Encrypted delivery targets subscribed to pipeline and system events."
+            actions={
+              <>
+                <Button size="sm" variant="secondary" onClick={() => void load()}>
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  Refresh
+                </Button>
+                <Button size="sm" variant="primary" onClick={() => setDialogOpen(true)}>
+                  <Plus className="w-3.5 h-3.5" />
+                  Add Channel
+                </Button>
+              </>
+            }
+          />
+        }
+      >
+        {channels.length === 0 ? (
+          <EmptyState
+            title="No outbound alert channels configured"
+            description="Add a Slack, Teams, email, or HTTPS webhook receiver to route Meridian alerts."
+            icon={Bell}
+            action={
+              <Button variant="primary" onClick={() => setDialogOpen(true)}>
+                <Plus className="w-3.5 h-3.5" />
+                Add Channel
+              </Button>
+            }
+          />
+        ) : (
+          <Table>
+            <TableHead>
+              <tr>
+                <TableHeaderCell className="w-[120px]">ID</TableHeaderCell>
+                <TableHeaderCell>Channel</TableHeaderCell>
+                <TableHeaderCell>Type</TableHeaderCell>
+                <TableHeaderCell>Target (Masked)</TableHeaderCell>
+                <TableHeaderCell>Subscribed Events</TableHeaderCell>
+                <TableHeaderCell>Last Delivery</TableHeaderCell>
+                <TableHeaderCell align="end">Actions</TableHeaderCell>
               </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-              {channels.length === 0 ? (
-                <tr>
-                  <td colSpan={6} className="px-5 py-10 text-center text-xs text-slate-500">
-                    No outbound alert channels configured yet.
-                  </td>
-                </tr>
-              ) : (
-                channels.map((ch) => (
-                  <tr key={ch.id}>
-                    <td className="px-5 py-3.5">
-                      <p className="text-xs font-medium text-slate-900 dark:text-slate-100">{ch.name}</p>
-                      {ch.lastMessage && (
-                        <p className="text-[11px] text-slate-500 mt-0.5 max-w-xs truncate">{ch.lastMessage}</p>
-                      )}
-                    </td>
-                    <td className="px-3 py-3.5 text-xs uppercase font-medium text-slate-600 dark:text-slate-400">
-                      {ch.channelType}
-                    </td>
-                    <td className="px-3 py-3.5 font-mono text-xs text-slate-700 dark:text-slate-300">
-                      {ch.targetMasked}
-                    </td>
-                    <td className="px-3 py-3.5 text-[11px] font-mono text-slate-600 dark:text-slate-400">
-                      {ch.events.join(', ')}
-                    </td>
-                    <td className="px-3 py-3.5">
-                      <StatusLabel status={ch.lastStatus} />
-                      {ch.lastSentAt && (
-                        <p className="text-[11px] tabular-nums text-slate-400 mt-0.5">
-                          {formatDateTime(ch.lastSentAt, locale)}
-                        </p>
-                      )}
-                    </td>
-                    <td className="px-5 py-3.5">
-                      <div className="flex items-center justify-end gap-2">
-                        <Button
-                          variant="secondary"
-                          size="sm"
-                          disabled={testingId === ch.id}
-                          onClick={() => handleTest(ch)}
-                        >
-                          <Send className="w-3 h-3" />
-                          {testingId === ch.id ? 'Sending...' : 'Send Test'}
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          aria-label={`Delete ${ch.name}`}
-                          onClick={() => handleDelete(ch)}
-                        >
-                          <Trash2 className="w-3.5 h-3.5 text-red-600 dark:text-red-400" />
-                        </Button>
-                      </div>
-                    </td>
-                  </tr>
-                ))
-              )}
-            </tbody>
-          </table>
-        </div>
-      </Panel>
+            </TableHead>
+            <TableBody>
+              {channels.map((ch) => (
+                <TableRow key={ch.id}>
+                  <TableIdCell id={ch.id} prefix="" className="w-[120px] max-w-[140px] truncate" />
+                  <TableCell className="max-w-[220px]">
+                    <p className="text-xs font-medium text-ink truncate" title={ch.name}>{ch.name}</p>
+                    {ch.lastMessage && (
+                      <p className="text-[11px] text-ink-muted mt-0.5 truncate" title={ch.lastMessage}>{ch.lastMessage}</p>
+                    )}
+                  </TableCell>
+                  <TableCell className="text-xs uppercase font-medium text-ink-secondary whitespace-nowrap">
+                    {ch.channelType}
+                  </TableCell>
+                  <TableCell mono className="text-xs text-ink-secondary max-w-[200px] truncate">
+                    <span title={ch.targetMasked}>{ch.targetMasked}</span>
+                  </TableCell>
+                  <TableCell mono className="text-[11px] text-ink-muted max-w-[220px] truncate">
+                    <span title={ch.events.join(', ')}>{ch.events.join(', ')}</span>
+                  </TableCell>
+                  <TableCell className="whitespace-nowrap">
+                    <StatusLabel status={ch.lastStatus} />
+                    {ch.lastSentAt && (
+                      <p className="text-[11px] tabular-nums text-ink-subtle mt-0.5">
+                        {formatDateTime(ch.lastSentAt, locale)}
+                      </p>
+                    )}
+                  </TableCell>
+                  <TableCell align="end" className="whitespace-nowrap">
+                    <div className="inline-flex items-center gap-1.5">
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={testingId === ch.id}
+                        onClick={() => handleTest(ch)}
+                      >
+                        <Send className="w-3 h-3" />
+                        {testingId === ch.id ? 'Sending...' : 'Send Test'}
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        aria-label={`Delete ${ch.name}`}
+                        onClick={() => handleDelete(ch)}
+                      >
+                        <Trash2 className="w-3.5 h-3.5 text-red-600 dark:text-red-400" />
+                      </Button>
+                    </div>
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        )}
+      </TableContainer>
 
       <Panel title="Built-In & Relay Delivery Requirements">
         <ul className="divide-y divide-slate-100 dark:divide-slate-800 text-xs">
@@ -294,7 +327,7 @@ export function NotificationsPage() {
             <input
               id="alert-name"
               className={inputClass}
-              placeholder="e.g. DataOps Slack Incidents"
+              placeholder="e.g. Meridian Slack Incidents"
               value={form.name}
               onChange={(e) => setForm({ ...form, name: e.target.value })}
             />
@@ -373,9 +406,15 @@ export function ContractsPage() {
 export function VersionControlPage() {
   const { isLiveMode, locale, notify, t } = useApp();
   const [activeTab, setActiveTab] = useState<'diff' | 'git' | 'promotions'>('diff');
-  const [versions, setVersions] = useState<PipelineVersionDTO[]>(DEMO_VERSIONS);
-  const [pipelines, setPipelines] = useState<PipelineDTO[]>(DEMO_PIPELINES);
-  const [selectedPipelineId, setSelectedPipelineId] = useState<number>(DEMO_PIPELINES[0]?.id ?? 1);
+  const [versions, setVersions] = useState<PipelineVersionDTO[]>(() =>
+    isLiveMode ? [] : DEMO_VERSIONS,
+  );
+  const [pipelines, setPipelines] = useState<PipelineDTO[]>(() =>
+    isLiveMode ? [] : DEMO_PIPELINES,
+  );
+  const [selectedPipelineId, setSelectedPipelineId] = useState<number>(() =>
+    isLiveMode ? 0 : (DEMO_PIPELINES[0]?.id ?? 1),
+  );
   const [restoring, setRestoring] = useState(false);
 
   const load = () => {
@@ -444,32 +483,31 @@ export function VersionControlPage() {
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <h1 className="text-xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">
-            {t.nav.versions}
-          </h1>
-          <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
-            Immutable pipeline snapshots, GitOps repository sync, and gated environment promotions.
-          </p>
-        </div>
-        {activeTab === 'diff' && pipelines.length > 0 && (
-          <select
-            aria-label="Select pipeline to compare versions"
-            value={selectedPipelineId}
-            onChange={(e) => setSelectedPipelineId(Number(e.target.value))}
-            className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-medium text-slate-900 dark:text-slate-100"
-          >
-            {pipelines.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.name} ({p.code})
-              </option>
-            ))}
-          </select>
-        )}
-      </div>
+      <SectionHero
+        eyebrow="Change Governance"
+        title={t.nav.versions}
+        description="Immutable pipeline snapshots, GitOps repository sync, and gated environment promotions."
+        countLabel={`${versions.length} ${versions.length === 1 ? 'snapshot' : 'snapshots'}`}
+        icon={GitBranch}
+        actions={
+          activeTab === 'diff' && pipelines.length > 0 ? (
+            <select
+              aria-label="Select pipeline to compare versions"
+              value={selectedPipelineId}
+              onChange={(e) => setSelectedPipelineId(Number(e.target.value))}
+              className="h-[38px] rounded-[var(--gradian-radius-control)] border border-white/15 bg-white/10 backdrop-blur-sm px-3 text-xs font-medium text-white focus:outline-none focus:ring-2 focus:ring-violet-400/50"
+            >
+              {pipelines.map((p) => (
+                <option key={p.id} value={p.id} className="bg-[#14151B] text-white">
+                  {p.name} ({p.code})
+                </option>
+              ))}
+            </select>
+          ) : undefined
+        }
+      />
 
-      <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg w-fit">
+      <div className="inline-flex flex-wrap items-center gap-1 p-1 bg-surface-muted border border-line/80 rounded-full w-fit">
         {[
           { id: 'diff', label: 'Version Diff' },
           { id: 'git', label: 'Git Integration' },
@@ -479,10 +517,10 @@ export function VersionControlPage() {
             key={tab.id}
             type="button"
             onClick={() => setActiveTab(tab.id as 'diff' | 'git' | 'promotions')}
-            className={`px-3 py-1.5 text-xs font-medium rounded-md cursor-pointer whitespace-nowrap ${
+            className={`h-8 px-3.5 rounded-full text-xs font-medium cursor-pointer whitespace-nowrap transition-all duration-150 ${
               activeTab === tab.id
-                ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
-                : 'text-slate-600 dark:text-slate-400'
+                ? 'bg-surface text-ink shadow-[0_1px_4px_rgba(16,17,22,0.09)] dark:bg-[#232838] dark:text-white'
+                : 'text-ink-muted hover:text-ink'
             }`}
           >
             {tab.label}
@@ -507,55 +545,62 @@ export function VersionControlPage() {
             </div>
           </Panel>
 
-          <Panel title="Immutable Snapshot Ledger">
-            <div className="overflow-x-auto">
-              <table className="w-full text-sm">
-                <thead>
-                  <tr className="border-b border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
-                    <th className="text-start font-medium px-5 py-3">Pipeline / Version</th>
-                    <th className="text-start font-medium px-3 py-3">Lifecycle</th>
-                    <th className="text-start font-medium px-3 py-3">Summary</th>
-                    <th className="text-end font-medium px-5 py-3">Published</th>
+          <TableContainer
+            toolbar={
+              <TableToolbar
+                className="!border-0 !rounded-none !shadow-none !bg-transparent !p-0"
+                title="Immutable Snapshot Ledger"
+                subtitle="Published and draft pipeline version history."
+              />
+            }
+          >
+            {versions.length === 0 ? (
+              <EmptyState
+                title="No pipeline versions recorded"
+                description="Save or publish a pipeline to create immutable snapshot records."
+                icon={GitBranch}
+              />
+            ) : (
+              <Table>
+                <TableHead>
+                  <tr>
+                    <TableHeaderCell className="w-[76px]">ID</TableHeaderCell>
+                    <TableHeaderCell>Pipeline / Version</TableHeaderCell>
+                    <TableHeaderCell>Lifecycle</TableHeaderCell>
+                    <TableHeaderCell>Summary</TableHeaderCell>
+                    <TableHeaderCell align="end">Published</TableHeaderCell>
                   </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {versions.length === 0 ? (
-                    <tr>
-                      <td colSpan={4} className="px-5 py-10 text-center text-xs text-slate-500">
-                        No pipeline versions recorded yet.
-                      </td>
-                    </tr>
-                  ) : (
-                    versions.map((v) => {
-                      const pipe = pipelineMap.get(v.pipelineId);
-                      return (
-                        <tr
-                          key={v.id}
-                          onClick={() => setSelectedPipelineId(v.pipelineId)}
-                          className={`hover:bg-slate-50 dark:hover:bg-slate-800/40 cursor-pointer ${
-                            v.pipelineId === selectedPipelineId ? 'bg-violet-50/40 dark:bg-violet-950/20' : ''
-                          }`}
-                        >
-                          <td className="px-5 py-3.5 font-mono text-xs text-slate-900 dark:text-slate-100">
-                            {pipe?.code ?? `Pipeline #${v.pipelineId}`} · v{v.versionNumber}
-                          </td>
-                          <td className="px-3 py-3.5">
-                            <StatusLabel status={v.lifecycleState} />
-                          </td>
-                          <td className="px-3 py-3.5 text-xs text-slate-600 dark:text-slate-300">
-                            {v.changeSummary}
-                          </td>
-                          <td className="px-5 py-3.5 text-end text-xs tabular-nums text-slate-500">
-                            {formatDateTime(v.publishedAt ?? v.createdAt, locale)}
-                          </td>
-                        </tr>
-                      );
-                    })
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </Panel>
+                </TableHead>
+                <TableBody>
+                  {versions.map((v) => {
+                    const pipe = pipelineMap.get(v.pipelineId);
+                    return (
+                      <TableRow
+                        key={v.id}
+                        interactive
+                        selected={v.pipelineId === selectedPipelineId}
+                        onClick={() => setSelectedPipelineId(v.pipelineId)}
+                      >
+                        <TableIdCell id={v.id} />
+                        <TableCell mono className="text-ink whitespace-nowrap">
+                          {pipe?.code ?? `Pipeline #${v.pipelineId}`} · v{v.versionNumber}
+                        </TableCell>
+                        <TableCell className="whitespace-nowrap">
+                          <StatusLabel status={v.lifecycleState} />
+                        </TableCell>
+                        <TableCell className="text-xs text-ink-secondary max-w-[360px] truncate">
+                          <span title={v.changeSummary}>{v.changeSummary}</span>
+                        </TableCell>
+                        <TableCell align="end" mono className="text-ink-muted whitespace-nowrap">
+                          {formatDateTime(v.publishedAt ?? v.createdAt, locale)}
+                        </TableCell>
+                      </TableRow>
+                    );
+                  })}
+                </TableBody>
+              </Table>
+            )}
+          </TableContainer>
         </>
       )}
     </div>

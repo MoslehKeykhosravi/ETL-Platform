@@ -19,6 +19,7 @@
     "web:lint": "npm --workspace @meridian/web run lint"
   },
   "dependencies": {
+    "@google/genai": "^3.12.0",
     "@tailwindcss/vite": "^4.3.3",
     "@types/pg": "^8.23.1",
     "@vitejs/plugin-react": "^6.1.1",

@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react';
-import { ArrowRight, CalendarClock, CalendarRange, GitBranch, Layers, Play, Plus, Workflow } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { ArrowRight, CalendarClock, CalendarRange, GitBranch, Layers, Play, Plus, RefreshCw, Workflow } from 'lucide-react';
 import { apiRequest } from '../../shared/api/client';
 import { DEMO_CONNECTIONS, DEMO_PIPELINES, DEMO_TENANTS, DEMO_VERSIONS } from '../../shared/api/demo-seed';
 import { EXTRACTION_STRATEGIES } from '../../server/domain/etl-logic';
@@ -14,11 +14,29 @@ import type {
   PipelineVersionDTO,
   TenantDTO,
 } from '../../shared/types/platform';
+import { useEntityTags } from '../../shared/lib/use-entity-tags';
 import { Button } from '../../shared/ui/Button';
+import { ConnectorIcon } from '../../shared/ui/ConnectorIcon';
+import {
+  ActionIconButton,
+  SegmentedTabs,
+  Table,
+  TableBody,
+  TableCell,
+  TableContainer,
+  TableHead,
+  TableHeaderCell,
+  TableIdCell,
+  TablePagination,
+  TableRow,
+  TableToolbar,
+  type SortDirection,
+} from '../../shared/ui/DataTable';
 import { Dialog, Drawer } from '../../shared/ui/Dialog';
 import { EmptyState, Field, inputClass } from '../../shared/ui/FormPrimitives';
-import { Panel } from '../../shared/ui/Panel';
+import { SectionHero } from '../../shared/ui/SectionHero';
 import { StatusLabel } from '../../shared/ui/StatusLabel';
+import { TagFilterBar, TagList, TagPicker } from '../../shared/ui/TagManager';
 import { BackfillModal } from './BackfillModal';
 import { PipelineTemplatesDialog } from './PipelineTemplatesDialog';
 import { VersionDiffViewer } from './VersionDiffViewer';
@@ -38,9 +56,13 @@ export function PipelinesPage() {
   const [showDiff, setShowDiff] = useState(false);
   const [restoring, setRestoring] = useState(false);
   const [statusFilter, setStatusFilter] = useState('all');
+  const [localSearch, setLocalSearch] = useState('');
+  const [sortKey, setSortKey] = useState<'id' | 'name' | 'status' | 'version'>('id');
+  const [sortDir, setSortDir] = useState<SortDirection>('desc');
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(10);
   const [form, setForm] = useState({
     tenantId: 1,
-    code: '',
     name: '',
     description: '',
     pipelineType: 'incremental',
@@ -120,7 +142,7 @@ export function PipelinesPage() {
     }));
     setTemplatesOpen(false);
     setCreateOpen(true);
-    notify(`Loaded template "${tpl.name}". Select tenant, connections, and pipeline code.`, 'info');
+    notify(`Loaded template "${tpl.name}". Select tenant and connections; pipeline code is generated automatically.`, 'info');
   };
 
   const handleRestoreVersion = async (versionNumber: number) => {
@@ -161,7 +183,7 @@ export function PipelinesPage() {
       return;
     }
     try {
-      await apiRequest('/pipelines', {
+      const res = await apiRequest<{ pipeline: PipelineDTO }>('/pipelines', {
         method: 'POST',
         body: JSON.stringify({
           ...form,
@@ -173,9 +195,9 @@ export function PipelinesPage() {
           scheduleCron: form.scheduleCron || null,
         }),
       });
-      notify(`Pipeline ${form.code.toUpperCase()} saved as Draft v1.`, 'success');
+      notify(`Pipeline "${res.pipeline.name}" (${res.pipeline.code}) saved as Draft v1.`, 'success');
       setCreateOpen(false);
-      setForm({ ...form, code: '', name: '', sourceTable: '', destinationTable: '' });
+      setForm({ ...form, name: '', sourceTable: '', destinationTable: '' });
       await load();
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Failed to create pipeline.', 'error');
@@ -217,64 +239,158 @@ export function PipelinesPage() {
     }
   };
 
-  const filtered = pipelines.filter((p) => {
-    if (statusFilter !== 'all' && p.status !== statusFilter) return false;
-    const q = globalSearch.trim().toLowerCase();
-    if (!q) return true;
-    return p.name.toLowerCase().includes(q) || p.code.toLowerCase().includes(q) || p.sourceTable.toLowerCase().includes(q);
-  });
+  const pipelineIds = useMemo(() => pipelines.map((p) => p.id), [pipelines]);
+  const {
+    availableTags,
+    selectedTagId,
+    setSelectedTagId,
+    getTagsFor,
+    matchesTagFilter,
+    createTag,
+    assignTag,
+    unassignTag,
+  } = useEntityTags('pipeline', pipelineIds);
+
+  const connectionById = useMemo(() => {
+    const map = new Map<number, ConnectionDTO>();
+    for (const c of connections) map.set(c.id, c);
+    return map;
+  }, [connections]);
+
+  const toggleSort = (key: 'id' | 'name' | 'status' | 'version') => {
+    if (sortKey !== key) {
+      setSortKey(key);
+      setSortDir('asc');
+    } else {
+      setSortDir((prev) => (prev === 'asc' ? 'desc' : 'asc'));
+    }
+  };
+
+  const q = (localSearch || globalSearch).trim().toLowerCase();
+  const filtered = pipelines
+    .filter((p) => {
+      if (statusFilter !== 'all' && p.status !== statusFilter) return false;
+      if (!matchesTagFilter(p.id)) return false;
+      if (!q) return true;
+      return (
+        String(p.id).includes(q) ||
+        p.name.toLowerCase().includes(q) ||
+        p.code.toLowerCase().includes(q) ||
+        p.sourceTable.toLowerCase().includes(q) ||
+        p.destinationTable.toLowerCase().includes(q)
+      );
+    })
+    .sort((a, b) => {
+      const dir = sortDir === 'desc' ? -1 : 1;
+      if (sortKey === 'id') return (a.id - b.id) * dir;
+      if (sortKey === 'version') return (a.currentVersion - b.currentVersion) * dir;
+      if (sortKey === 'status') return a.status.localeCompare(b.status) * dir;
+      return a.name.localeCompare(b.name) * dir;
+    });
+  const paged = filtered.slice((page - 1) * pageSize, page * pageSize);
 
   const activeStrategyDoc = EXTRACTION_STRATEGIES[form.extractionStrategy];
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <h1 className="text-xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">
-            {t.nav.pipelines}
-          </h1>
-          <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
-            Metadata-driven extraction, transformation, loading, and immutable versioning.
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <Button variant="secondary" onClick={() => navigate('designer')}>
-            <Workflow className="w-4 h-4" />
-            Open Designer
-          </Button>
-          <Button variant="secondary" onClick={() => setTemplatesOpen(true)}>
-            <Layers className="w-4 h-4" />
-            {t.phase3.templates}
-          </Button>
-          <Button variant="primary" onClick={() => setCreateOpen(true)}>
-            <Plus className="w-4 h-4" />
-            New Pipeline
-          </Button>
-        </div>
-      </div>
+    <div className="space-y-5">
+      <SectionHero
+        eyebrow={locale === 'fa' ? 'یکپارچه‌سازی داده' : 'PIPELINES'}
+        title={t.nav.pipelines}
+        description="Metadata-driven extraction, transformation, loading, and immutable versioning."
+        countLabel={`${formatNumber(pipelines.length, locale)} pipelines`}
+        icon={GitBranch}
+        actions={
+          <>
+            <Button
+              size="sm"
+              className="bg-white/10 hover:bg-white/18 text-white border border-white/15"
+              onClick={() => navigate('designer')}
+            >
+              <Workflow className="w-3.5 h-3.5" />
+              Open Designer
+            </Button>
+            <Button
+              size="sm"
+              className="bg-white/10 hover:bg-white/18 text-white border border-white/15"
+              onClick={() => setTemplatesOpen(true)}
+            >
+              <Layers className="w-3.5 h-3.5" />
+              {t.phase3.templates}
+            </Button>
+          </>
+        }
+      />
 
-      <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg w-fit">
-        {['all', 'draft', 'published', 'scheduled'].map((s) => (
-          <button
-            key={s}
-            type="button"
-            onClick={() => setStatusFilter(s)}
-            className={`px-3 py-1.5 text-xs font-medium rounded-md cursor-pointer capitalize ${
-              statusFilter === s
-                ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
-                : 'text-slate-600 dark:text-slate-400'
-            }`}
-          >
-            {s}
-          </button>
-        ))}
-      </div>
-
-      <Panel>
+      <TableContainer
+        toolbar={
+          <div className="flex flex-col gap-3">
+            <TableToolbar
+              className="!border-0 !rounded-none !shadow-none !bg-transparent !p-0"
+              searchValue={localSearch}
+              onSearchChange={(val) => {
+                setLocalSearch(val);
+                setPage(1);
+              }}
+              searchPlaceholder="Search pipelines by ID, name, code, or table..."
+              filters={
+                <SegmentedTabs
+                  ariaLabel="Filter pipelines by status"
+                  value={statusFilter}
+                  onChange={(val) => {
+                    setStatusFilter(val);
+                    setPage(1);
+                  }}
+                  options={[
+                    { id: 'all', label: 'All', count: pipelines.length },
+                    { id: 'draft', label: 'Draft', count: pipelines.filter((p) => p.status === 'draft').length },
+                    { id: 'published', label: 'Published', count: pipelines.filter((p) => p.status === 'published').length },
+                    { id: 'scheduled', label: 'Scheduled', count: pipelines.filter((p) => p.status === 'scheduled').length },
+                  ]}
+                />
+              }
+              actions={
+                <>
+                  <Button size="sm" variant="secondary" onClick={() => void load()}>
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    Refresh
+                  </Button>
+                  <Button size="sm" variant="primary" onClick={() => setCreateOpen(true)}>
+                    <Plus className="w-3.5 h-3.5" />
+                    New Pipeline
+                  </Button>
+                </>
+              }
+            />
+            <TagFilterBar
+              tags={availableTags}
+              selectedTagId={selectedTagId}
+              onSelect={(id) => {
+                setSelectedTagId(id);
+                setPage(1);
+              }}
+            />
+          </div>
+        }
+        footer={
+          filtered.length > 0 ? (
+            <TablePagination
+              page={page}
+              pageSize={pageSize}
+              totalItems={filtered.length}
+              onPageChange={setPage}
+              onPageSizeChange={(n) => {
+                setPageSize(n);
+                setPage(1);
+              }}
+            />
+          ) : undefined
+        }
+      >
         {filtered.length === 0 ? (
           <EmptyState
             title="No pipelines found"
             description="Define a metadata-driven pipeline to configure source extraction, Parquet staging, and ClickHouse loading."
+            icon={GitBranch}
             action={
               <Button variant="primary" onClick={() => setCreateOpen(true)}>
                 Create Pipeline
@@ -282,55 +398,91 @@ export function PipelinesPage() {
             }
           />
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead>
-                <tr className="border-b border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
-                  <th className="text-start font-medium px-5 py-3">Pipeline</th>
-                  <th className="text-start font-medium px-3 py-3">Source → Destination</th>
-                  <th className="text-start font-medium px-3 py-3">Strategy</th>
-                  <th className="text-start font-medium px-3 py-3">Status</th>
-                  <th className="text-end font-medium px-3 py-3">Version</th>
-                  <th className="text-end font-medium px-5 py-3">Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
-                {filtered.map((p) => (
-                  <tr
-                    key={p.id}
-                    onClick={() => openDetails(p)}
-                    className="hover:bg-slate-50 dark:hover:bg-slate-800/40 cursor-pointer"
-                  >
-                    <td className="px-5 py-3.5">
-                      <p className="font-medium text-slate-900 dark:text-slate-100">{p.name}</p>
-                      <p className="text-xs text-slate-500 dark:text-slate-400 font-mono">
+          <Table>
+            <TableHead>
+              <tr>
+                <TableHeaderCell sortDir={sortKey === 'id' ? sortDir : null} onSort={() => toggleSort('id')} className="w-[76px]">
+                  ID
+                </TableHeaderCell>
+                <TableHeaderCell sortDir={sortKey === 'name' ? sortDir : null} onSort={() => toggleSort('name')}>
+                  Pipeline
+                </TableHeaderCell>
+                <TableHeaderCell>Source → Destination</TableHeaderCell>
+                <TableHeaderCell>Strategy</TableHeaderCell>
+                <TableHeaderCell>Tags</TableHeaderCell>
+                <TableHeaderCell sortDir={sortKey === 'status' ? sortDir : null} onSort={() => toggleSort('status')}>
+                  Status
+                </TableHeaderCell>
+                <TableHeaderCell
+                  align="end"
+                  sortDir={sortKey === 'version' ? sortDir : null}
+                  onSort={() => toggleSort('version')}
+                >
+                  Version
+                </TableHeaderCell>
+                <TableHeaderCell align="end">Actions</TableHeaderCell>
+              </tr>
+            </TableHead>
+            <TableBody>
+              {paged.map((p) => {
+                const srcConn = p.sourceConnectionId ? connectionById.get(p.sourceConnectionId) : undefined;
+                const dstConn = p.destinationConnectionId ? connectionById.get(p.destinationConnectionId) : undefined;
+                const rowTags = getTagsFor(p.id);
+                return (
+                  <TableRow key={p.id} interactive selected={selected?.id === p.id} onClick={() => openDetails(p)}>
+                    <TableIdCell id={p.id} />
+                    <TableCell className="max-w-[240px]">
+                      <p className="font-medium text-ink truncate" title={p.name}>{p.name}</p>
+                      <p className="text-[11px] text-ink-muted font-mono mt-0.5 truncate">
                         {p.code} · {p.tenantName ?? `Tenant #${p.tenantId}`}
                       </p>
-                    </td>
-                    <td className="px-3 py-3.5 font-mono text-xs text-slate-600 dark:text-slate-300">
-                      <div className="flex items-center gap-1.5 flex-wrap">
-                        <span>{p.sourceTable}</span>
-                        <ArrowRight className="w-3 h-3 text-slate-400 shrink-0" />
-                        <span>{p.destinationTable}</span>
+                    </TableCell>
+                    <TableCell mono className="text-ink-secondary max-w-[280px]">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <ConnectorIcon type={srcConn?.type ?? 'default'} className="w-4 h-4 rounded-md shrink-0" />
+                        <span className="truncate" title={p.sourceTable}>{p.sourceTable}</span>
+                        <ArrowRight className="w-3 h-3 text-ink-subtle shrink-0 rtl:rotate-180" />
+                        <ConnectorIcon type={dstConn?.type ?? 'clickhouse'} className="w-4 h-4 rounded-md shrink-0" />
+                        <span className="truncate" title={p.destinationTable}>{p.destinationTable}</span>
                       </div>
-                    </td>
-                    <td className="px-3 py-3.5 text-xs text-slate-600 dark:text-slate-300 capitalize">
+                    </TableCell>
+                    <TableCell className="text-xs capitalize whitespace-nowrap">
                       {p.extractionStrategy.replace(/_/g, ' ')} · {p.loadStrategy.replace(/_/g, ' ')}
-                    </td>
-                    <td className="px-3 py-3.5">
+                    </TableCell>
+                    <TableCell className="min-w-[140px]">
+                      <div className="flex items-center gap-1 flex-wrap" onClick={(e) => e.stopPropagation()}>
+                        <TagList
+                          tags={rowTags}
+                          maxVisible={2}
+                          emptyLabel=""
+                          onRemove={(tag) => void unassignTag(tag.id, 'pipeline', p.id)}
+                        />
+                        <TagPicker
+                          entityType="pipeline"
+                          entityId={p.id}
+                          availableTags={availableTags}
+                          assignedTags={rowTags}
+                          onAssign={assignTag}
+                          onUnassign={unassignTag}
+                          onCreateTag={createTag}
+                          align="start"
+                        />
+                      </div>
+                    </TableCell>
+                    <TableCell className="whitespace-nowrap">
                       <StatusLabel status={p.status} />
-                    </td>
-                    <td className="px-3 py-3.5 text-end font-mono text-xs tabular-nums text-slate-500">
+                    </TableCell>
+                    <TableCell align="end" mono className="text-ink-muted whitespace-nowrap">
                       v{p.currentVersion}
-                    </td>
-                    <td className="px-5 py-3.5 text-end" onClick={(e) => e.stopPropagation()}>
-                      <div className="inline-flex items-center gap-1">
-                        <Button size="sm" variant="ghost" onClick={() => navigate('designer')} title="Open in visual designer">
-                          <Workflow className="w-3.5 h-3.5" />
-                        </Button>
-                        <Button size="sm" variant="ghost" onClick={() => setScheduleTarget(p)} title="Configure schedule">
-                          <CalendarClock className="w-3.5 h-3.5" />
-                        </Button>
+                    </TableCell>
+                    <TableCell align="end" className="whitespace-nowrap">
+                      <div className="inline-flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
+                        <ActionIconButton label="Open in visual designer" onClick={() => navigate('designer')}>
+                          <Workflow className="w-4 h-4" strokeWidth={1.7} />
+                        </ActionIconButton>
+                        <ActionIconButton label="Configure schedule" onClick={() => setScheduleTarget(p)}>
+                          <CalendarClock className="w-4 h-4" strokeWidth={1.7} />
+                        </ActionIconButton>
                         <Button size="sm" variant="ghost" onClick={() => setBackfillTarget(p)}>
                           <CalendarRange className="w-3.5 h-3.5" />
                           {t.phase3.backfill}
@@ -340,14 +492,14 @@ export function PipelinesPage() {
                           Queue
                         </Button>
                       </div>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                    </TableCell>
+                  </TableRow>
+                );
+              })}
+            </TableBody>
+          </Table>
         )}
-      </Panel>
+      </TableContainer>
 
       <Drawer
         open={Boolean(selected)}
@@ -372,51 +524,51 @@ export function PipelinesPage() {
               </Button>
             </div>
 
-            <div className="space-y-2 text-xs">
-              <h3 className="font-semibold text-slate-900 dark:text-slate-100">Execution Stages</h3>
-              <div className="flex flex-wrap items-center gap-2 font-mono text-slate-700 dark:text-slate-300 py-2 border-y border-slate-200 dark:border-slate-800">
+            <div className="space-y-2 text-[length:var(--gradian-fs-table-body)]">
+              <h3 className="font-semibold text-ink">Execution Stages</h3>
+              <div className="flex flex-wrap items-center gap-2 font-mono text-ink-secondary py-2 border-y border-line">
                 <span>Source ({selected.sourceTable})</span>
-                <ArrowRight className="w-3.5 h-3.5 text-slate-400" />
+                <ArrowRight className="w-3.5 h-3.5 text-ink-subtle rtl:rotate-180" strokeWidth={1.65} />
                 <span>Parquet Landing</span>
-                <ArrowRight className="w-3.5 h-3.5 text-slate-400" />
+                <ArrowRight className="w-3.5 h-3.5 text-ink-subtle rtl:rotate-180" strokeWidth={1.65} />
                 <span>Polars Transform</span>
-                <ArrowRight className="w-3.5 h-3.5 text-slate-400" />
+                <ArrowRight className="w-3.5 h-3.5 text-ink-subtle rtl:rotate-180" strokeWidth={1.65} />
                 <span>ClickHouse ({selected.destinationTable})</span>
               </div>
             </div>
 
-            <dl className="grid grid-cols-2 gap-4 text-xs">
+            <dl className="grid grid-cols-2 gap-4 text-[length:var(--gradian-fs-table-body)]">
               <div>
-                <dt className="text-slate-500 dark:text-slate-400">Extraction Strategy</dt>
-                <dd className="font-medium text-slate-900 dark:text-slate-100 mt-0.5 capitalize">
+                <dt className="text-ink-muted">Extraction Strategy</dt>
+                <dd className="font-medium text-ink mt-0.5 capitalize">
                   {selected.extractionStrategy.replace(/_/g, ' ')}
                 </dd>
               </div>
               <div>
-                <dt className="text-slate-500 dark:text-slate-400">Load Strategy</dt>
-                <dd className="font-medium text-slate-900 dark:text-slate-100 mt-0.5 capitalize">
+                <dt className="text-ink-muted">Load Strategy</dt>
+                <dd className="font-medium text-ink mt-0.5 capitalize">
                   {selected.loadStrategy.replace(/_/g, ' ')}
                 </dd>
               </div>
               <div>
-                <dt className="text-slate-500 dark:text-slate-400">Watermark / Primary Key</dt>
-                <dd className="font-mono text-slate-900 dark:text-slate-100 mt-0.5">
+                <dt className="text-ink-muted">Watermark / Primary Key</dt>
+                <dd className="font-mono text-ink mt-0.5">
                   {selected.watermarkColumn ?? 'None'} / {selected.primaryKeyColumn ?? 'None'}
                 </dd>
               </div>
               <div>
-                <dt className="text-slate-500 dark:text-slate-400">Batch Size / Parallelism</dt>
-                <dd className="font-mono tabular-nums text-slate-900 dark:text-slate-100 mt-0.5">
+                <dt className="text-ink-muted">Batch Size / Parallelism</dt>
+                <dd className="font-mono tabular-nums text-ink mt-0.5">
                   {formatNumber(selected.batchSize, locale)} · {selected.parallelism} workers
                 </dd>
               </div>
             </dl>
 
-            <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3 text-xs space-y-1">
-              <p className="font-medium text-slate-900 dark:text-slate-100">
+            <div className="rounded-[var(--gradian-radius-sm)] border border-line bg-surface-subtle p-3 text-[length:var(--gradian-fs-table-body)] space-y-1">
+              <p className="font-medium text-ink">
                 Strategy Recovery & Limitation
               </p>
-              <p className="text-slate-600 dark:text-slate-400">
+              <p className="text-ink-muted">
                 {EXTRACTION_STRATEGIES[selected.extractionStrategy]?.recoveryBehavior}
               </p>
               <p className="text-amber-700 dark:text-amber-400">
@@ -426,12 +578,12 @@ export function PipelinesPage() {
 
             <div>
               <div className="flex items-center justify-between gap-2 mb-2">
-                <h3 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                <h3 className="text-[length:var(--gradian-fs-table-body)] font-semibold text-ink">
                   Version History ({versions.length})
                 </h3>
                 {versions.length >= 2 && (
                   <Button size="sm" variant="ghost" onClick={() => setShowDiff((prev) => !prev)}>
-                    <GitBranch className="w-3.5 h-3.5" />
+                    <GitBranch className="w-3.5 h-3.5" strokeWidth={1.65} />
                     {showDiff ? 'Hide Diff' : t.phase3.compareVersions}
                   </Button>
                 )}
@@ -449,21 +601,21 @@ export function PipelinesPage() {
                 </div>
               )}
 
-              <ul className="divide-y divide-slate-100 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-lg">
+              <ul className="divide-y divide-line-subtle border border-line rounded-[var(--gradian-radius-sm)] overflow-hidden">
                 {versions.length === 0 ? (
-                  <li className="px-4 py-4 text-xs text-slate-500">No version records found.</li>
+                  <li className="px-4 py-4 text-[length:var(--gradian-fs-table-body)] text-ink-muted">No version records found.</li>
                 ) : (
                   versions.map((v) => (
-                    <li key={v.id} className="px-4 py-3 text-xs">
+                    <li key={v.id} className="px-4 py-3 text-[length:var(--gradian-fs-table-body)] bg-surface">
                       <div className="flex items-center justify-between">
-                        <span className="font-mono font-medium text-slate-900 dark:text-slate-100">
+                        <span className="font-mono font-medium text-ink">
                           v{v.versionNumber} · {v.lifecycleState}
                         </span>
-                        <span className="text-slate-400">
+                        <span className="text-ink-subtle text-[length:var(--gradian-fs-meta)]">
                           {formatDateTime(v.publishedAt ?? v.createdAt, locale)}
                         </span>
                       </div>
-                      <p className="text-slate-500 dark:text-slate-400 mt-0.5">{v.changeSummary}</p>
+                      <p className="text-ink-muted mt-0.5">{v.changeSummary}</p>
                     </li>
                   ))
                 )}
@@ -495,16 +647,6 @@ export function PipelinesPage() {
                   </option>
                 ))}
               </select>
-            </Field>
-            <Field label="Pipeline Code" htmlFor="p-code">
-              <input
-                id="p-code"
-                required
-                className={inputClass}
-                value={form.code}
-                onChange={(e) => setForm({ ...form, code: e.target.value.toUpperCase() })}
-                placeholder="ERP_ORDERS_INC"
-              />
             </Field>
             <Field label="Pipeline Name" htmlFor="p-name">
               <input
@@ -626,7 +768,7 @@ export function PipelinesPage() {
             </Field>
           </div>
           {activeStrategyDoc && (
-            <p className="text-xs text-slate-600 dark:text-slate-400 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg p-3">
+            <p className="text-[length:var(--gradian-fs-table-body)] text-ink-muted bg-surface-subtle border border-line rounded-[var(--gradian-radius-sm)] p-3">
               {activeStrategyDoc.recoveryBehavior} Limitation: {activeStrategyDoc.limitation}
             </p>
           )}

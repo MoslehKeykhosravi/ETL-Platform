@@ -210,6 +210,225 @@ class SqlServerAdbcConnector:
         )
         return [str(row[0]) for row in rows]
 
+    def discover_objects(
+        self,
+        database: str,
+        object_type: str = "all",
+        search: str = "",
+    ) -> list[dict[str, Any]]:
+        db_quoted = quote_sqlserver_identifier(parse_table_parts(database)[0])
+        where_clauses = ["o.type IN ('U', 'V', 'P')"]
+        params: list[Any] = []
+        if object_type == "table":
+            where_clauses = ["o.type = 'U'"]
+        elif object_type == "view":
+            where_clauses = ["o.type = 'V'"]
+        elif object_type in ("stored_procedure", "procedure", "sp"):
+            where_clauses = ["o.type = 'P'"]
+        if search.strip():
+            where_clauses.append("(s.name LIKE ? OR o.name LIKE ?)")
+            pattern = f"%{search.strip()}%"
+            params.extend([pattern, pattern])
+        where_sql = " AND ".join(where_clauses)
+        rows = self._fetch_all(
+            f"SELECT s.name AS schema_name, o.name AS object_name, o.type AS object_type, "
+            f"CASE WHEN o.type = 'U' THEN ("
+            f"  SELECT SUM(p.rows) FROM {db_quoted}.sys.partitions p "
+            f"  WHERE p.object_id = o.object_id AND p.index_id IN (0, 1)"
+            f") ELSE NULL END AS row_count_estimate "
+            f"FROM {db_quoted}.sys.objects o "
+            f"INNER JOIN {db_quoted}.sys.schemas s ON o.schema_id = s.schema_id "
+            f"WHERE {where_sql} AND o.is_ms_shipped = 0 "
+            f"ORDER BY o.type, s.name, o.name",
+            params or None,
+        )
+
+        def _map_type(raw_type: str) -> str:
+            t = raw_type.strip().upper()
+            if t == "V":
+                return "view"
+            if t == "P":
+                return "stored_procedure"
+            return "table"
+
+        return [
+            {
+                "objectId": f"{str(row[0])}.{str(row[1])}",
+                "schema": str(row[0]),
+                "name": str(row[1]),
+                "type": _map_type(str(row[2])),
+                "rowCountEstimate": int(row[3]) if row[3] is not None else None,
+            }
+            for row in rows
+        ]
+
+    def discover_procedure_parameters(
+        self,
+        database: str,
+        schema: str,
+        procedure: str,
+    ) -> list[dict[str, Any]]:
+        """Discover SQL Server stored procedure parameter metadata from sys.parameters."""
+        db_quoted = quote_sqlserver_identifier(parse_table_parts(database)[0])
+        schema_name = validate_column_name(schema)
+        proc_name = validate_column_name(procedure)
+        rows = self._fetch_all(
+            f"SELECT p.name, p.parameter_id, t.name AS data_type, "
+            f"p.max_length, p.precision, p.scale, p.is_nullable, "
+            f"p.has_default_value, p.default_value, p.is_output "
+            f"FROM {db_quoted}.sys.parameters p "
+            f"INNER JOIN {db_quoted}.sys.objects o ON p.object_id = o.object_id "
+            f"INNER JOIN {db_quoted}.sys.schemas s ON o.schema_id = s.schema_id "
+            f"INNER JOIN {db_quoted}.sys.types t ON p.user_type_id = t.user_type_id "
+            f"WHERE o.type = 'P' AND s.name = ? AND o.name = ? AND p.parameter_id > 0 "
+            f"ORDER BY p.parameter_id",
+            [schema_name, proc_name],
+        )
+        return [
+            {
+                "name": str(row[0]),
+                "ordinal": int(row[1]),
+                "dataType": str(row[2]),
+                "maxLength": int(row[3]) if row[3] is not None else None,
+                "precision": int(row[4]) if row[4] is not None else None,
+                "scale": int(row[5]) if row[5] is not None else None,
+                "nullable": bool(row[6]),
+                "hasDefault": bool(row[7]),
+                "defaultValue": str(row[8]) if row[8] is not None else None,
+                "direction": "INOUT" if bool(row[9]) else "IN",
+            }
+            for row in rows
+        ]
+
+    def execute_stored_procedure(
+        self,
+        *,
+        database: str,
+        schema: str,
+        procedure: str,
+        parameters: Sequence[dict[str, Any]] | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        """Execute a SQL Server stored procedure strictly with bound parameters.
+
+        Multi-result-set behavior: returns the first result set (bounded by `limit`)
+        and reports how many additional result sets were present rather than silently
+        discarding them. Output parameter capture requires T-SQL wrapper support.
+        """
+        import re
+
+        db_quoted = quote_sqlserver_identifier(parse_table_parts(database)[0])
+        schema_quoted = quote_sqlserver_identifier(validate_column_name(schema))
+        proc_quoted = quote_sqlserver_identifier(validate_column_name(procedure))
+        safe_limit = max(1, min(int(limit), 200))
+
+        assignments: list[str] = []
+        bound_values: list[Any] = []
+        output_params: dict[str, Any] = {}
+        notes: list[str] = []
+        for param in (parameters or []):
+            raw_name = str(param.get("name") or "").strip()
+            if not re.fullmatch(r"@?[A-Za-z_][A-Za-z0-9_]*", raw_name):
+                raise PermanentConfigurationError(f"Unsafe stored procedure parameter name: '{raw_name}'.")
+            p_name = raw_name if raw_name.startswith("@") else f"@{raw_name}"
+            direction = str(param.get("direction") or "IN").upper()
+            if direction == "OUT":
+                notes.append(f"OUT parameter {p_name} declared; capture via SQL Server driver output binding.")
+                output_params[p_name] = None
+                continue
+            assignments.append(f"{p_name} = ?")
+            bound_values.append(param.get("value"))
+
+        exec_sql = f"EXEC {db_quoted}.{schema_quoted}.{proc_quoted}"
+        if assignments:
+            exec_sql = f"{exec_sql} {', '.join(assignments)}"
+
+        conn = self._require_conn()
+        cursor = conn.cursor()
+        try:
+            if bound_values:
+                cursor.execute(exec_sql, parameters=tuple(bound_values))
+            else:
+                cursor.execute(exec_sql)
+            col_names = [str(desc[0]) for desc in (cursor.description or [])]
+            fetched = cursor.fetchmany(safe_limit) if col_names else []
+            rows = [
+                {
+                    col_names[i]: (
+                        str(val) if val is not None and not isinstance(val, (int, float, bool)) else val
+                    )
+                    for i, val in enumerate(r)
+                }
+                for r in fetched
+            ]
+            result_set_count = 1 if col_names else 0
+            extra_sets = 0
+            if hasattr(cursor, "nextset"):
+                while True:
+                    try:
+                        has_next = cursor.nextset()
+                    except Exception:
+                        break
+                    if not has_next:
+                        break
+                    if cursor.description:
+                        result_set_count += 1
+                        extra_sets += 1
+            if extra_sets > 0:
+                notes.append(f"Stored procedure returned {extra_sets} additional result set(s); only the first result set is shown.")
+            return {
+                "columns": col_names,
+                "rows": rows,
+                "rowCount": len(rows),
+                "resultSetCount": result_set_count,
+                "additionalResultSetsDropped": extra_sets,
+                "outputParameters": output_params,
+                "notes": notes,
+            }
+        except Exception as exc:
+            raise _classify_connector_exception(exc) from exc
+        finally:
+            cursor.close()
+
+    def preview_rows(
+        self,
+        *,
+        database: str,
+        schema: str = "dbo",
+        table: str = "",
+        columns: Sequence[str] | None = None,
+        custom_sql: str = "",
+        limit: int = 25,
+    ) -> dict[str, Any]:
+        safe_limit = max(1, min(int(limit), 200))
+        if custom_sql.strip():
+            safe_sql = assert_read_only_select(custom_sql)
+            sql = f"SELECT TOP {safe_limit} * FROM ({safe_sql}) AS _preview_sub"
+        else:
+            db_quoted = quote_sqlserver_identifier(parse_table_parts(database)[0])
+            schema_quoted = quote_sqlserver_identifier(validate_column_name(schema))
+            table_quoted = quote_sqlserver_identifier(validate_column_name(table))
+            if columns:
+                cols_sql = ", ".join(quote_sqlserver_column(c) for c in columns[:200])
+            else:
+                cols_sql = "*"
+            sql = f"SELECT TOP {safe_limit} {cols_sql} FROM {db_quoted}.{schema_quoted}.{table_quoted}"
+        conn = self._require_conn()
+        cursor = conn.cursor()
+        try:
+            cursor.execute(sql)
+            col_names = [str(desc[0]) for desc in (cursor.description or [])]
+            fetched = cursor.fetchmany(safe_limit)
+            rows = [
+                {col_names[i]: (str(val) if val is not None and not isinstance(val, (int, float, bool)) else val) for i, val in enumerate(r)}
+                for r in fetched
+            ]
+            return {"columns": col_names, "rows": rows, "rowCount": len(rows)}
+        except Exception as exc:
+            raise _classify_connector_exception(exc) from exc
+        finally:
+            cursor.close()
+
     def estimate_row_count(self, qualified_table: str) -> int:
         parts = parse_table_parts(qualified_table)
         table_quoted = quote_sqlserver_identifier(qualified_table)

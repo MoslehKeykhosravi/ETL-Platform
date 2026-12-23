@@ -1,9 +1,10 @@
 import crypto from 'node:crypto';
-import { and, desc, eq, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, sql } from 'drizzle-orm';
 import { db } from '../../db/index.ts';
 import {
   tenants,
   users,
+  tenantUsers,
   secretReferences,
   connections,
   connectionHealthHistory,
@@ -18,11 +19,18 @@ import {
   auditLogs,
   platformSettings,
 } from '../../db/schema.ts';
-import { decryptSecret, encryptSecret, generateSecretReferenceKey, type EncryptedEnvelope } from '../infrastructure/crypto.ts';
+import {
+  SecretConfigurationError,
+  decryptSecret,
+  encryptSecret,
+  generateSecretReferenceKey,
+  type EncryptedEnvelope,
+} from '../infrastructure/crypto.ts';
 import {
   buildTenantScopeCondition,
   type TenantScopeFilter,
 } from '../middleware/tenant-scope.ts';
+import { ensureAuthSchema } from '../auth/schema-ensure.ts';
 import {
   classifyWorkerHealth,
   maskAlertTarget,
@@ -49,6 +57,21 @@ import {
   type PromotionStatus,
 } from '../../shared/lib/phase6-release.ts';
 import type { UserRole } from '../../shared/types/platform.ts';
+import {
+  PLATFORM_TENANT_DEFAULTS,
+  PLATFORM_TIMEZONE,
+} from '../../shared/config/platform-defaults.ts';
+
+function extractPgCode(error: unknown): string {
+  if (typeof error !== 'object' || error === null) return '';
+  if ('code' in error && typeof (error as { code?: unknown }).code === 'string') {
+    return (error as { code: string }).code;
+  }
+  if ('cause' in error) {
+    return extractPgCode((error as { cause?: unknown }).cause);
+  }
+  return '';
+}
 
 function sanitizeDbError(context: string, error: unknown): Error {
   console.error(`[db:${context}]`, error instanceof Error ? error.message : error);
@@ -57,65 +80,295 @@ function sanitizeDbError(context: string, error: unknown): Error {
   });
 }
 
-export async function upsertUserFromToken(params: {
-  uid: string;
-  email: string;
+export function sanitizeUserRow<T extends typeof users.$inferSelect>(row: T) {
+  const { passwordHash: _omitted, ...safe } = row;
+  void _omitted;
+  return {
+    ...safe,
+    username: safe.username || safe.email.split('@')[0] || safe.uid,
+    authProvider: (safe.authProvider === 'ldap' ? 'ldap' : 'local') as 'local' | 'ldap',
+  };
+}
+
+export async function findUserByUsername(username: string) {
+  try {
+    await ensureAuthSchema();
+    const normalized = username.trim().toLowerCase();
+    const rows = await db
+      .select()
+      .from(users)
+      .where(sql`LOWER(${users.username}) = ${normalized}`)
+      .limit(1);
+    return rows[0] ?? null;
+  } catch (error) {
+    throw sanitizeDbError('findUserByUsername', error);
+  }
+}
+
+export async function hasLocalAdminPasswordHash(): Promise<boolean> {
+  try {
+    await ensureAuthSchema();
+    const rows = await db
+      .select({ id: users.id })
+      .from(users)
+      .where(
+        and(
+          eq(users.role, 'platform_admin'),
+          eq(users.authProvider, 'local'),
+          sql`${users.passwordHash} IS NOT NULL AND length(${users.passwordHash}) > 0`,
+        ),
+      )
+      .limit(1);
+    return rows.length > 0;
+  } catch (error) {
+    throw sanitizeDbError('hasLocalAdminPasswordHash', error);
+  }
+}
+
+export async function claimFirstRunAdmin(params: {
+  username: string;
+  displayName: string;
+  passwordHash: string;
+}) {
+  try {
+    await ensureAuthSchema();
+    const normalizedUsername = params.username.trim().toLowerCase();
+    const uid = `local:${normalizedUsername}`;
+
+    return await db.transaction(async (tx) => {
+      // Advisory lock prevents race conditions on simultaneous first-run claims.
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(72491038)`);
+      const existingAdmins = await tx
+        .select({ id: users.id })
+        .from(users)
+        .where(
+          and(
+            eq(users.role, 'platform_admin'),
+            eq(users.authProvider, 'local'),
+            sql`${users.passwordHash} IS NOT NULL AND length(${users.passwordHash}) > 0`,
+          ),
+        )
+        .limit(1);
+
+      if (existingAdmins.length > 0) {
+        return null;
+      }
+
+      const existingByUsername = await tx
+        .select()
+        .from(users)
+        .where(sql`LOWER(${users.username}) = ${normalizedUsername}`)
+        .limit(1);
+
+      if (existingByUsername.length > 0) {
+        const [updated] = await tx
+          .update(users)
+          .set({
+            username: normalizedUsername,
+            displayName: params.displayName || existingByUsername[0].displayName || 'Administrator',
+            authProvider: 'local',
+            passwordHash: params.passwordHash,
+            role: 'platform_admin',
+            status: 'active',
+            lastLoginAt: new Date(),
+          })
+          .where(eq(users.id, existingByUsername[0].id))
+          .returning();
+        return sanitizeUserRow(updated);
+      }
+
+      const [created] = await tx
+        .insert(users)
+        .values({
+          uid,
+          username: normalizedUsername,
+          email: '',
+          displayName: params.displayName || 'Administrator',
+          authProvider: 'local',
+          passwordHash: params.passwordHash,
+          role: 'platform_admin',
+          status: 'active',
+          lastLoginAt: new Date(),
+        })
+        .returning();
+      return sanitizeUserRow(created);
+    });
+  } catch (error) {
+    throw sanitizeDbError('claimFirstRunAdmin', error);
+  }
+}
+
+export async function ensureEnvAdminRecord(params: {
+  username: string;
   displayName?: string;
 }) {
   try {
+    await ensureAuthSchema();
+    const normalizedUsername = params.username.trim().toLowerCase();
+    const uid = `local:${normalizedUsername}`;
+    const existing = await db
+      .select()
+      .from(users)
+      .where(sql`LOWER(${users.username}) = ${normalizedUsername} OR ${users.uid} = ${uid}`)
+      .limit(1);
+
+    if (existing.length > 0) {
+      const [updated] = await db
+        .update(users)
+        .set({
+          username: normalizedUsername,
+          displayName: existing[0].displayName || params.displayName || 'Administrator',
+          authProvider: 'local',
+          role: 'platform_admin',
+          status: 'active',
+          lastLoginAt: new Date(),
+        })
+        .where(eq(users.id, existing[0].id))
+        .returning();
+      return sanitizeUserRow(updated);
+    }
+
+    const [created] = await db
+      .insert(users)
+      .values({
+        uid,
+        username: normalizedUsername,
+        email: '',
+        displayName: params.displayName || 'Administrator',
+        authProvider: 'local',
+        role: 'platform_admin',
+        status: 'active',
+        lastLoginAt: new Date(),
+      })
+      .returning();
+    return sanitizeUserRow(created);
+  } catch (error) {
+    throw sanitizeDbError('ensureEnvAdminRecord', error);
+  }
+}
+
+export async function updateUserPasswordHash(userId: number, passwordHash: string) {
+  try {
+    await ensureAuthSchema();
+    const [updated] = await db
+      .update(users)
+      .set({ passwordHash, authProvider: 'local' })
+      .where(eq(users.id, userId))
+      .returning();
+    return updated ? sanitizeUserRow(updated) : null;
+  } catch (error) {
+    throw sanitizeDbError('updateUserPasswordHash', error);
+  }
+}
+
+export async function upsertUserFromToken(params: {
+  uid: string;
+  username?: string;
+  email: string;
+  displayName?: string;
+  authProvider?: 'local' | 'ldap';
+}) {
+  try {
+    await ensureAuthSchema();
+    const normalizedUsername = (params.username || params.email.split('@')[0] || params.uid)
+      .trim()
+      .toLowerCase();
     const existing = await db.select().from(users).where(eq(users.uid, params.uid)).limit(1);
     if (existing.length > 0) {
       const [updated] = await db
         .update(users)
         .set({
-          email: params.email,
+          username: existing[0].username || normalizedUsername,
+          email: params.email || existing[0].email || '',
           displayName: params.displayName || existing[0].displayName,
           lastLoginAt: new Date(),
         })
         .where(eq(users.uid, params.uid))
         .returning();
-      return updated;
+      return sanitizeUserRow(updated);
     }
 
-    // All newly authenticated users default to least-privilege role; initial platform_admin
-    // must be granted explicitly via scripts/bootstrap-admin.ts.
+    // All newly provisioned users receive least-privilege role.
     const assignedRole: UserRole = 'data_analyst';
 
     const [created] = await db
       .insert(users)
       .values({
         uid: params.uid,
-        email: params.email,
-        displayName: params.displayName ?? params.email.split('@')[0],
+        username: normalizedUsername,
+        authProvider: params.authProvider ?? 'local',
+        email: params.email || '',
+        displayName: params.displayName ?? normalizedUsername,
         role: assignedRole,
         lastLoginAt: new Date(),
       })
       .onConflictDoUpdate({
         target: users.uid,
-        set: { email: params.email, lastLoginAt: new Date() },
+        set: { lastLoginAt: new Date() },
       })
       .returning();
-    return created;
+    return sanitizeUserRow(created);
   } catch (error) {
     throw sanitizeDbError('upsertUserFromToken', error);
   }
 }
 
-export async function listTenants() {
+export async function getUserTenantMemberships(userId: number) {
   try {
-    const rows = await db.select().from(tenants).orderBy(desc(tenants.createdAt));
-    const connCounts = await db
-      .select({ tenantId: connections.tenantId, count: sql<number>`count(*)::int` })
-      .from(connections)
-      .groupBy(connections.tenantId);
-    const pipeCounts = await db
-      .select({ tenantId: pipelines.tenantId, count: sql<number>`count(*)::int` })
-      .from(pipelines)
-      .groupBy(pipelines.tenantId);
+    const rows = await db
+      .select({
+        tenantId: tenantUsers.tenantId,
+        role: tenantUsers.role,
+        tenantCode: tenants.code,
+        tenantName: tenants.name,
+        timezone: tenants.timezone,
+        status: tenants.status,
+      })
+      .from(tenantUsers)
+      .innerJoin(tenants, eq(tenantUsers.tenantId, tenants.id))
+      .where(eq(tenantUsers.userId, userId));
+    return rows.map((r) => ({
+      tenantId: r.tenantId,
+      tenantCode: r.tenantCode,
+      tenantName: r.tenantName,
+      timezone: r.timezone,
+      status: r.status as 'active' | 'inactive' | 'suspended',
+      role: r.role as UserRole,
+    }));
+  } catch (error) {
+    throw sanitizeDbError('getUserTenantMemberships', error);
+  }
+}
+
+export async function listTenants(scope?: TenantScopeFilter) {
+  try {
+    const scopeClause = scope ? buildTenantScopeCondition(tenants.id, scope) : undefined;
+    const rows = await db.select().from(tenants).where(scopeClause).orderBy(desc(tenants.createdAt));
+    if (rows.length === 0) return [];
+    const tenantIds = rows.map((r) => r.id);
+    const [connCounts, pipeCounts, userCounts] = await Promise.all([
+      db
+        .select({ tenantId: connections.tenantId, count: sql<number>`count(*)::int` })
+        .from(connections)
+        .where(inArray(connections.tenantId, tenantIds))
+        .groupBy(connections.tenantId),
+      db
+        .select({ tenantId: pipelines.tenantId, count: sql<number>`count(*)::int` })
+        .from(pipelines)
+        .where(inArray(pipelines.tenantId, tenantIds))
+        .groupBy(pipelines.tenantId),
+      db
+        .select({ tenantId: tenantUsers.tenantId, count: sql<number>`count(*)::int` })
+        .from(tenantUsers)
+        .where(inArray(tenantUsers.tenantId, tenantIds))
+        .groupBy(tenantUsers.tenantId),
+    ]);
     const connMap = new Map(connCounts.map((c) => [c.tenantId, c.count]));
     const pipeMap = new Map(pipeCounts.map((p) => [p.tenantId, p.count]));
+    const userMap = new Map(userCounts.map((u) => [u.tenantId, u.count]));
     return rows.map((row) => ({
       ...row,
+      userCount: userMap.get(row.id) ?? 0,
       connectionCount: connMap.get(row.id) ?? 0,
       pipelineCount: pipeMap.get(row.id) ?? 0,
       createdAt: row.createdAt.toISOString(),
@@ -126,41 +379,171 @@ export async function listTenants() {
   }
 }
 
-export async function createTenant(input: {
-  code: string;
-  name: string;
-  industry: string;
-  timezone: string;
-  language: string;
-  storageQuotaGb: number;
-  maxConcurrentPipelines: number;
-  retentionDays: number;
-  environment: string;
-}) {
+export async function getTenantById(id: number) {
   try {
-    const [created] = await db
-      .insert(tenants)
-      .values({
-        code: input.code.toUpperCase(),
-        name: input.name,
-        industry: input.industry,
-        timezone: input.timezone,
-        language: input.language,
-        storageQuotaGb: input.storageQuotaGb,
-        maxConcurrentPipelines: input.maxConcurrentPipelines,
-        retentionDays: input.retentionDays,
-        environment: input.environment,
-      })
-      .returning();
+    const [row] = await db.select().from(tenants).where(eq(tenants.id, id)).limit(1);
+    if (!row) return null;
+    const [[connC], [pipeC], [userC]] = await Promise.all([
+      db
+        .select({ count: sql<number>`count(*)::int` })
+        .from(connections)
+        .where(eq(connections.tenantId, id)),
+      db
+        .select({ count: sql<number>`count(*)::int` })
+        .from(pipelines)
+        .where(eq(pipelines.tenantId, id)),
+      db
+        .select({ count: sql<number>`count(*)::int` })
+        .from(tenantUsers)
+        .where(eq(tenantUsers.tenantId, id)),
+    ]);
     return {
-      ...created,
-      connectionCount: 0,
-      pipelineCount: 0,
-      createdAt: created.createdAt.toISOString(),
-      updatedAt: created.updatedAt.toISOString(),
+      ...row,
+      userCount: userC?.count ?? 0,
+      connectionCount: connC?.count ?? 0,
+      pipelineCount: pipeC?.count ?? 0,
+      createdAt: row.createdAt.toISOString(),
+      updatedAt: row.updatedAt.toISOString(),
     };
   } catch (error) {
+    throw sanitizeDbError('getTenantById', error);
+  }
+}
+
+function generateTenantCode(): string {
+  return `TEN-${crypto.randomUUID().replace(/-/g, '').slice(0, 8).toUpperCase()}`;
+}
+
+export async function getTenantDefaults() {
+  try {
+    const [row] = await db
+      .select({ valueJson: platformSettings.valueJson })
+      .from(platformSettings)
+      .where(eq(platformSettings.settingKey, 'tenant_defaults'))
+      .limit(1);
+    const raw = (row?.valueJson ?? {}) as Record<string, unknown>;
+    const pickNonNegInt = (value: unknown, fallback: number) =>
+      typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : fallback;
+    const pickEnv = (value: unknown) =>
+      value === 'development' || value === 'test' || value === 'staging' || value === 'production'
+        ? value
+        : PLATFORM_TENANT_DEFAULTS.environment;
+    return {
+      // Timezone is fixed globally to IANA Asia/Tehran and cannot be overridden.
+      timezone: PLATFORM_TIMEZONE,
+      language:
+        typeof raw.language === 'string' && raw.language.trim()
+          ? raw.language.trim()
+          : PLATFORM_TENANT_DEFAULTS.language,
+      industry:
+        typeof raw.industry === 'string' && raw.industry.trim()
+          ? raw.industry.trim()
+          : PLATFORM_TENANT_DEFAULTS.industry,
+      environment: pickEnv(raw.environment),
+      storageQuotaGb: pickNonNegInt(raw.storageQuotaGb, PLATFORM_TENANT_DEFAULTS.storageQuotaGb),
+      maxConcurrentPipelines: pickNonNegInt(
+        raw.maxConcurrentPipelines,
+        PLATFORM_TENANT_DEFAULTS.maxConcurrentPipelines,
+      ),
+      retentionDays: pickNonNegInt(raw.retentionDays, PLATFORM_TENANT_DEFAULTS.retentionDays),
+    };
+  } catch (error) {
+    console.warn('[db:getTenantDefaults] falling back to static defaults:', error instanceof Error ? error.message : error);
+    return { ...PLATFORM_TENANT_DEFAULTS, timezone: PLATFORM_TIMEZONE };
+  }
+}
+
+export async function createTenant(input: {
+  name: string;
+  description?: string;
+  status?: 'active' | 'inactive' | 'suspended';
+  code?: string;
+  industry?: string;
+  environment?: string;
+}) {
+  try {
+    const defaults = await getTenantDefaults();
+    const explicitCode = input.code?.trim().toUpperCase();
+    const maxAttempts = explicitCode ? 1 : 3;
+    let lastError: unknown;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      const code = explicitCode || generateTenantCode();
+      try {
+        const [created] = await db
+          .insert(tenants)
+          .values({
+            code,
+            name: input.name.trim(),
+            description: (input.description ?? '').trim(),
+            status: input.status ?? 'active',
+            industry: input.industry?.trim() || defaults.industry,
+            timezone: PLATFORM_TIMEZONE,
+            language: defaults.language,
+            storageQuotaGb: defaults.storageQuotaGb,
+            maxConcurrentPipelines: defaults.maxConcurrentPipelines,
+            retentionDays: defaults.retentionDays,
+            environment: input.environment?.trim() || defaults.environment,
+          })
+          .returning();
+        return {
+          ...created,
+          userCount: 0,
+          connectionCount: 0,
+          pipelineCount: 0,
+          createdAt: created.createdAt.toISOString(),
+          updatedAt: created.updatedAt.toISOString(),
+        };
+      } catch (err) {
+        lastError = err;
+        const pgCode =
+          typeof err === 'object' && err !== null && 'code' in err
+            ? String((err as { code?: unknown }).code)
+            : '';
+        if (explicitCode || pgCode !== '23505' || attempt === maxAttempts - 1) {
+          throw err;
+        }
+      }
+    }
+    throw lastError;
+  } catch (error) {
     throw sanitizeDbError('createTenant', error);
+  }
+}
+
+export async function updateTenant(
+  id: number,
+  patch: {
+    code?: string;
+    name?: string;
+    description?: string;
+    industry?: string;
+    storageQuotaGb?: number;
+    maxConcurrentPipelines?: number;
+    retentionDays?: number;
+    environment?: string;
+    status?: 'active' | 'inactive' | 'suspended';
+  },
+) {
+  try {
+    const values: Record<string, unknown> = { updatedAt: new Date() };
+    if (patch.code !== undefined) values.code = patch.code.toUpperCase();
+    if (patch.name !== undefined) values.name = patch.name.trim();
+    if (patch.description !== undefined) values.description = patch.description.trim();
+    if (patch.industry !== undefined) values.industry = patch.industry;
+    if (patch.storageQuotaGb !== undefined) values.storageQuotaGb = patch.storageQuotaGb;
+    if (patch.maxConcurrentPipelines !== undefined) values.maxConcurrentPipelines = patch.maxConcurrentPipelines;
+    if (patch.retentionDays !== undefined) values.retentionDays = patch.retentionDays;
+    if (patch.environment !== undefined) values.environment = patch.environment;
+    if (patch.status !== undefined) values.status = patch.status;
+    const [updated] = await db
+      .update(tenants)
+      .set(values)
+      .where(eq(tenants.id, id))
+      .returning();
+    if (!updated) return null;
+    return getTenantById(updated.id);
+  } catch (error) {
+    throw sanitizeDbError('updateTenant', error);
   }
 }
 
@@ -174,6 +557,59 @@ export async function toggleTenantStatus(id: number, status: 'active' | 'inactiv
     return updated ?? null;
   } catch (error) {
     throw sanitizeDbError('toggleTenantStatus', error);
+  }
+}
+
+export async function deleteTenantControlled(id: number, permanent: boolean) {
+  try {
+    const existing = await getTenantById(id);
+    if (!existing) return null;
+    if (!permanent) {
+      const [deactivated] = await db
+        .update(tenants)
+        .set({ status: 'inactive', updatedAt: new Date() })
+        .where(eq(tenants.id, id))
+        .returning();
+      return {
+        mode: 'deactivated' as const,
+        tenant: deactivated
+          ? {
+              ...deactivated,
+              userCount: existing.userCount,
+              connectionCount: existing.connectionCount,
+              pipelineCount: existing.pipelineCount,
+              createdAt: deactivated.createdAt.toISOString(),
+              updatedAt: deactivated.updatedAt.toISOString(),
+            }
+          : null,
+        dependencies: {
+          users: existing.userCount,
+          connections: existing.connectionCount,
+          pipelines: existing.pipelineCount,
+        },
+      };
+    }
+    const [deleted] = await db.delete(tenants).where(eq(tenants.id, id)).returning();
+    return {
+      mode: 'deleted' as const,
+      tenant: deleted
+        ? {
+            ...deleted,
+            userCount: existing.userCount,
+            connectionCount: existing.connectionCount,
+            pipelineCount: existing.pipelineCount,
+            createdAt: deleted.createdAt.toISOString(),
+            updatedAt: deleted.updatedAt.toISOString(),
+          }
+        : null,
+      dependencies: {
+        users: existing.userCount,
+        connections: existing.connectionCount,
+        pipelines: existing.pipelineCount,
+      },
+    };
+  } catch (error) {
+    throw sanitizeDbError('deleteTenantControlled', error);
   }
 }
 
@@ -247,9 +683,13 @@ export async function listConnections(tenantId?: number, scope?: TenantScopeFilt
   }
 }
 
+export function generateConnectionCode(): string {
+  return `CONN-${crypto.randomUUID().replace(/-/g, '').slice(0, 8).toUpperCase()}`;
+}
+
 export async function createConnection(input: {
   tenantId: number;
-  code: string;
+  code?: string;
   name: string;
   type: string;
   role: string;
@@ -270,6 +710,10 @@ export async function createConnection(input: {
   updatedBy?: string;
 }) {
   try {
+    // Encrypt before writing any DB row so a missing SECRET_ENCRYPTION_KEY never creates orphan connections.
+    const encryptedPassword: EncryptedEnvelope | null =
+      input.password && input.password.length > 0 ? encryptSecret(input.password) : null;
+
     const [tenantRow] = await db
       .select({ code: tenants.code })
       .from(tenants)
@@ -279,56 +723,83 @@ export async function createConnection(input: {
       throw new Error('Selected tenant was not found.');
     }
 
-    let secretRefKey: string | null = null;
-    if (input.password && input.password.length > 0) {
-      secretRefKey = generateSecretReferenceKey(tenantRow.code, input.code);
-      const envelope = encryptSecret(input.password);
-      await db.insert(secretReferences).values({
-        tenantId: input.tenantId,
-        referenceKey: secretRefKey,
-        cipherText: envelope.cipherText,
-        iv: envelope.iv,
-        authTag: envelope.authTag,
-        keyVersion: envelope.keyVersion,
-      });
+    const explicitCode = input.code?.trim().toUpperCase();
+    const maxAttempts = explicitCode ? 1 : 3;
+    let lastError: unknown;
+
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      const code = explicitCode || generateConnectionCode();
+      try {
+        const created = await db.transaction(async (tx) => {
+          const [inserted] = await tx
+            .insert(connections)
+            .values({
+              tenantId: input.tenantId,
+              code,
+              name: input.name,
+              type: input.type,
+              role: input.role,
+              host: input.host ?? '',
+              port: input.port ?? 0,
+              databaseName: input.databaseName ?? '',
+              defaultSchema: input.defaultSchema ?? '',
+              description: input.description ?? '',
+              extraParams: input.extraParams ?? {},
+              authType: input.authType,
+              username: input.username,
+              secretRefKey: null,
+              sslEnabled: input.sslEnabled,
+              timeoutSeconds: input.timeoutSeconds,
+              poolSize: input.poolSize,
+              environment: input.environment,
+              owner: input.owner,
+              updatedBy: input.updatedBy ?? null,
+              status: 'untested',
+            })
+            .returning();
+
+          if (!encryptedPassword) {
+            return inserted;
+          }
+
+          const secretRefKey = generateSecretReferenceKey(tenantRow.code, inserted.code);
+          await tx.insert(secretReferences).values({
+            tenantId: input.tenantId,
+            referenceKey: secretRefKey,
+            cipherText: encryptedPassword.cipherText,
+            iv: encryptedPassword.iv,
+            authTag: encryptedPassword.authTag,
+            keyVersion: encryptedPassword.keyVersion,
+          });
+          const [updated] = await tx
+            .update(connections)
+            .set({ secretRefKey })
+            .where(eq(connections.id, inserted.id))
+            .returning();
+          return updated ?? inserted;
+        });
+
+        return {
+          ...created,
+          hasSecret: Boolean(created.secretRefKey),
+          dependentPipelineCount: 0,
+          lastTestedAt: created.lastTestedAt ? created.lastTestedAt.toISOString() : null,
+          createdAt: created.createdAt.toISOString(),
+          updatedAt: created.updatedAt.toISOString(),
+        };
+      } catch (err) {
+        lastError = err;
+        const pgCode = extractPgCode(err);
+        if (explicitCode || pgCode !== '23505' || attempt === maxAttempts - 1) {
+          throw err;
+        }
+      }
     }
-
-    const [created] = await db
-      .insert(connections)
-      .values({
-        tenantId: input.tenantId,
-        code: input.code.toUpperCase(),
-        name: input.name,
-        type: input.type,
-        role: input.role,
-        host: input.host ?? '',
-        port: input.port ?? 0,
-        databaseName: input.databaseName ?? '',
-        defaultSchema: input.defaultSchema ?? '',
-        description: input.description ?? '',
-        extraParams: input.extraParams ?? {},
-        authType: input.authType,
-        username: input.username,
-        secretRefKey,
-        sslEnabled: input.sslEnabled,
-        timeoutSeconds: input.timeoutSeconds,
-        poolSize: input.poolSize,
-        environment: input.environment,
-        owner: input.owner,
-        updatedBy: input.updatedBy ?? null,
-        status: 'untested',
-      })
-      .returning();
-
-    return {
-      ...created,
-      hasSecret: Boolean(created.secretRefKey),
-      dependentPipelineCount: 0,
-      lastTestedAt: created.lastTestedAt ? created.lastTestedAt.toISOString() : null,
-      createdAt: created.createdAt.toISOString(),
-      updatedAt: created.updatedAt.toISOString(),
-    };
+    throw lastError;
   } catch (error) {
+    if (error instanceof SecretConfigurationError) {
+      throw error;
+    }
     throw sanitizeDbError('createConnection', error);
   }
 }
@@ -339,6 +810,41 @@ export async function getConnectionById(id: number) {
     return row ?? null;
   } catch (error) {
     throw sanitizeDbError('getConnectionById', error);
+  }
+}
+
+export async function getPipelineById(id: number) {
+  try {
+    const [row] = await db.select().from(pipelines).where(eq(pipelines.id, id)).limit(1);
+    return row ?? null;
+  } catch (error) {
+    throw sanitizeDbError('getPipelineById', error);
+  }
+}
+
+/**
+ * Server-side only: decrypts the stored secret for forwarding over an
+ * authenticated TLS connection to the Python Data Plane worker. Never return
+ * the decrypted value to API callers or log it.
+ */
+export async function getConnectionSecretForWorker(secretRefKey: string | null): Promise<string | null> {
+  if (!secretRefKey) return null;
+  try {
+    const [row] = await db
+      .select({
+        cipherText: secretReferences.cipherText,
+        iv: secretReferences.iv,
+        authTag: secretReferences.authTag,
+        keyVersion: secretReferences.keyVersion,
+      })
+      .from(secretReferences)
+      .where(eq(secretReferences.referenceKey, secretRefKey))
+      .limit(1);
+    if (!row) return null;
+    return decryptSecret(row);
+  } catch (error) {
+    console.error('[secret] Failed to decrypt reference for worker:', error instanceof Error ? error.message : 'unknown');
+    return null;
   }
 }
 
@@ -428,10 +934,14 @@ export async function listPipelines(tenantId?: number, scope?: TenantScopeFilter
   }
 }
 
+export function generatePipelineCode(): string {
+  return `PIPE-${crypto.randomUUID().replace(/-/g, '').slice(0, 8).toUpperCase()}`;
+}
+
 export async function createPipeline(
   input: {
     tenantId: number;
-    code: string;
+    code?: string;
     name: string;
     description: string;
     pipelineType: string;
@@ -439,9 +949,9 @@ export async function createPipeline(
     owner: string;
     tags: string[];
     sourceConnectionId?: number | null;
-    sourceTable: string;
+    sourceTable?: string;
     destinationConnectionId?: number | null;
-    destinationTable: string;
+    destinationTable?: string;
     extractionStrategy: string;
     watermarkColumn?: string | null;
     primaryKeyColumn?: string | null;
@@ -453,49 +963,71 @@ export async function createPipeline(
   actorEmail: string,
 ) {
   try {
-    const [created] = await db
-      .insert(pipelines)
-      .values({
-        tenantId: input.tenantId,
-        code: input.code.toUpperCase(),
-        name: input.name,
-        description: input.description,
-        pipelineType: input.pipelineType,
-        environment: input.environment,
-        owner: input.owner,
-        tags: input.tags,
-        sourceConnectionId: input.sourceConnectionId ?? null,
-        sourceTable: input.sourceTable,
-        destinationConnectionId: input.destinationConnectionId ?? null,
-        destinationTable: input.destinationTable,
-        extractionStrategy: input.extractionStrategy,
-        watermarkColumn: input.watermarkColumn ?? null,
-        primaryKeyColumn: input.primaryKeyColumn ?? null,
-        loadStrategy: input.loadStrategy,
-        batchSize: input.batchSize,
-        parallelism: input.parallelism,
-        scheduleCron: input.scheduleCron ?? null,
-        status: 'draft',
-        currentVersion: 1,
-      })
-      .returning();
+    const explicitCode = input.code?.trim().toUpperCase();
+    const maxAttempts = explicitCode ? 1 : 3;
+    let lastError: unknown;
 
-    await db.insert(pipelineVersions).values({
-      pipelineId: created.id,
-      tenantId: created.tenantId,
-      versionNumber: 1,
-      lifecycleState: 'draft',
-      changeSummary: 'Initial pipeline definition',
-      definitionJson: input as unknown as Record<string, unknown>,
-      publishedBy: actorEmail,
-    });
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      const code = explicitCode || generatePipelineCode();
+      try {
+        const [created] = await db
+          .insert(pipelines)
+          .values({
+            tenantId: input.tenantId,
+            code,
+            name: input.name,
+            description: input.description,
+            pipelineType: input.pipelineType,
+            environment: input.environment,
+            owner: input.owner,
+            tags: input.tags,
+            sourceConnectionId: input.sourceConnectionId ?? null,
+            sourceTable: input.sourceTable ?? '',
+            destinationConnectionId: input.destinationConnectionId ?? null,
+            destinationTable: input.destinationTable ?? '',
+            extractionStrategy: input.extractionStrategy,
+            watermarkColumn: input.watermarkColumn ?? null,
+            primaryKeyColumn: input.primaryKeyColumn ?? null,
+            loadStrategy: input.loadStrategy,
+            batchSize: input.batchSize,
+            parallelism: input.parallelism,
+            scheduleCron: input.scheduleCron ?? null,
+            status: 'draft',
+            currentVersion: 1,
+          })
+          .returning();
 
-    return {
-      ...created,
-      lastExecutedAt: null,
-      createdAt: created.createdAt.toISOString(),
-      updatedAt: created.updatedAt.toISOString(),
-    };
+        await db.insert(pipelineVersions).values({
+          pipelineId: created.id,
+          tenantId: created.tenantId,
+          versionNumber: 1,
+          lifecycleState: 'draft',
+          changeSummary: 'Initial pipeline definition',
+          definitionJson: {
+            ...input,
+            code: created.code,
+          } as unknown as Record<string, unknown>,
+          publishedBy: actorEmail,
+        });
+
+        return {
+          ...created,
+          lastExecutedAt: null,
+          createdAt: created.createdAt.toISOString(),
+          updatedAt: created.updatedAt.toISOString(),
+        };
+      } catch (err) {
+        lastError = err;
+        const pgCode =
+          typeof err === 'object' && err !== null && 'code' in err
+            ? String((err as { code?: unknown }).code)
+            : '';
+        if (explicitCode || pgCode !== '23505' || attempt === maxAttempts - 1) {
+          throw err;
+        }
+      }
+    }
+    throw lastError;
   } catch (error) {
     throw sanitizeDbError('createPipeline', error);
   }
@@ -656,13 +1188,21 @@ export async function rollbackPipelineVersion(params: {
   }
 }
 
-export async function listExecutions(tenantId?: number, scope?: TenantScopeFilter) {
+export async function listExecutions(
+  tenantId?: number,
+  scope?: TenantScopeFilter,
+  pipelineId?: number,
+) {
   try {
+    const conditions = [];
     const scopeClause = scope
       ? buildTenantScopeCondition(pipelineExecutions.tenantId, scope, tenantId)
       : tenantId
         ? eq(pipelineExecutions.tenantId, tenantId)
         : undefined;
+    if (scopeClause) conditions.push(scopeClause);
+    if (pipelineId !== undefined) conditions.push(eq(pipelineExecutions.pipelineId, pipelineId));
+
     const tenantRows = await db.select({ id: tenants.id, name: tenants.name }).from(tenants);
     const tenantMap = new Map(tenantRows.map((t) => [t.id, t.name]));
     const pipeRows = await db
@@ -673,9 +1213,9 @@ export async function listExecutions(tenantId?: number, scope?: TenantScopeFilte
     const rows = await db
       .select()
       .from(pipelineExecutions)
-      .where(scopeClause)
+      .where(conditions.length > 0 ? and(...conditions) : undefined)
       .orderBy(desc(pipelineExecutions.startedAt))
-      .limit(100);
+      .limit(200);
 
     return rows.map((row) => {
       const p = pipeMap.get(row.pipelineId);
@@ -838,11 +1378,60 @@ export async function createQualityRule(input: {
   }
 }
 
-export async function listUsers() {
+export async function listUsers(scope?: TenantScopeFilter) {
   try {
-    const rows = await db.select().from(users).orderBy(desc(users.createdAt));
-    return rows.map((row) => ({
-      ...row,
+    const [userRows, membershipRows] = await Promise.all([
+      db.select().from(users).orderBy(desc(users.createdAt)),
+      db
+        .select({
+          userId: tenantUsers.userId,
+          tenantId: tenantUsers.tenantId,
+          role: tenantUsers.role,
+          tenantCode: tenants.code,
+          tenantName: tenants.name,
+          timezone: tenants.timezone,
+          status: tenants.status,
+        })
+        .from(tenantUsers)
+        .innerJoin(tenants, eq(tenantUsers.tenantId, tenants.id)),
+    ]);
+
+    const membershipMap = new Map<
+      number,
+      Array<{
+        tenantId: number;
+        tenantCode: string;
+        tenantName: string;
+        timezone: string;
+        status: 'active' | 'inactive' | 'suspended';
+        role: UserRole;
+      }>
+    >();
+    for (const m of membershipRows) {
+      const list = membershipMap.get(m.userId) ?? [];
+      list.push({
+        tenantId: m.tenantId,
+        tenantCode: m.tenantCode,
+        tenantName: m.tenantName,
+        timezone: m.timezone,
+        status: m.status as 'active' | 'inactive' | 'suspended',
+        role: m.role as UserRole,
+      });
+      membershipMap.set(m.userId, list);
+    }
+
+    const filtered =
+      scope && scope.mode === 'ids'
+        ? userRows.filter((u) => {
+            if (u.role === 'platform_admin') return false;
+            const ms = membershipMap.get(u.id) ?? [];
+            return ms.some((m) => scope.tenantIds.includes(m.tenantId));
+          })
+        : userRows;
+
+    return filtered.map((row) => ({
+      ...sanitizeUserRow(row),
+      memberships: membershipMap.get(row.id) ?? [],
       lastLoginAt: row.lastLoginAt ? row.lastLoginAt.toISOString() : null,
       createdAt: row.createdAt.toISOString(),
     }));
@@ -851,10 +1440,148 @@ export async function listUsers() {
   }
 }
 
+export async function createUserRecord(input: {
+  uid: string;
+  username: string;
+  authProvider?: 'local' | 'ldap';
+  passwordHash?: string | null;
+  ldapDn?: string | null;
+  email?: string;
+  displayName: string;
+  role: UserRole;
+  status: 'active' | 'disabled';
+  tenantAssignments: Array<{ tenantId: number; role: UserRole }>;
+}) {
+  try {
+    await ensureAuthSchema();
+    return await db.transaction(async (tx) => {
+      const normalizedUsername = input.username.trim().toLowerCase();
+      const normalizedEmail = (input.email ?? '').trim().toLowerCase();
+      const [created] = await tx
+        .insert(users)
+        .values({
+          uid: input.uid,
+          username: normalizedUsername,
+          authProvider: input.authProvider ?? 'local',
+          passwordHash: input.passwordHash ?? null,
+          ldapDn: input.ldapDn?.trim() || null,
+          email: normalizedEmail,
+          displayName: input.displayName,
+          role: input.role,
+          status: input.status,
+        })
+        .returning();
+      if (input.tenantAssignments.length > 0) {
+        const uniqueMap = new Map<number, UserRole>();
+        for (const a of input.tenantAssignments) uniqueMap.set(a.tenantId, a.role);
+        await tx.insert(tenantUsers).values(
+          Array.from(uniqueMap.entries()).map(([tenantId, role]) => ({
+            tenantId,
+            userId: created.id,
+            role,
+          })),
+        );
+      }
+      return sanitizeUserRow(created);
+    });
+  } catch (error) {
+    throw sanitizeDbError('createUserRecord', error);
+  }
+}
+
+export async function getUserById(userId: number) {
+  try {
+    await ensureAuthSchema();
+    const [row] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
+    return row ? sanitizeUserRow(row) : null;
+  } catch (error) {
+    throw sanitizeDbError('getUserById', error);
+  }
+}
+
+export async function updateUserRecord(
+  userId: number,
+  patch: {
+    displayName?: string;
+    email?: string;
+    authProvider?: 'local' | 'ldap';
+    ldapDn?: string;
+    status?: 'active' | 'disabled';
+    role?: UserRole;
+  },
+) {
+  try {
+    await ensureAuthSchema();
+    const values: Record<string, unknown> = {};
+    if (patch.displayName !== undefined) values.displayName = patch.displayName;
+    if (patch.email !== undefined) values.email = patch.email.trim().toLowerCase();
+    if (patch.authProvider !== undefined) values.authProvider = patch.authProvider;
+    if (patch.ldapDn !== undefined) values.ldapDn = patch.ldapDn.trim() || null;
+    if (patch.status !== undefined) values.status = patch.status;
+    if (patch.role !== undefined) values.role = patch.role;
+    if (Object.keys(values).length === 0) return getUserById(userId);
+    const [updated] = await db.update(users).set(values).where(eq(users.id, userId)).returning();
+    return updated ? sanitizeUserRow(updated) : null;
+  } catch (error) {
+    throw sanitizeDbError('updateUserRecord', error);
+  }
+}
+
+export async function replaceUserTenantAssignments(
+  userId: number,
+  assignments: Array<{ tenantId: number; role: UserRole }>,
+  allowedTenantIds?: readonly number[],
+) {
+  try {
+    return await db.transaction(async (tx) => {
+      if (allowedTenantIds) {
+        if (allowedTenantIds.length > 0) {
+          await tx
+            .delete(tenantUsers)
+            .where(and(eq(tenantUsers.userId, userId), inArray(tenantUsers.tenantId, [...allowedTenantIds])));
+        }
+      } else {
+        await tx.delete(tenantUsers).where(eq(tenantUsers.userId, userId));
+      }
+      const uniqueMap = new Map<number, UserRole>();
+      for (const a of assignments) {
+        if (!allowedTenantIds || allowedTenantIds.includes(a.tenantId)) {
+          uniqueMap.set(a.tenantId, a.role);
+        }
+      }
+      if (uniqueMap.size > 0) {
+        await tx.insert(tenantUsers).values(
+          Array.from(uniqueMap.entries()).map(([tenantId, role]) => ({
+            tenantId,
+            userId,
+            role,
+          })),
+        );
+      }
+      return getUserTenantMemberships(userId);
+    });
+  } catch (error) {
+    throw sanitizeDbError('replaceUserTenantAssignments', error);
+  }
+}
+
+export async function removeUserTenantAssignment(userId: number, tenantId: number) {
+  try {
+    const [deleted] = await db
+      .delete(tenantUsers)
+      .where(and(eq(tenantUsers.userId, userId), eq(tenantUsers.tenantId, tenantId)))
+      .returning();
+    return deleted ?? null;
+  } catch (error) {
+    throw sanitizeDbError('removeUserTenantAssignment', error);
+  }
+}
+
 export async function updateUserRole(userId: number, role: UserRole) {
   try {
+    await ensureAuthSchema();
     const [updated] = await db.update(users).set({ role }).where(eq(users.id, userId)).returning();
-    return updated ?? null;
+    return updated ? sanitizeUserRow(updated) : null;
   } catch (error) {
     throw sanitizeDbError('updateUserRole', error);
   }
@@ -1027,19 +1754,61 @@ export async function upsertSetting(key: string, category: string, valueJson: Re
   }
 }
 
-export async function getDashboardSummaryCounts() {
+export async function getDashboardTrends(params: {
+  tenantId?: number;
+  pipelineId?: number;
+  scope?: TenantScopeFilter;
+  days?: number;
+}) {
   try {
-    const [tenantList, connList, pipeList, execList, recentChanges, recentAudit] = await Promise.all([
-      listTenants(),
-      listConnections(),
-      listPipelines(),
-      listExecutions(),
-      listSchemaChanges(),
-      listAuditLogs(),
-    ]);
+    const execList = await listExecutions(params.tenantId, params.scope, params.pipelineId);
+    const byDay = new Map<string, { succeeded: number; failed: number; extracted: number; loaded: number }>();
+    for (const e of execList) {
+      const dayKey = e.startedAt.slice(0, 10);
+      const curr = byDay.get(dayKey) ?? { succeeded: 0, failed: 0, extracted: 0, loaded: 0 };
+      if (e.status === 'succeeded') curr.succeeded += 1;
+      else if (e.status === 'failed' || e.status === 'timed_out') curr.failed += 1;
+      curr.extracted += Number(e.rowsExtracted || 0);
+      curr.loaded += Number(e.rowsLoaded || 0);
+      byDay.set(dayKey, curr);
+    }
+    return Array.from(byDay.entries())
+      .sort(([a], [b]) => (a < b ? -1 : 1))
+      .slice(-(params.days ?? 14))
+      .map(([bucket, stats]) => ({ bucket, ...stats }));
+  } catch (error) {
+    throw sanitizeDbError('getDashboardTrends', error);
+  }
+}
+
+export async function getDashboardSummaryCounts(params?: {
+  tenantId?: number;
+  pipelineId?: number;
+  scope?: TenantScopeFilter;
+}) {
+  try {
+    const tenantId = params?.tenantId;
+    const pipelineId = params?.pipelineId;
+    const scope = params?.scope;
+    const tenantScope: TenantScopeFilter | undefined =
+      tenantId !== undefined ? { mode: 'ids', tenantIds: [tenantId] } : scope;
+
+    const [tenantList, connList, pipeList, execList, recentChanges, recentAudit, trends] =
+      await Promise.all([
+        listTenants(tenantScope),
+        listConnections(tenantId, scope),
+        listPipelines(tenantId, scope),
+        listExecutions(tenantId, scope, pipelineId),
+        listSchemaChanges(tenantId, scope),
+        listAuditLogs(tenantId, scope),
+        getDashboardTrends({ tenantId, pipelineId, scope, days: 14 }),
+      ]);
+
+    const filteredPipes =
+      pipelineId !== undefined ? pipeList.filter((p) => p.id === pipelineId) : pipeList;
 
     const succeeded = execList.filter((e) => e.status === 'succeeded');
-    const failed = execList.filter((e) => e.status === 'failed');
+    const failed = execList.filter((e) => e.status === 'failed' || e.status === 'timed_out');
     const running = execList.filter((e) => e.status === 'running' || e.status === 'retrying');
     const queued = execList.filter((e) => e.status === 'queued' || e.status === 'pending');
 
@@ -1049,6 +1818,9 @@ export async function getDashboardSummaryCounts() {
     const timed = execList.filter((e) => e.durationMs && e.durationMs > 0);
     const avgDurationMs =
       timed.length > 0 ? Math.round(timed.reduce((s, e) => s + (e.durationMs ?? 0), 0) / timed.length) : 0;
+    const terminalCount = succeeded.length + failed.length;
+    const successRatePct =
+      terminalCount > 0 ? Math.round((succeeded.length / terminalCount) * 1000) / 10 : 0;
 
     return {
       kpis: {
@@ -1056,8 +1828,8 @@ export async function getDashboardSummaryCounts() {
         activeTenants: tenantList.filter((t) => t.status === 'active').length,
         totalConnections: connList.length,
         healthyConnections: connList.filter((c) => c.status === 'healthy').length,
-        totalPipelines: pipeList.length,
-        activePipelines: pipeList.filter((p) => p.status === 'published' || p.status === 'scheduled').length,
+        totalPipelines: filteredPipes.length,
+        activePipelines: filteredPipes.filter((p) => p.status === 'published' || p.status === 'scheduled').length,
         runningExecutions: running.length,
         succeededExecutions: succeeded.length,
         failedExecutions: failed.length,
@@ -1066,9 +1838,11 @@ export async function getDashboardSummaryCounts() {
         recordsLoaded: totalLoaded,
         recordsRejected: totalRejected,
         avgDurationMs,
-        avgFreshnessMinutes: succeeded.length > 0 ? 18 : 0,
+        avgFreshnessMinutes: succeeded.length > 0 ? Math.max(1, Math.round((Date.now() - Date.parse(succeeded[0].startedAt)) / 60000)) : 0,
+        successRatePct,
       },
-      recentExecutions: execList.slice(0, 8),
+      trends,
+      recentExecutions: execList.slice(0, 10),
       recentSchemaChanges: recentChanges.slice(0, 6),
       recentAudit: recentAudit.slice(0, 8),
     };

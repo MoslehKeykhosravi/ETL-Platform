@@ -52,6 +52,31 @@ export interface GraphValidationResult {
 export function isNodeConfigured(node: PipelineNodeDef): boolean {
   const def = getComponentById(node.componentId);
   if (!def) return false;
+  if (node.componentId === 'tr_join') {
+    const joinType = String(node.config.joinType ?? 'INNER').toUpperCase();
+    if (joinType === 'CROSS') return true;
+    const conditions = Array.isArray(node.config.conditions) ? node.config.conditions : [];
+    const hasStructured = conditions.some(
+      (c) =>
+        c &&
+        typeof c === 'object' &&
+        String((c as { leftColumn?: unknown }).leftColumn ?? '').trim() !== '' &&
+        String((c as { rightColumn?: unknown }).rightColumn ?? '').trim() !== '',
+    );
+    const hasLegacyKeys = String(node.config.joinKeys ?? '').trim() !== '';
+    return hasStructured || hasLegacyKeys;
+  }
+  if (def.category === 'sources' && def.requiresConnection) {
+    const connId = String(node.config.connectionId ?? '').trim();
+    const database = String(node.config.database ?? '').trim();
+    const table = String(node.config.table ?? '').trim();
+    const customSql = String(node.config.customSql ?? '').trim();
+    const mode = String(node.config.extractionMode ?? 'full').trim();
+    if (!connId || !database) return false;
+    if (node.config._sourceSetup === true) return false;
+    if (mode === 'custom_sql') return Boolean(customSql);
+    return Boolean(table);
+  }
   for (const field of def.configFields) {
     if (!field.required) continue;
     const val = node.config[field.key];
@@ -95,6 +120,34 @@ export function validatePipelineGraph(graph: PipelineGraphDef): GraphValidationR
         message: `Node "${node.label}" has missing required configuration fields.`,
         nodeId: node.id,
       });
+    }
+    if (!node.disabled && def.category === 'sources' && def.supportedDrivers?.length) {
+      const configuredDriver = String(node.config.driver ?? '').trim();
+      if (configuredDriver && !def.supportedDrivers.includes(configuredDriver)) {
+        issues.push({
+          severity: 'error',
+          code: 'UNSUPPORTED_DRIVER',
+          message: `Driver "${configuredDriver}" is not supported by ${def.name}. Allowed: ${def.supportedDrivers.join(', ')}.`,
+          nodeId: node.id,
+        });
+      }
+    }
+    if (!node.disabled && def.category === 'sources' && def.supportedExtractionModes?.length) {
+      const configuredMode = String(node.config.extractionMode ?? '').trim();
+      if (configuredMode && !def.supportedExtractionModes.includes(configuredMode)) {
+        issues.push({
+          severity: 'error',
+          code: 'UNSUPPORTED_EXTRACTION_MODE',
+          message: `Extraction mode "${configuredMode}" is not supported by ${def.name}. Allowed: ${def.supportedExtractionModes.join(', ')}.`,
+          nodeId: node.id,
+        });
+      }
+    }
+    if (!node.disabled && def.category === 'sources' && String(node.config.objectType ?? '').toLowerCase() === 'stored_procedure') {
+      const spIssues = validateStoredProcedureParameters(node, activeNodes);
+      for (const issue of spIssues) {
+        issues.push(issue);
+      }
     }
   }
 
@@ -218,6 +271,48 @@ export function validatePipelineGraph(graph: PipelineGraphDef): GraphValidationR
     });
   }
 
+  // Check Join node topology and configuration
+  const validJoinTypes = new Set(['INNER', 'LEFT', 'RIGHT', 'FULL OUTER', 'CROSS']);
+  for (const node of activeNodes) {
+    if (node.componentId !== 'tr_join') continue;
+    const upstream = reverseAdj.get(node.id) ?? [];
+    if (upstream.length < 2) {
+      issues.push({
+        severity: 'error',
+        code: 'JOIN_NEEDS_TWO_INPUTS',
+        message: `Join node "${node.label}" requires at least 2 upstream inputs (found ${upstream.length}).`,
+        nodeId: node.id,
+      });
+    }
+    const joinType = String(node.config.joinType ?? 'INNER').toUpperCase();
+    if (!validJoinTypes.has(joinType)) {
+      issues.push({
+        severity: 'error',
+        code: 'INVALID_JOIN_TYPE',
+        message: `Join node "${node.label}" specifies unsupported join type "${joinType}".`,
+        nodeId: node.id,
+      });
+    } else if (joinType !== 'CROSS') {
+      const conditions = Array.isArray(node.config.conditions) ? node.config.conditions : [];
+      const validConditions = conditions.filter(
+        (c) =>
+          c &&
+          typeof c === 'object' &&
+          String((c as { leftColumn?: unknown }).leftColumn ?? '').trim() !== '' &&
+          String((c as { rightColumn?: unknown }).rightColumn ?? '').trim() !== '',
+      );
+      const hasLegacyKeys = String(node.config.joinKeys ?? '').trim() !== '';
+      if (validConditions.length === 0 && !hasLegacyKeys) {
+        issues.push({
+          severity: 'warning',
+          code: 'JOIN_CONDITIONS_MISSING',
+          message: `Join node "${node.label}" has no join key conditions configured.`,
+          nodeId: node.id,
+        });
+      }
+    }
+  }
+
   // Check isolated nodes when graph has > 1 node
   if (activeNodes.length > 1) {
     for (const node of activeNodes) {
@@ -278,21 +373,270 @@ export function autoLayoutGraph(graph: PipelineGraphDef): PipelineGraphDef {
   };
 }
 
+function normalizeSelectedColumns(raw: unknown): string[] {
+  if (Array.isArray(raw)) return raw.map((c) => String(c).trim()).filter(Boolean);
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed === '*') return [];
+    return trimmed
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  return [];
+}
+
+export interface CompiledStoredProcedureParam {
+  name: string;
+  dataType: string;
+  direction: 'IN' | 'OUT' | 'INOUT';
+  nullable: boolean;
+  valueMode: 'constant' | 'dynamic' | 'variable';
+  constantValue?: string | number | boolean | null;
+  upstreamNodeId?: string;
+  upstreamOutputField?: string;
+  variableName?: string;
+}
+
+const SAFE_SQL_PARAM_NAME = /^@?[A-Za-z_][A-Za-z0-9_]*$/;
+const SAFE_VAR_NAME = /^[A-Za-z_][A-Za-z0-9_.]*$/;
+
+export function validateStoredProcedureValueByType(
+  dataType: string,
+  value: unknown,
+): string | null {
+  if (value === null || value === undefined || value === '') return null;
+  const t = dataType.toLowerCase();
+  const str = String(value).trim();
+
+  if (/\b(tinyint|smallint|int|bigint)\b/.test(t)) {
+    if (!/^-?\d+$/.test(str)) {
+      return `Expected an integer value for SQL type "${dataType}".`;
+    }
+    return null;
+  }
+  if (/\b(decimal|numeric|float|real|money|smallmoney)\b/.test(t)) {
+    if (!/^-?\d+(\.\d+)?$/.test(str)) {
+      return `Expected a numeric value for SQL type "${dataType}".`;
+    }
+    return null;
+  }
+  if (/\bbit\b/.test(t)) {
+    if (!['0', '1', 'true', 'false'].includes(str.toLowerCase())) {
+      return `Expected a boolean value (true/false/0/1) for SQL type "${dataType}".`;
+    }
+    return null;
+  }
+  if (/\bdate\b/.test(t) && !/datetime/.test(t)) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(str)) {
+      return `Expected YYYY-MM-DD date format for SQL type "${dataType}".`;
+    }
+    return null;
+  }
+  if (/datetime/.test(t)) {
+    const parsed = Date.parse(str);
+    if (Number.isNaN(parsed)) {
+      return `Expected a valid date/time value for SQL type "${dataType}".`;
+    }
+    return null;
+  }
+  if (/uniqueidentifier/.test(t)) {
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(str)) {
+      return `Expected a valid GUID for SQL type "${dataType}".`;
+    }
+    return null;
+  }
+  return null;
+}
+
+export function validateStoredProcedureParameters(
+  node: PipelineNodeDef,
+  allNodes: PipelineNodeDef[],
+): GraphValidationIssue[] {
+  const issues: GraphValidationIssue[] = [];
+  const rawParams = Array.isArray(node.config.parameters)
+    ? node.config.parameters
+    : Array.isArray(node.config.procedureParameters)
+      ? node.config.procedureParameters
+    : [];
+  const nodeIds = new Set(allNodes.map((n) => n.id));
+
+  for (const raw of rawParams) {
+    if (!raw || typeof raw !== 'object') continue;
+    const p = raw as Partial<CompiledStoredProcedureParam> & { hasDefault?: boolean };
+    const name = String(p.name ?? '').trim();
+    if (!SAFE_SQL_PARAM_NAME.test(name)) {
+      issues.push({
+        severity: 'error',
+        code: 'INVALID_SP_PARAM_NAME',
+        message: `Stored procedure node "${node.label}" has invalid parameter name "${name}".`,
+        nodeId: node.id,
+      });
+      continue;
+    }
+
+    const direction = p.direction ?? 'IN';
+    if (direction === 'OUT') continue;
+
+    const mode = p.valueMode ?? 'constant';
+    const dataType = String(p.dataType ?? 'nvarchar');
+    const required = !p.nullable && !p.hasDefault;
+
+    if (mode === 'constant') {
+      const val = p.constantValue;
+      const isEmpty = val === undefined || val === null || String(val).trim() === '';
+      if (required && isEmpty) {
+        issues.push({
+          severity: 'error',
+          code: 'MISSING_SP_PARAM_VALUE',
+          message: `Required stored procedure parameter "${name}" (${dataType}) on "${node.label}" needs a value.`,
+          nodeId: node.id,
+        });
+      } else if (!isEmpty) {
+        const typeErr = validateStoredProcedureValueByType(dataType, val);
+        if (typeErr) {
+          issues.push({
+            severity: 'error',
+            code: 'INVALID_SP_PARAM_TYPE',
+            message: `Parameter "${name}" on "${node.label}": ${typeErr}`,
+            nodeId: node.id,
+          });
+        }
+      }
+    } else if (mode === 'dynamic') {
+      const upId = String(p.upstreamNodeId ?? '').trim();
+      const upField = String(p.upstreamOutputField ?? '').trim();
+      if (!upId || !nodeIds.has(upId)) {
+        issues.push({
+          severity: 'error',
+          code: 'INVALID_SP_DYNAMIC_REF',
+          message: `Parameter "${name}" on "${node.label}" references a missing pipeline component "${upId || 'unset'}".`,
+          nodeId: node.id,
+        });
+      } else if (upId === node.id) {
+        issues.push({
+          severity: 'error',
+          code: 'SELF_SP_DYNAMIC_REF',
+          message: `Parameter "${name}" on "${node.label}" cannot reference its own node.`,
+          nodeId: node.id,
+        });
+      }
+      if (!upField || !SAFE_VAR_NAME.test(upField)) {
+        issues.push({
+          severity: 'error',
+          code: 'INVALID_SP_DYNAMIC_FIELD',
+          message: `Parameter "${name}" on "${node.label}" requires a valid upstream output field name.`,
+          nodeId: node.id,
+        });
+      }
+    } else if (mode === 'variable') {
+      const varName = String(p.variableName ?? '').trim();
+      if (!varName || !SAFE_VAR_NAME.test(varName)) {
+        issues.push({
+          severity: 'error',
+          code: 'INVALID_SP_VARIABLE_NAME',
+          message: `Parameter "${name}" on "${node.label}" requires a valid pipeline variable name.`,
+          nodeId: node.id,
+        });
+      }
+    }
+  }
+  return issues;
+}
+
+export interface CompiledSourceObject {
+  nodeId: string;
+  label: string;
+  componentId: string;
+  sourceType: string;
+  connectionId: number | null;
+  database: string;
+  schema: string;
+  table: string;
+  objectType: 'table' | 'view' | 'stored_procedure';
+  driver: string | null;
+  extractionMode: string;
+  selectedColumns: string[];
+  parameters?: CompiledStoredProcedureParam[];
+  advancedSettings: Record<string, unknown>;
+}
+
 /**
  * Compiles a visual pipeline graph into a position-independent backend execution plan.
+ * Source object nodes emit a dedicated sourceObject reference without duplicating credentials.
  */
 export function compileExecutionPlan(graph: PipelineGraphDef) {
   const validation = validatePipelineGraph(graph);
   if (!validation.valid) {
-    return { valid: false as const, validation, steps: [] };
+    return { valid: false as const, validation, steps: [], sourceObjects: [] as CompiledSourceObject[] };
   }
 
   const nodeMap = new Map(graph.nodes.map((n) => [n.id, n]));
+  const sourceObjects: CompiledSourceObject[] = [];
+
   const steps = validation.executionOrder.map((nodeId, orderIndex) => {
     const node = nodeMap.get(nodeId)!;
+    const def = getComponentById(node.componentId);
     const dependencies = graph.edges
       .filter((e) => e.target === nodeId)
       .map((e) => ({ fromNodeId: e.source, edgeType: e.edgeType ?? 'data' }));
+    const joinSpec =
+      node.componentId === 'tr_join'
+        ? {
+            joinType: String(node.config.joinType ?? 'INNER').toUpperCase(),
+            leftInputId: node.config.leftInputId || dependencies[0]?.fromNodeId || null,
+            rightInputId: node.config.rightInputId || dependencies[1]?.fromNodeId || null,
+            conditions: Array.isArray(node.config.conditions) ? node.config.conditions : [],
+          }
+        : undefined;
+
+    let sourceObject: CompiledSourceObject | undefined;
+    if (node.category === 'sources' && def?.requiresConnection) {
+      const rawConnId = Number(node.config.connectionId);
+      const connectionId = Number.isInteger(rawConnId) && rawConnId > 0 ? rawConnId : null;
+      const rawObjType = String(node.config.objectType ?? 'table').toLowerCase();
+      const objType: 'table' | 'view' | 'stored_procedure' =
+        rawObjType === 'stored_procedure'
+          ? 'stored_procedure'
+          : rawObjType === 'view'
+            ? 'view'
+            : 'table';
+      const rawParams = Array.isArray(node.config.parameters)
+        ? (node.config.parameters as CompiledStoredProcedureParam[])
+        : Array.isArray(node.config.procedureParameters)
+          ? (node.config.procedureParameters as CompiledStoredProcedureParam[])
+          : undefined;
+      const queryTimeoutRaw = node.config.queryTimeoutSec ?? node.config.queryTimeout;
+      sourceObject = {
+        nodeId: node.id,
+        label: node.label,
+        componentId: node.componentId,
+        sourceType: def.connectionType ?? node.componentId.replace(/^src_/, ''),
+        connectionId,
+        database: String(node.config.database ?? '').trim(),
+        schema: String(node.config.schema ?? '').trim(),
+        table: String(node.config.table ?? '').trim(),
+        objectType: objType,
+        driver: node.config.driver ? String(node.config.driver) : null,
+        extractionMode: objType === 'stored_procedure' ? 'stored_procedure' : String(node.config.extractionMode ?? 'full'),
+        selectedColumns: normalizeSelectedColumns(node.config.columns),
+        ...(objType === 'stored_procedure' && rawParams ? { parameters: rawParams } : {}),
+        advancedSettings: {
+          batchSize: node.config.batchSize ?? null,
+          fetchSize: node.config.fetchSize ?? null,
+          queryTimeoutSec: queryTimeoutRaw ?? null,
+          parallelism: node.config.parallelism ?? null,
+          readOnly: node.config.readOnly !== false,
+          whereFilter: node.config.whereFilter ?? '',
+          watermarkColumn: node.config.watermarkColumn ?? '',
+          dateFrom: node.config.dateFrom ?? '',
+          dateTo: node.config.dateTo ?? '',
+          customSql: node.config.extractionMode === 'custom_sql' ? String(node.config.customSql ?? '') : '',
+        },
+      };
+      sourceObjects.push(sourceObject);
+    }
+
     return {
       orderIndex,
       nodeId: node.id,
@@ -301,8 +645,10 @@ export function compileExecutionPlan(graph: PipelineGraphDef) {
       category: node.category,
       dependencies,
       config: node.config,
+      ...(joinSpec ? { joinSpec } : {}),
+      ...(sourceObject ? { sourceObject } : {}),
     };
   });
 
-  return { valid: true as const, validation, steps };
+  return { valid: true as const, validation, steps, sourceObjects };
 }

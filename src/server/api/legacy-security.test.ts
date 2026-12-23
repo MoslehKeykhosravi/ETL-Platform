@@ -8,9 +8,14 @@ import {
   canAccessTenant,
   resolveEffectiveTenantFilter,
 } from '../middleware/tenant-scope.ts';
-import { isBlockedOutboundAddress } from '../infrastructure/connectivity.ts';
+import { isBlockedOutboundAddress, probeTcpConnection } from '../infrastructure/connectivity.ts';
 import { isAllowedConnectionHost } from '../../shared/lib/validation.ts';
-import { decryptSecret, encryptSecret } from '../infrastructure/crypto.ts';
+import {
+  SecretConfigurationError,
+  decryptSecret,
+  encryptSecret,
+  isSecretEncryptionConfigured,
+} from '../infrastructure/crypto.ts';
 import { connections } from '../../db/schema.ts';
 
 function startTestServer() {
@@ -168,9 +173,14 @@ test('legacy crypto.ts supports multi-version AES-256-GCM key rotation and fails
 
   try {
     delete process.env['SECRET_ENCRYPTION_KEY'];
-    assert.throws(() => encryptSecret('secret'), /SECRET_ENCRYPTION_KEY/);
+    assert.equal(isSecretEncryptionConfigured(), false);
+    assert.throws(
+      () => encryptSecret('secret'),
+      (err: unknown) => err instanceof SecretConfigurationError && /SECRET_ENCRYPTION_KEY/.test(err.message),
+    );
 
     process.env['SECRET_ENCRYPTION_KEY'] = keyV1;
+    assert.equal(isSecretEncryptionConfigured(), true);
     process.env['SECRET_ENCRYPTION_KEY_VERSION'] = '1';
     delete process.env['SECRET_ENCRYPTION_PREVIOUS_KEYS'];
     const envV1 = encryptSecret('legacy-secret-v1');
@@ -196,4 +206,21 @@ test('legacy crypto.ts supports multi-version AES-256-GCM key rotation and fails
     if (prevOld === undefined) delete process.env['SECRET_ENCRYPTION_PREVIOUS_KEYS'];
     else process.env['SECRET_ENCRYPTION_PREVIOUS_KEYS'] = prevOld;
   }
+});
+
+test('probeTcpConnection handles SQL Server named instances safely and blocks private instance hosts', async () => {
+  const privateInst = await probeTcpConnection('127.0.0.1\\SQLEXPRESS', 1433, 500);
+  assert.equal(privateInst.reachable, false);
+  assert.equal(privateInst.status, 'warning');
+  assert.match(privateInst.message, /Private\/loopback/);
+
+  const emptyHost = await probeTcpConnection('\\SQLEXPRESS', 1433, 500);
+  assert.equal(emptyHost.reachable, false);
+  assert.equal(emptyHost.status, 'error');
+  assert.match(emptyHost.message, /empty/i);
+
+  const unresolvedInst = await probeTcpConnection('nonexistent-sql-instance.invalid\\gradian', 1433, 500);
+  assert.equal(unresolvedInst.reachable, false);
+  assert.equal(unresolvedInst.status, 'error');
+  assert.match(unresolvedInst.message, /named instance/i);
 });

@@ -1,16 +1,25 @@
 import type { Request, Response, NextFunction } from 'express';
-import type { DecodedIdToken } from 'firebase-admin/auth';
-import { adminAuth } from '../lib/firebase-admin.ts';
+import { verifySessionToken, type SessionAuthProvider } from '../server/auth/session.ts';
 
-export interface AuthRequest extends Request {
-  user?: DecodedIdToken;
+export interface AuthenticatedPrincipal {
+  uid: string;
+  username: string;
+  email: string;
+  name: string;
+  authProvider: SessionAuthProvider;
+  jti: string;
+  exp: number;
 }
 
-export const requireAuth = async (
+export interface AuthRequest extends Request {
+  user?: AuthenticatedPrincipal;
+}
+
+export const requireAuth = (
   req: AuthRequest,
   res: Response,
   next: NextFunction,
-): Promise<void> => {
+): void => {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
     res.status(401).json({ error: 'Unauthorized: Missing bearer token' });
@@ -23,11 +32,20 @@ export const requireAuth = async (
     return;
   }
 
-  try {
-    req.user = await adminAuth.verifyIdToken(token);
-    next();
-  } catch (error) {
-    console.error('Error verifying Firebase ID token:', error instanceof Error ? error.message : 'unknown');
-    res.status(401).json({ error: 'Unauthorized: Invalid or expired token' });
+  const payload = verifySessionToken(token);
+  if (!payload) {
+    res.status(401).json({ error: 'Unauthorized: Invalid or expired session token' });
+    return;
   }
+
+  req.user = {
+    uid: payload.uid,
+    username: payload.username,
+    email: payload.email,
+    name: payload.name,
+    authProvider: payload.authProvider,
+    jti: payload.jti,
+    exp: payload.exp,
+  };
+  next();
 };

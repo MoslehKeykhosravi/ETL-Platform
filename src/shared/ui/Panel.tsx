@@ -11,18 +11,18 @@ interface PanelProps {
 export function Panel({ title, subtitle, action, children, className = '' }: PanelProps) {
   return (
     <section
-      className={`bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl ${className}`}
+      className={`bg-surface border border-line/85 rounded-[var(--gradian-radius-card)] soft-surface-card overflow-hidden ${className}`}
     >
       {(title || action) && (
-        <div className="flex items-start justify-between gap-4 px-5 py-4 border-b border-slate-200/80 dark:border-slate-800">
+        <div className="flex items-center justify-between gap-4 px-5 py-3.5 border-b border-line-subtle">
           <div className="min-w-0">
             {title && (
-              <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
+              <h2 className="text-[length:var(--gradian-fs-card-title)] font-semibold tracking-tight text-ink truncate">
                 {title}
               </h2>
             )}
             {subtitle && (
-              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">{subtitle}</p>
+              <p className="text-[length:var(--gradian-fs-meta)] text-ink-muted mt-0.5 truncate">{subtitle}</p>
             )}
           </div>
           {action && <div className="shrink-0">{action}</div>}
@@ -41,17 +41,16 @@ interface PanelHeaderProps {
 
 export function PanelHeader({ title, subtitle, action }: PanelHeaderProps) {
   return (
-    <div className="flex items-start justify-between gap-4 px-5 py-4 border-b border-slate-200/80 dark:border-slate-800">
+    <div className="flex items-center justify-between gap-4 px-5 py-3.5 border-b border-line-subtle">
       <div className="min-w-0">
-        <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
+        <h2 className="text-[length:var(--gradian-fs-card-title)] font-semibold tracking-tight text-ink truncate">
           {title}
         </h2>
         {subtitle && (
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">{subtitle}</p>
+          <p className="text-[length:var(--gradian-fs-meta)] text-ink-muted mt-0.5 truncate">{subtitle}</p>
         )}
       </div>
       {action && <div className="shrink-0">{action}</div>}
     </div>
   );
 }
-

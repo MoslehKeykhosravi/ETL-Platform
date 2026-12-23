@@ -1,16 +1,34 @@
-import { useEffect, useState } from 'react';
-import { CalendarRange, ShieldAlert, TerminalSquare } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { Activity, CalendarRange, RefreshCw, ShieldAlert, TerminalSquare } from 'lucide-react';
 import { apiRequest } from '../../shared/api/client';
 import { DEMO_EXECUTIONS, DEMO_PIPELINES } from '../../shared/api/demo-seed';
 import { DEMO_NODE_EXECUTIONS } from '../../shared/api/demo-seed-enterprise';
 import { useApp } from '../../shared/lib/app-context';
 import { formatDateTime, formatDuration, formatNumber } from '../../shared/lib/format';
+import { useEntityTags } from '../../shared/lib/use-entity-tags';
 import type { NodeExecutionDTO } from '../../shared/types/enterprise';
 import type { ExecutionDTO, PipelineDTO } from '../../shared/types/platform';
 import { Button } from '../../shared/ui/Button';
+import {
+  SegmentedTabs,
+  Table,
+  TableBody,
+  TableCell,
+  TableContainer,
+  TableHead,
+  TableHeaderCell,
+  TableIdCell,
+  TablePagination,
+  TableRow,
+  TableToolbar,
+  type SortDirection,
+} from '../../shared/ui/DataTable';
 import { Drawer } from '../../shared/ui/Dialog';
-import { Panel } from '../../shared/ui/Panel';
+import { EmptyState } from '../../shared/ui/FormPrimitives';
+import { SectionHero } from '../../shared/ui/SectionHero';
+import { SelectDropdown } from '../../shared/ui/SelectDropdown';
 import { StatusLabel } from '../../shared/ui/StatusLabel';
+import { TagFilterBar, TagList, TagPicker } from '../../shared/ui/TagManager';
 import { BackfillModal } from '../pipelines/BackfillModal';
 import { CdcStreamsSection } from './CdcStreamsSection';
 import { CheckpointsSection } from './CheckpointsSection';
@@ -22,6 +40,11 @@ export function ExecutionsPage() {
   const [executions, setExecutions] = useState<ExecutionDTO[]>([]);
   const [pipelines, setPipelines] = useState<PipelineDTO[]>([]);
   const [statusFilter, setStatusFilter] = useState('all');
+  const [localSearch, setLocalSearch] = useState('');
+  const [sortKey, setSortKey] = useState<'id' | 'code' | 'rowsLoaded' | 'durationMs'>('id');
+  const [sortDir, setSortDir] = useState<SortDirection>('desc');
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(10);
   const [selected, setSelected] = useState<ExecutionDTO | null>(null);
   const [backfillOpen, setBackfillOpen] = useState(false);
 
@@ -49,74 +72,76 @@ export function ExecutionsPage() {
     load();
   }, [isLiveMode]);
 
-  const filtered = executions.filter((e) => {
-    if (statusFilter !== 'all' && e.status !== statusFilter) return false;
-    const q = globalSearch.trim().toLowerCase();
-    if (!q) return true;
-    return (
-      e.executionCode.toLowerCase().includes(q) ||
-      (e.pipelineCode ?? '').toLowerCase().includes(q) ||
-      (e.pipelineName ?? '').toLowerCase().includes(q)
-    );
-  });
+  const executionIds = useMemo(() => executions.map((e) => e.id), [executions]);
+  const {
+    availableTags,
+    selectedTagId,
+    setSelectedTagId,
+    getTagsFor,
+    matchesTagFilter,
+    createTag,
+    assignTag,
+    unassignTag,
+  } = useEntityTags('execution', executionIds);
+
+  const toggleSort = (key: 'id' | 'code' | 'rowsLoaded' | 'durationMs') => {
+    if (sortKey !== key) {
+      setSortKey(key);
+      setSortDir('desc');
+    } else {
+      setSortDir((prev) => (prev === 'asc' ? 'desc' : 'asc'));
+    }
+  };
+
+  const q = (localSearch || globalSearch).trim().toLowerCase();
+  const filtered = executions
+    .filter((e) => {
+      if (statusFilter !== 'all' && e.status !== statusFilter) return false;
+      if (!matchesTagFilter(e.id)) return false;
+      if (!q) return true;
+      return (
+        String(e.id).includes(q) ||
+        e.executionCode.toLowerCase().includes(q) ||
+        (e.pipelineCode ?? '').toLowerCase().includes(q) ||
+        (e.pipelineName ?? '').toLowerCase().includes(q)
+      );
+    })
+    .sort((a, b) => {
+      const dir = sortDir === 'desc' ? -1 : 1;
+      if (sortKey === 'id') return (a.id - b.id) * dir;
+      if (sortKey === 'rowsLoaded') return (a.rowsLoaded - b.rowsLoaded) * dir;
+      if (sortKey === 'durationMs') return ((a.durationMs ?? 0) - (b.durationMs ?? 0)) * dir;
+      return a.executionCode.localeCompare(b.executionCode) * dir;
+    });
+  const paged = filtered.slice((page - 1) * pageSize, page * pageSize);
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <h1 className="text-xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">
-            {t.nav.executions}
-          </h1>
-          <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
-            Persisted execution instances, checkpoints, row reconciliation, and CDC log readers.
-          </p>
-        </div>
-        <Button variant="primary" onClick={() => setBackfillOpen(true)}>
-          <CalendarRange className="w-4 h-4" />
-          Historical Backfill
-        </Button>
-      </div>
+    <div className="space-y-5">
+      <SectionHero
+        eyebrow={locale === 'fa' ? 'عملیات اجرا' : 'OPERATIONS'}
+        title={t.nav.executions}
+        description="Persisted execution instances, checkpoints, row reconciliation, and CDC log readers."
+        countLabel={`${formatNumber(executions.length, locale)} runs`}
+        icon={Activity}
+        actions={
+          <Button size="sm" variant="primary" onClick={() => setBackfillOpen(true)}>
+            <CalendarRange className="w-3.5 h-3.5" />
+            Historical Backfill
+          </Button>
+        }
+      />
 
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg w-fit">
-          {[
-            { id: 'runs', label: 'Execution Runs' },
+        <SegmentedTabs
+          ariaLabel="Execution views"
+          value={activeTab}
+          onChange={(tab) => setActiveTab(tab)}
+          options={[
+            { id: 'runs', label: 'Execution Runs', count: executions.length },
             { id: 'checkpoints', label: 'Checkpoints & Recovery' },
             { id: 'cdc', label: 'CDC Log Readers' },
-          ].map((tab) => (
-            <button
-              key={tab.id}
-              type="button"
-              onClick={() => setActiveTab(tab.id as 'runs' | 'checkpoints' | 'cdc')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md cursor-pointer whitespace-nowrap ${
-                activeTab === tab.id
-                  ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
-                  : 'text-slate-600 dark:text-slate-400'
-              }`}
-            >
-              {tab.label}
-            </button>
-          ))}
-        </div>
-
-        {activeTab === 'runs' && (
-          <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg w-fit">
-            {['all', 'queued', 'running', 'succeeded', 'partially_succeeded', 'failed'].map((s) => (
-              <button
-                key={s}
-                type="button"
-                onClick={() => setStatusFilter(s)}
-                className={`px-3 py-1.5 text-xs font-medium rounded-md cursor-pointer capitalize ${
-                  statusFilter === s
-                    ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
-                    : 'text-slate-600 dark:text-slate-400'
-                }`}
-              >
-                {s}
-              </button>
-            ))}
-          </div>
-        )}
+          ]}
+        />
       </div>
 
       {activeTab === 'checkpoints' ? (
@@ -124,76 +149,185 @@ export function ExecutionsPage() {
       ) : activeTab === 'cdc' ? (
         <CdcStreamsSection pipelines={pipelines} />
       ) : (
-        <>
-          <Panel>
-        <div className="overflow-x-auto">
-          <table className="w-full text-sm">
-            <thead>
-              <tr className="border-b border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
-                <th className="text-start font-medium px-5 py-3">Execution</th>
-                <th className="text-start font-medium px-3 py-3">Pipeline / Stage</th>
-                <th className="text-start font-medium px-3 py-3">Trigger</th>
-                <th className="text-start font-medium px-3 py-3">Status</th>
-                <th className="text-end font-medium px-3 py-3">Extracted</th>
-                <th className="text-end font-medium px-3 py-3">Loaded</th>
-                <th className="text-end font-medium px-5 py-3">Duration</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
-              {filtered.length === 0 ? (
-                <tr>
-                  <td colSpan={7} className="px-5 py-10 text-center text-xs text-slate-500">
-                    {t.common.noResults}
-                  </td>
-                </tr>
-              ) : (
-                filtered.map((exe) => (
-                  <tr
-                    key={exe.id}
-                    onClick={() => {
-                      setSelected(exe);
-                      if (!isLiveMode) {
-                        setNodeExecs(DEMO_NODE_EXECUTIONS);
-                      } else {
-                        apiRequest<{ nodes: NodeExecutionDTO[] }>(`/executions/${exe.id}/nodes`)
-                          .then((res) => setNodeExecs(res.nodes))
-                          .catch(() => setNodeExecs([]));
-                      }
-                    }}
-                    className="hover:bg-slate-50 dark:hover:bg-slate-800/40 cursor-pointer"
-                  >
-                    <td className="px-5 py-3.5 font-mono text-xs text-slate-900 dark:text-slate-100 whitespace-nowrap">
-                      {exe.executionCode}
-                    </td>
-                    <td className="px-3 py-3.5">
-                      <p className="text-xs font-medium text-slate-900 dark:text-slate-100">
-                        {exe.pipelineName ?? exe.pipelineCode}
-                      </p>
-                      <p className="text-[11px] text-slate-500 font-mono">{exe.currentStage}</p>
-                    </td>
-                    <td className="px-3 py-3.5 text-xs text-slate-600 dark:text-slate-400">
-                      {exe.triggerType} · {exe.workerId ?? 'unassigned'}
-                    </td>
-                    <td className="px-3 py-3.5">
-                      <StatusLabel status={exe.status} />
-                    </td>
-                    <td className="px-3 py-3.5 text-end font-mono text-xs tabular-nums text-slate-700 dark:text-slate-300">
-                      {formatNumber(exe.rowsExtracted, locale)}
-                    </td>
-                    <td className="px-3 py-3.5 text-end font-mono text-xs tabular-nums text-slate-700 dark:text-slate-300">
-                      {formatNumber(exe.rowsLoaded, locale)}
-                    </td>
-                    <td className="px-5 py-3.5 text-end font-mono text-xs tabular-nums text-slate-500">
-                      {formatDuration(exe.durationMs)}
-                    </td>
+        <div className="space-y-4 min-w-0 max-w-full">
+          <TableContainer
+            toolbar={
+              <div className="flex flex-col gap-3">
+                <TableToolbar
+                  className="!border-0 !rounded-none !shadow-none !bg-transparent !p-0"
+                  searchValue={localSearch}
+                  onSearchChange={(val) => {
+                    setLocalSearch(val);
+                    setPage(1);
+                  }}
+                  searchPlaceholder="Search executions by ID, code, or pipeline..."
+                  filters={
+                    <SelectDropdown
+                      size="sm"
+                      ariaLabel="Filter executions by status"
+                      value={statusFilter}
+                      onChange={(val) => {
+                        setStatusFilter(val);
+                        setPage(1);
+                      }}
+                      options={[
+                        { value: 'all', label: 'All Statuses' },
+                        { value: 'queued', label: 'Queued' },
+                        { value: 'running', label: 'Running' },
+                        { value: 'succeeded', label: 'Succeeded' },
+                        { value: 'partially_succeeded', label: 'Partially succeeded' },
+                        { value: 'failed', label: 'Failed' },
+                      ]}
+                      className="min-w-[170px]"
+                    />
+                  }
+                  actions={
+                    <>
+                      <Button size="sm" variant="secondary" onClick={load}>
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        Refresh
+                      </Button>
+                      <Button size="sm" variant="primary" onClick={() => setBackfillOpen(true)}>
+                        <CalendarRange className="w-3.5 h-3.5" />
+                        Backfill
+                      </Button>
+                    </>
+                  }
+                />
+                <TagFilterBar
+                  tags={availableTags}
+                  selectedTagId={selectedTagId}
+                  onSelect={(id) => {
+                    setSelectedTagId(id);
+                    setPage(1);
+                  }}
+                />
+              </div>
+            }
+            footer={
+              filtered.length > 0 ? (
+                <TablePagination
+                  page={page}
+                  pageSize={pageSize}
+                  totalItems={filtered.length}
+                  onPageChange={setPage}
+                  onPageSizeChange={(n) => {
+                    setPageSize(n);
+                    setPage(1);
+                  }}
+                />
+              ) : undefined
+            }
+          >
+            {filtered.length === 0 ? (
+              <EmptyState
+                title={t.common.noResults}
+                description="Execution records will appear here once pipelines are triggered or backfilled."
+                icon={Activity}
+              />
+            ) : (
+              <Table>
+                <TableHead>
+                  <tr>
+                    <TableHeaderCell sortDir={sortKey === 'id' ? sortDir : null} onSort={() => toggleSort('id')} className="w-[76px]">
+                      ID
+                    </TableHeaderCell>
+                    <TableHeaderCell sortDir={sortKey === 'code' ? sortDir : null} onSort={() => toggleSort('code')}>
+                      Execution
+                    </TableHeaderCell>
+                    <TableHeaderCell>Pipeline / Stage</TableHeaderCell>
+                    <TableHeaderCell>Trigger</TableHeaderCell>
+                    <TableHeaderCell>Tags</TableHeaderCell>
+                    <TableHeaderCell>Status</TableHeaderCell>
+                    <TableHeaderCell align="end">Extracted</TableHeaderCell>
+                    <TableHeaderCell
+                      align="end"
+                      sortDir={sortKey === 'rowsLoaded' ? sortDir : null}
+                      onSort={() => toggleSort('rowsLoaded')}
+                    >
+                      Loaded
+                    </TableHeaderCell>
+                    <TableHeaderCell
+                      align="end"
+                      sortDir={sortKey === 'durationMs' ? sortDir : null}
+                      onSort={() => toggleSort('durationMs')}
+                    >
+                      Duration
+                    </TableHeaderCell>
                   </tr>
-                ))
-              )}
-            </tbody>
-          </table>
+                </TableHead>
+                <TableBody>
+                  {paged.map((exe) => {
+                    const rowTags = getTagsFor(exe.id);
+                    return (
+                      <TableRow
+                        key={exe.id}
+                        interactive
+                        selected={selected?.id === exe.id}
+                        onClick={() => {
+                          setSelected(exe);
+                          if (!isLiveMode) {
+                            setNodeExecs(DEMO_NODE_EXECUTIONS);
+                          } else {
+                            apiRequest<{ nodes: NodeExecutionDTO[] }>(`/executions/${exe.id}/nodes`)
+                              .then((res) => setNodeExecs(res.nodes))
+                              .catch(() => setNodeExecs([]));
+                          }
+                        }}
+                      >
+                        <TableIdCell id={exe.id} />
+                        <TableCell mono className="text-ink whitespace-nowrap max-w-[180px] truncate">
+                          <span title={exe.executionCode}>{exe.executionCode}</span>
+                        </TableCell>
+                        <TableCell className="max-w-[240px]">
+                          <p className="text-xs font-medium text-ink truncate" title={exe.pipelineName ?? exe.pipelineCode ?? ''}>
+                            {exe.pipelineName ?? exe.pipelineCode}
+                          </p>
+                          <p className="text-[11px] text-ink-muted font-mono mt-0.5 truncate">{exe.currentStage}</p>
+                        </TableCell>
+                        <TableCell className="text-xs text-ink-muted whitespace-nowrap">
+                          {exe.triggerType} · {exe.workerId ?? 'unassigned'}
+                        </TableCell>
+                        <TableCell className="min-w-[130px]">
+                          <div className="flex items-center gap-1 flex-wrap" onClick={(e) => e.stopPropagation()}>
+                            <TagList
+                              tags={rowTags}
+                              maxVisible={2}
+                              emptyLabel=""
+                              onRemove={(tag) => void unassignTag(tag.id, 'execution', exe.id)}
+                            />
+                            <TagPicker
+                              entityType="execution"
+                              entityId={exe.id}
+                              availableTags={availableTags}
+                              assignedTags={rowTags}
+                              onAssign={assignTag}
+                              onUnassign={unassignTag}
+                              onCreateTag={createTag}
+                              align="start"
+                            />
+                          </div>
+                        </TableCell>
+                        <TableCell className="whitespace-nowrap">
+                          <StatusLabel status={exe.status} />
+                        </TableCell>
+                        <TableCell align="end" mono className="whitespace-nowrap">
+                          {formatNumber(exe.rowsExtracted, locale)}
+                        </TableCell>
+                        <TableCell align="end" mono className="whitespace-nowrap">
+                          {formatNumber(exe.rowsLoaded, locale)}
+                        </TableCell>
+                        <TableCell align="end" mono className="text-ink-muted whitespace-nowrap">
+                          {formatDuration(exe.durationMs)}
+                        </TableCell>
+                      </TableRow>
+                    );
+                  })}
+                </TableBody>
+              </Table>
+            )}
+          </TableContainer>
         </div>
-      </Panel>
-        </>
       )}
 
       <Drawer

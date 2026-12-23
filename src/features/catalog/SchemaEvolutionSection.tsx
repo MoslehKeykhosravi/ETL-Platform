@@ -6,6 +6,18 @@ import { useApp } from '../../shared/lib/app-context';
 import { formatDateTime } from '../../shared/lib/format';
 import type { SchemaEvolutionDTO } from '../../shared/types/phase11';
 import { Button } from '../../shared/ui/Button';
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableContainer,
+  TableHead,
+  TableHeaderCell,
+  TableIdCell,
+  TableRow,
+  TableToolbar,
+} from '../../shared/ui/DataTable';
+import { EmptyState } from '../../shared/ui/FormPrimitives';
 import { Panel, PanelHeader } from '../../shared/ui/Panel';
 import { StatusLabel } from '../../shared/ui/StatusLabel';
 
@@ -19,10 +31,14 @@ const CLASS_STYLES: Record<string, string> = {
 
 export function SchemaEvolutionSection() {
   const { isLiveMode, locale, notify } = useApp();
-  const [records, setRecords] = useState<SchemaEvolutionDTO[]>(DEMO_SCHEMA_EVOLUTION);
-  const [selectedId, setSelectedId] = useState<number>(DEMO_SCHEMA_EVOLUTION[0]?.id ?? 1);
-  const [mappingDraft, setMappingDraft] = useState<Record<string, string>>(
-    DEMO_SCHEMA_EVOLUTION[0]?.mappings ?? {},
+  const [records, setRecords] = useState<SchemaEvolutionDTO[]>(() =>
+    isLiveMode ? [] : DEMO_SCHEMA_EVOLUTION,
+  );
+  const [selectedId, setSelectedId] = useState<number>(() =>
+    isLiveMode ? 0 : (DEMO_SCHEMA_EVOLUTION[0]?.id ?? 1),
+  );
+  const [mappingDraft, setMappingDraft] = useState<Record<string, string>>(() =>
+    isLiveMode ? {} : (DEMO_SCHEMA_EVOLUTION[0]?.mappings ?? {}),
   );
   const [busy, setBusy] = useState(false);
 
@@ -104,66 +120,70 @@ export function SchemaEvolutionSection() {
       </div>
 
       <div className="grid grid-cols-1 xl:grid-cols-3 gap-6">
-        <Panel className="xl:col-span-2">
-          <PanelHeader
-            title="Schema Evolution History"
-            subtitle="Versioned diffs across source, intermediate, transform, and destination layers."
-            action={<GitCompare className="w-4 h-4 text-slate-400" />}
-          />
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead>
-                <tr className="border-b border-slate-200 dark:border-slate-800 text-[11px] text-slate-500">
-                  <th className="text-start font-medium px-3.5 py-2.5">Dataset / Version</th>
-                  <th className="text-start font-medium px-2 py-2.5">Layer</th>
-                  <th className="text-start font-medium px-2 py-2.5">Class</th>
-                  <th className="text-start font-medium px-2 py-2.5">Status</th>
-                  <th className="text-end font-medium px-3.5 py-2.5 whitespace-nowrap">Detected</th>
+        <TableContainer
+          className="xl:col-span-2"
+          toolbar={
+            <TableToolbar
+              className="!border-0 !rounded-none !shadow-none !bg-transparent !p-0"
+              title="Schema Evolution History"
+              subtitle="Versioned diffs across source, intermediate, transform, and destination layers."
+              actions={<GitCompare className="w-4 h-4 text-ink-subtle" />}
+            />
+          }
+        >
+          {records.length === 0 ? (
+            <EmptyState
+              title="No schema evolution proposals"
+              description="Schema evolution diffs appear here when source structures change."
+              icon={GitCompare}
+            />
+          ) : (
+            <Table>
+              <TableHead>
+                <tr>
+                  <TableHeaderCell className="w-[76px]">ID</TableHeaderCell>
+                  <TableHeaderCell>Dataset / Version</TableHeaderCell>
+                  <TableHeaderCell>Layer</TableHeaderCell>
+                  <TableHeaderCell>Class</TableHeaderCell>
+                  <TableHeaderCell>Status</TableHeaderCell>
+                  <TableHeaderCell align="end">Detected</TableHeaderCell>
                 </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
-                {records.length === 0 ? (
-                  <tr>
-                    <td colSpan={5} className="px-4 py-10 text-center text-xs text-slate-500">
-                      No schema evolution proposals recorded yet.
-                    </td>
-                  </tr>
-                ) : (
-                  records.map((r) => (
-                    <tr
-                      key={r.id}
-                      onClick={() => handleSelect(r)}
-                      className={`cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/40 ${
-                        selected?.id === r.id ? 'bg-violet-50/40 dark:bg-violet-950/20' : ''
-                      }`}
-                    >
-                      <td className="px-3.5 py-2.5 min-w-0">
-                        <p className="font-mono text-xs font-medium text-slate-900 dark:text-slate-100 break-all">
-                          {r.datasetName}
-                        </p>
-                        <p className="text-[11px] text-slate-500">
-                          v{r.schemaVersion} · {r.diffSummary.length} change{r.diffSummary.length === 1 ? '' : 's'}
-                        </p>
-                      </td>
-                      <td className="px-2 py-2.5 text-[11px] capitalize text-slate-600 dark:text-slate-400 whitespace-nowrap">
-                        {r.layer}
-                      </td>
-                      <td className={`px-2 py-2.5 text-[11px] font-medium capitalize leading-snug ${CLASS_STYLES[r.classification] ?? ''}`}>
-                        {r.classification.replace(/_/g, ' ')}
-                      </td>
-                      <td className="px-2 py-2.5 whitespace-nowrap">
-                        <StatusLabel status={r.status} />
-                      </td>
-                      <td className="px-3.5 py-2.5 text-end font-mono text-[11px] text-slate-500 whitespace-nowrap">
-                        {formatDateTime(r.createdAt, locale)}
-                      </td>
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
-        </Panel>
+              </TableHead>
+              <TableBody>
+                {records.map((r) => (
+                  <TableRow
+                    key={r.id}
+                    interactive
+                    selected={selected?.id === r.id}
+                    onClick={() => handleSelect(r)}
+                  >
+                    <TableIdCell id={r.id} />
+                    <TableCell className="max-w-[240px]">
+                      <p className="font-mono text-xs font-medium text-ink truncate" title={r.datasetName}>
+                        {r.datasetName}
+                      </p>
+                      <p className="text-[11px] text-ink-muted">
+                        v{r.schemaVersion} · {r.diffSummary.length} change{r.diffSummary.length === 1 ? '' : 's'}
+                      </p>
+                    </TableCell>
+                    <TableCell className="text-xs capitalize text-ink-secondary whitespace-nowrap">
+                      {r.layer}
+                    </TableCell>
+                    <TableCell className={`text-xs font-medium capitalize whitespace-nowrap ${CLASS_STYLES[r.classification] ?? ''}`}>
+                      {r.classification.replace(/_/g, ' ')}
+                    </TableCell>
+                    <TableCell className="whitespace-nowrap">
+                      <StatusLabel status={r.status} />
+                    </TableCell>
+                    <TableCell align="end" mono className="text-ink-muted whitespace-nowrap">
+                      {formatDateTime(r.createdAt, locale)}
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          )}
+        </TableContainer>
 
         <Panel>
           <PanelHeader

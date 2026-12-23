@@ -17,6 +17,7 @@ export interface Translations {
   };
   nav: {
     dashboard: string;
+    meridian_ai: string;
     tenants: string;
     connections: string;
     catalog: string;
@@ -37,6 +38,21 @@ export interface Translations {
     infrastructure: string;
     runtime: string;
     settings: string;
+    profile: string;
+  };
+  userMenu: {
+    myProfile: string;
+    myProfileHint: string;
+    accountSettings: string;
+    accountSettingsHint: string;
+    language: string;
+    theme: string;
+    lightMode: string;
+    darkMode: string;
+    signOut: string;
+    signOutHint: string;
+    tenant: string;
+    allTenants: string;
   };
   common: {
     create: string;
@@ -87,7 +103,7 @@ export interface Translations {
 }
 
 const en: Translations = {
-  brand: 'Meridian DataOps',
+  brand: 'Meridian',
   previewBanner: 'Sample preview data. Sign in with Google to manage live PostgreSQL records.',
   signIn: 'Sign in with Google',
   signOut: 'Sign out',
@@ -103,11 +119,12 @@ const en: Translations = {
   },
   nav: {
     dashboard: 'Dashboard',
+    meridian_ai: 'Meridian AI',
     tenants: 'Tenants',
     connections: 'Connections',
     catalog: 'Data Sources & Catalog',
     pipelines: 'Pipelines',
-    designer: 'Pipeline Designer',
+    designer: 'Pipelines',
     transformations: 'Transformations',
     schedules: 'Schedules',
     executions: 'Executions',
@@ -118,11 +135,26 @@ const en: Translations = {
     lineage: 'Data Lineage',
     contracts: 'Data Contracts',
     versions: 'Version Control',
-    iam: 'Users & Roles',
+    iam: 'Users',
     security: 'Security & Audit',
     infrastructure: 'Infrastructure',
     runtime: 'Runtime & Components',
     settings: 'Settings',
+    profile: 'My Profile',
+  },
+  userMenu: {
+    myProfile: 'My Profile',
+    myProfileHint: 'View your account details',
+    accountSettings: 'Account Settings',
+    accountSettingsHint: 'Workspace defaults & policies',
+    language: 'Language',
+    theme: 'Theme',
+    lightMode: 'Light',
+    darkMode: 'Dark',
+    signOut: 'Sign Out',
+    signOutHint: 'Sign out of your account',
+    tenant: 'Tenant',
+    allTenants: 'All Tenants',
   },
   common: {
     create: 'Create',
@@ -173,7 +205,7 @@ const en: Translations = {
 };
 
 const fa: Translations = {
-  brand: 'مریدین دیتاآپس',
+  brand: 'مریدین',
   previewBanner: 'داده‌های نمونه نمایشی. برای مدیریت رکوردهای واقعی PostgreSQL با گوگل وارد شوید.',
   signIn: 'ورود با گوگل',
   signOut: 'خروج',
@@ -189,11 +221,12 @@ const fa: Translations = {
   },
   nav: {
     dashboard: 'داشبورد',
+    meridian_ai: 'هوش مصنوعی مریدین',
     tenants: 'مستاجران',
     connections: 'اتصالات',
     catalog: 'منابع و کاتالوگ داده',
     pipelines: 'پایپ‌لاین‌ها',
-    designer: 'طراح بصری پایپ‌لاین',
+    designer: 'پایپ‌لاین‌ها',
     transformations: 'تبدیل‌های داده',
     schedules: 'زمان‌بندی‌ها',
     executions: 'اجراها',
@@ -204,11 +237,26 @@ const fa: Translations = {
     lineage: 'نسب داده',
     contracts: 'قراردادهای داده',
     versions: 'کنترل نسخه',
-    iam: 'کاربران و نقش‌ها',
+    iam: 'کاربران',
     security: 'امنیت و ممیزی',
     infrastructure: 'زیرساخت',
     runtime: 'موتورها و کامپوننت‌ها',
     settings: 'تنظیمات',
+    profile: 'پروفایل من',
+  },
+  userMenu: {
+    myProfile: 'پروفایل من',
+    myProfileHint: 'مشاهده اطلاعات حساب کاربری',
+    accountSettings: 'تنظیمات حساب',
+    accountSettingsHint: 'پیش‌فرض‌ها و سیاست‌های سیستم',
+    language: 'زبان',
+    theme: 'پوسته',
+    lightMode: 'روشن',
+    darkMode: 'تاریک',
+    signOut: 'خروج',
+    signOutHint: 'خروج از حساب کاربری',
+    tenant: 'مستاجر',
+    allTenants: 'همه مستاجران',
   },
   common: {
     create: 'ایجاد',

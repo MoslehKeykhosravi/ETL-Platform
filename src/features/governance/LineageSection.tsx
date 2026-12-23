@@ -10,6 +10,17 @@ import {
 } from '../../shared/lib/phase5-governance';
 import { Button } from '../../shared/ui/Button';
 import { Field, inputClass } from '../../shared/ui/FormPrimitives';
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableContainer,
+  TableHead,
+  TableHeaderCell,
+  TableIdCell,
+  TableRow,
+  TableToolbar,
+} from '../../shared/ui/DataTable';
 import { Panel } from '../../shared/ui/Panel';
 import { StatusLabel } from '../../shared/ui/StatusLabel';
 import { DEMO_LINEAGE_RECORDS } from '../../shared/api/demo-seed-phase11';
@@ -25,14 +36,20 @@ INNER JOIN ERP_PROD.dbo.FactBatchSales s ON e.EmployeeID = s.EmployeeID`;
 
 export function LineageSection() {
   const { isLiveMode, notify, t } = useApp();
-  const [edges, setEdges] = useState<ColumnLineageEdge[]>(DEMO_COLUMN_LINEAGE);
-  const [selectedEdge, setSelectedEdge] = useState<ColumnLineageEdge | null>(DEMO_COLUMN_LINEAGE[1] ?? null);
+  const [edges, setEdges] = useState<ColumnLineageEdge[]>(() =>
+    isLiveMode ? [] : DEMO_COLUMN_LINEAGE,
+  );
+  const [selectedEdge, setSelectedEdge] = useState<ColumnLineageEdge | null>(() =>
+    isLiveMode ? null : (DEMO_COLUMN_LINEAGE[1] ?? null),
+  );
   const [sqlInput, setSqlInput] = useState(SAMPLE_SQL);
   const [targetTable, setTargetTable] = useState('analytics_dw.fact_sales_enriched');
   const [parsedEdges, setParsedEdges] = useState<ColumnLineageEdge[]>([]);
   const [parseError, setParseError] = useState<string | null>(null);
   const [parsing, setParsing] = useState(false);
-  const [lineageRecords, setLineageRecords] = useState<LineageRecordDTO[]>(DEMO_LINEAGE_RECORDS);
+  const [lineageRecords, setLineageRecords] = useState<LineageRecordDTO[]>(() =>
+    isLiveMode ? [] : DEMO_LINEAGE_RECORDS,
+  );
   const [reverseFilter, setReverseFilter] = useState('');
 
   const loadGraph = useCallback(async () => {
@@ -189,58 +206,65 @@ export function LineageSection() {
       </Panel>
 
       <div className="grid grid-cols-1 xl:grid-cols-3 gap-6">
-        <Panel title="Column-Level Lineage Edges" className="xl:col-span-2">
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead>
-                <tr className="border-b border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
-                  <th className="text-start font-medium px-5 py-3">Source Column</th>
-                  <th className="text-start font-medium px-3 py-3">Transform</th>
-                  <th className="text-start font-medium px-5 py-3">Target Column &amp; Expression</th>
+        <TableContainer
+          className="xl:col-span-2"
+          toolbar={
+            <TableToolbar
+              className="!border-0 !rounded-none !shadow-none !bg-transparent !p-0"
+              title="Column-Level Lineage Edges"
+            />
+          }
+        >
+          <Table>
+            <TableHead>
+              <tr>
+                <TableHeaderCell className="w-[88px]">ID</TableHeaderCell>
+                <TableHeaderCell>Source Column</TableHeaderCell>
+                <TableHeaderCell>Transform</TableHeaderCell>
+                <TableHeaderCell>Target Column &amp; Expression</TableHeaderCell>
+              </tr>
+            </TableHead>
+            <TableBody>
+              {edges.length === 0 ? (
+                <tr>
+                  <td colSpan={4} className="px-5 py-10 text-center text-xs text-ink-muted">
+                    No column lineage edges derived yet. Register metadata assets or parse a SQL SELECT below.
+                  </td>
                 </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {edges.length === 0 ? (
-                  <tr>
-                    <td colSpan={3} className="px-5 py-10 text-center text-xs text-slate-500">
-                      No column lineage edges derived yet. Register metadata assets or parse a SQL SELECT below.
-                    </td>
-                  </tr>
-                ) : (
-                  edges.map((edge) => {
-                    const active = selectedEdge?.id === edge.id;
-                    return (
-                      <tr
-                        key={edge.id}
-                        onClick={() => setSelectedEdge(edge)}
-                        className={`cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/40 ${
-                          active ? 'bg-violet-50/50 dark:bg-violet-950/25' : ''
-                        }`}
-                      >
-                        <td className="px-5 py-3 font-mono text-xs text-slate-900 dark:text-slate-100">
-                          <div>{edge.sourceColumn}</div>
-                          <div className="text-[11px] text-slate-500 break-words">{edge.sourceTable}</div>
-                        </td>
-                        <td className="px-3 py-3 text-xs capitalize text-violet-700 dark:text-violet-400 font-medium whitespace-nowrap align-top">
-                          {edge.transformType.replace(/_/g, ' ')}
-                        </td>
-                        <td className="px-5 py-3 font-mono text-xs text-slate-900 dark:text-slate-100">
-                          <div>{edge.targetColumn}</div>
-                          <div className="text-[11px] text-slate-500 break-words">{edge.targetTable}</div>
-                          {edge.expression !== edge.targetColumn && (
-                            <div className="text-[11px] text-slate-400 dark:text-slate-500 mt-0.5 break-words">
-                              expr: {edge.expression}
-                            </div>
-                          )}
-                        </td>
-                      </tr>
-                    );
-                  })
-                )}
-              </tbody>
-            </table>
-          </div>
-        </Panel>
+              ) : (
+                edges.map((edge) => {
+                  const active = selectedEdge?.id === edge.id;
+                  return (
+                    <TableRow
+                      key={edge.id}
+                      interactive
+                      selected={active}
+                      onClick={() => setSelectedEdge(edge)}
+                    >
+                      <TableIdCell id={edge.id} prefix="" className="max-w-[100px] truncate" />
+                      <TableCell mono className="text-xs text-ink">
+                        <div className="truncate max-w-[200px]" title={edge.sourceColumn}>{edge.sourceColumn}</div>
+                        <div className="text-[11px] text-ink-muted break-words">{edge.sourceTable}</div>
+                      </TableCell>
+                      <TableCell className="text-xs capitalize text-violet-700 dark:text-violet-400 font-medium whitespace-nowrap">
+                        {edge.transformType.replace(/_/g, ' ')}
+                      </TableCell>
+                      <TableCell mono className="text-xs text-ink">
+                        <div className="truncate max-w-[220px]" title={edge.targetColumn}>{edge.targetColumn}</div>
+                        <div className="text-[11px] text-ink-muted break-words">{edge.targetTable}</div>
+                        {edge.expression !== edge.targetColumn && (
+                          <div className="text-[11px] text-ink-subtle mt-0.5 break-words">
+                            expr: {edge.expression}
+                          </div>
+                        )}
+                      </TableCell>
+                    </TableRow>
+                  );
+                })
+              )}
+            </TableBody>
+          </Table>
+        </TableContainer>
 
         <Panel
           title="Impact & Blast Radius"
@@ -334,32 +358,36 @@ export function LineageSection() {
           )}
 
           {parsedEdges.length > 0 && (
-            <div className="border border-slate-200 dark:border-slate-800 rounded-lg overflow-x-auto">
-              <table className="w-full text-xs">
-                <thead>
-                  <tr className="bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 text-slate-500">
-                    <th className="text-start font-medium px-4 py-2.5">Source Table</th>
-                    <th className="text-start font-medium px-3 py-2.5">Source Column</th>
-                    <th className="text-start font-medium px-3 py-2.5">Transform</th>
-                    <th className="text-start font-medium px-3 py-2.5">Target Column</th>
-                    <th className="text-end font-medium px-4 py-2.5">Expression</th>
+            <TableContainer>
+              <Table>
+                <TableHead>
+                  <tr>
+                    <TableHeaderCell className="w-[88px]">ID</TableHeaderCell>
+                    <TableHeaderCell>Source Table</TableHeaderCell>
+                    <TableHeaderCell>Source Column</TableHeaderCell>
+                    <TableHeaderCell>Transform</TableHeaderCell>
+                    <TableHeaderCell>Target Column</TableHeaderCell>
+                    <TableHeaderCell align="end">Expression</TableHeaderCell>
                   </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 dark:divide-slate-800 font-mono">
-                  {parsedEdges.map((edge) => (
-                    <tr key={edge.id}>
-                      <td className="px-4 py-2.5 text-slate-600 dark:text-slate-400">{edge.sourceTable}</td>
-                      <td className="px-3 py-2.5 text-slate-900 dark:text-slate-100">{edge.sourceColumn}</td>
-                      <td className="px-3 py-2.5 font-sans capitalize text-violet-700 dark:text-violet-400 font-medium">
+                </TableHead>
+                <TableBody>
+                  {parsedEdges.map((edge, idx) => (
+                    <TableRow key={edge.id}>
+                      <TableIdCell id={idx + 1} />
+                      <TableCell mono className="text-ink-muted">{edge.sourceTable}</TableCell>
+                      <TableCell mono className="text-ink">{edge.sourceColumn}</TableCell>
+                      <TableCell className="capitalize text-violet-700 dark:text-violet-400 font-medium">
                         {edge.transformType.replace(/_/g, ' ')}
-                      </td>
-                      <td className="px-3 py-2.5 text-slate-900 dark:text-slate-100">{edge.targetColumn}</td>
-                      <td className="px-4 py-2.5 text-end text-slate-500">{edge.expression}</td>
-                    </tr>
+                      </TableCell>
+                      <TableCell mono className="text-ink">{edge.targetColumn}</TableCell>
+                      <TableCell mono align="end" className="text-ink-muted max-w-[260px] truncate">
+                        {edge.expression}
+                      </TableCell>
+                    </TableRow>
                   ))}
-                </tbody>
-              </table>
-            </div>
+                </TableBody>
+              </Table>
+            </TableContainer>
           )}
         </form>
       </Panel>
