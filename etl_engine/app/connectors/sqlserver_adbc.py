@@ -42,6 +42,28 @@ def _classify_connector_exception(exc: Exception) -> Exception:
     return PermanentConfigurationError(f"SQL Server ADBC error: {message}")
 
 
+def _bind_mssql_parameters(
+    sql: str,
+    params: Sequence[Any] | None,
+) -> tuple[str, tuple[Any, ...] | None]:
+    """Rewrite DB-API ``?`` placeholders to SQL Server ``@pN`` parameters.
+
+    The MSSQL ADBC driver sends ``?`` through unchanged, and SQL Server rejects it.
+    """
+    if not params:
+        return sql, None
+    values = tuple(params)
+    pieces = sql.split("?")
+    if len(pieces) - 1 != len(values):
+        raise PermanentConfigurationError(
+            "SQL Server query placeholder count does not match the bound parameter count."
+        )
+    rewritten = pieces[0]
+    for index, piece in enumerate(pieces[1:], start=1):
+        rewritten += f"@p{index}{piece}"
+    return rewritten, values
+
+
 def split_sqlserver_host(host: str) -> tuple[str, str | None]:
     """Split SQL Server host and optional named instance (`host\\instance`)."""
     raw = host.strip()
@@ -197,10 +219,11 @@ class SqlServerAdbcConnector:
         conn = self._require_conn()
         cursor = conn.cursor()
         try:
-            if params:
-                cursor.execute(sql, parameters=tuple(params))
+            bound_sql, bound_params = _bind_mssql_parameters(sql, params)
+            if bound_params:
+                cursor.execute(bound_sql, parameters=bound_params)
             else:
-                cursor.execute(sql)
+                cursor.execute(bound_sql)
             return list(cursor.fetchall())
         except Exception as exc:
             raise _classify_connector_exception(exc) from exc
@@ -416,7 +439,8 @@ class SqlServerAdbcConnector:
         cursor = conn.cursor()
         try:
             if bound_values:
-                cursor.execute(exec_sql, parameters=tuple(bound_values))
+                bound_sql, bound_params = _bind_mssql_parameters(exec_sql, bound_values)
+                cursor.execute(bound_sql, parameters=bound_params)
             else:
                 cursor.execute(exec_sql)
             col_names = [str(desc[0]) for desc in (cursor.description or [])]
@@ -558,10 +582,11 @@ class SqlServerAdbcConnector:
         conn = self._require_conn()
         cursor = conn.cursor()
         try:
-            if params:
-                cursor.execute(safe_sql, parameters=tuple(params))
+            bound_sql, bound_params = _bind_mssql_parameters(safe_sql, params)
+            if bound_params:
+                cursor.execute(bound_sql, parameters=bound_params)
             else:
-                cursor.execute(safe_sql)
+                cursor.execute(bound_sql)
             if hasattr(cursor, "fetch_record_batch"):
                 reader = cursor.fetch_record_batch()
                 for batch in reader:

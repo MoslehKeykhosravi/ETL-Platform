@@ -18,6 +18,7 @@ import {
   executionLogs,
   auditLogs,
   platformSettings,
+  entityTags,
 } from '../../db/schema.ts';
 import {
   SecretConfigurationError,
@@ -1032,6 +1033,26 @@ export async function createPipeline(
     throw lastError;
   } catch (error) {
     throw sanitizeDbError('createPipeline', error);
+  }
+}
+
+export async function deletePipeline(id: number) {
+  try {
+    return await db.transaction(async (tx) => {
+      const [existing] = await tx
+        .select({ id: pipelines.id, code: pipelines.code, name: pipelines.name, tenantId: pipelines.tenantId })
+        .from(pipelines)
+        .where(eq(pipelines.id, id))
+        .limit(1);
+      if (!existing) return null;
+      await tx
+        .delete(entityTags)
+        .where(and(eq(entityTags.entityType, 'pipeline'), eq(entityTags.entityId, id)));
+      const [deleted] = await tx.delete(pipelines).where(eq(pipelines.id, id)).returning();
+      return deleted ?? existing;
+    });
+  } catch (error) {
+    throw sanitizeDbError('deletePipeline', error);
   }
 }
 

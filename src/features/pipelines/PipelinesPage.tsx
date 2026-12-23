@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { ArrowRight, CalendarClock, CalendarRange, GitBranch, Layers, Pencil, Play, Workflow } from 'lucide-react';
+import { ArrowRight, CalendarClock, CalendarRange, GitBranch, Layers, Pencil, Play, Trash2, Workflow } from 'lucide-react';
 import { apiRequest } from '../../shared/api/client';
 import { DEMO_CONNECTIONS, DEMO_PIPELINES, DEMO_TENANTS, DEMO_VERSIONS } from '../../shared/api/demo-seed';
 import { EXTRACTION_STRATEGIES } from '../../server/domain/etl-logic';
@@ -58,6 +58,7 @@ export function PipelinesPage() {
   const canPublish = can('pipeline:publish');
   const canTrigger = can('execution:trigger');
   const canSchedule = can('schedule:write');
+  const canDelete = can('pipeline:write');
   const canReadConnections = can('connection:read');
   const canDesign = canAccessRoute('designer');
   const tenants = isLiveMode
@@ -91,6 +92,8 @@ export function PipelinesPage() {
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(10);
   const [createSeed, setCreateSeed] = useState<{ name?: string; description?: string; pipelineType?: string }>({});
+  const [deleteTarget, setDeleteTarget] = useState<PipelineDTO | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   const load = async () => {
     if (!isLiveMode) {
@@ -340,15 +343,48 @@ export function PipelinesPage() {
   const paged = filtered.slice((page - 1) * pageSize, page * pageSize);
 
   const editingSchedule = canSchedule && detailMode === 'edit';
-  const editAction = (pipeline: PipelineDTO) => canSchedule && (
-    <ActionIconButton
-      tone="accent"
-      label={`Edit schedule for ${pipeline.name}`}
-      onClick={() => void openDetails(pipeline).then(() => setDetailMode('edit'))}
-    >
-      <Pencil className="w-4 h-4" strokeWidth={1.7} />
-    </ActionIconButton>
+  const editAction = (pipeline: PipelineDTO) => (
+    <>
+      {canSchedule && (
+        <ActionIconButton
+          tone="accent"
+          label={`Edit schedule for ${pipeline.name}`}
+          onClick={() => void openDetails(pipeline).then(() => setDetailMode('edit'))}
+        >
+          <Pencil className="w-4 h-4" strokeWidth={1.7} />
+        </ActionIconButton>
+      )}
+      {canDelete && (
+        <ActionIconButton
+          tone="danger"
+          label={`Remove ${pipeline.name}`}
+          onClick={() => setDeleteTarget(pipeline)}
+        >
+          <Trash2 className="w-4 h-4" strokeWidth={1.7} />
+        </ActionIconButton>
+      )}
+    </>
   );
+
+  const confirmDelete = async () => {
+    if (!deleteTarget) return;
+    setDeleting(true);
+    try {
+      if (!isLiveMode) {
+        setPipelines((prev) => prev.filter((pipeline) => pipeline.id !== deleteTarget.id));
+      } else {
+        await apiRequest(`/pipelines/${deleteTarget.id}`, { method: 'DELETE' });
+        await load();
+      }
+      if (selected?.id === deleteTarget.id) setSelected(null);
+      notify(`Deleted pipeline ${deleteTarget.name}.`, 'success');
+      setDeleteTarget(null);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Failed to delete pipeline.', 'error');
+    } finally {
+      setDeleting(false);
+    }
+  };
 
   return (
     <div className="space-y-5">
@@ -537,7 +573,7 @@ export function PipelinesPage() {
                 >
                   Version
                 </TableHeaderCell>
-                {canSchedule && <TableHeaderCell align="end">Actions</TableHeaderCell>}
+                {(canSchedule || canDelete) && <TableHeaderCell align="end">Actions</TableHeaderCell>}
               </tr>
             </TableHead>
             <TableBody>
@@ -579,7 +615,7 @@ export function PipelinesPage() {
                     <TableCell align="end" mono className="text-ink-muted whitespace-nowrap">
                       v{p.currentVersion}
                     </TableCell>
-                    {canSchedule && (
+                    {(canSchedule || canDelete) && (
                       <TableCell align="end" className="whitespace-nowrap">
                         <div className="inline-flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
                           {editAction(p)}
@@ -840,6 +876,30 @@ export function PipelinesPage() {
             )}
           </div>
         )}
+      </Dialog>
+
+      <Dialog
+        open={Boolean(deleteTarget)}
+        title="Remove pipeline"
+        description={deleteTarget ? `Delete "${deleteTarget.name}" (${deleteTarget.code})? This removes its graph, versions, and schedule.` : ''}
+        onClose={() => {
+          if (!deleting) setDeleteTarget(null);
+        }}
+        maxWidthClass="max-w-md"
+        footer={
+          <>
+            <Button variant="secondary" disabled={deleting} onClick={() => setDeleteTarget(null)}>
+              Cancel
+            </Button>
+            <Button variant="danger" disabled={deleting} onClick={() => void confirmDelete()}>
+              {deleting ? 'Removing...' : 'Remove'}
+            </Button>
+          </>
+        }
+      >
+        <p className="text-sm text-ink-secondary">
+          Executions and checkpoints for this pipeline are deleted with it.
+        </p>
       </Dialog>
 
       <CreatePipelineDialog

@@ -6,6 +6,7 @@ from urllib.parse import parse_qs, urlparse
 from app.connectors.sqlserver_adbc import (
     SqlServerAdbcConfig,
     SqlServerAdbcConnector,
+    _bind_mssql_parameters,
     build_sqlserver_adbc_uri,
 )
 from app.exceptions import DependencyUnavailableError, PermanentConfigurationError
@@ -150,6 +151,20 @@ class TestExtractionAndSql(unittest.TestCase):
             execution_code="EXE-103",
         )
         self.assertTrue(upsert.requires_replacing_merge_tree)
+
+    def test_sqlserver_adbc_rewrites_qmark_placeholders_to_named_parameters(self):
+        sql, params = _bind_mssql_parameters(
+            "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?",
+            ["dbo", "Orders"],
+        )
+        self.assertEqual(
+            sql,
+            "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = @p1 AND TABLE_NAME = @p2",
+        )
+        self.assertEqual(params, ("dbo", "Orders"))
+        untouched, empty = _bind_mssql_parameters("SELECT 1", None)
+        self.assertEqual(untouched, "SELECT 1")
+        self.assertIsNone(empty)
 
     def test_sqlserver_adbc_uri_supports_named_instance_and_reserved_password_chars(self):
         uri = build_sqlserver_adbc_uri(

@@ -84,6 +84,7 @@ import {
   deleteAlertChannel,
   deleteCdcStream,
   deleteConnection,
+  deletePipeline,
   deleteDataContract,
   deleteTenantControlled,
   ensureEnvAdminRecord,
@@ -2033,6 +2034,43 @@ v1Router.post('/pipelines', async (req: AuthRequest, res) => {
     res.status(201).json({ pipeline: created });
   } catch (error) {
     sendError(res, 500, error instanceof Error ? error.message : 'Failed to create pipeline.');
+  }
+});
+
+v1Router.delete('/pipelines/:id', async (req: AuthRequest, res) => {
+  try {
+    const actor = await checkPermissionOrDeny(req, res, 'pipeline:write');
+    if (!actor) return;
+    const id = parseOptionalId(req.params.id);
+    if (!id) {
+      sendError(res, 400, 'Invalid pipeline id.');
+      return;
+    }
+    const targetPipe = await getPipelineById(id);
+    if (!targetPipe) {
+      sendError(res, 404, 'Pipeline not found.');
+      return;
+    }
+    if (!canAccessTenant(actor.tenantScope, targetPipe.tenantId)) {
+      denyTenant(res);
+      return;
+    }
+    const deleted = await deletePipeline(id);
+    if (!deleted) {
+      sendError(res, 404, 'Pipeline not found.');
+      return;
+    }
+    await writeAuditLog({
+      tenantId: targetPipe.tenantId,
+      actorEmail: actor.user.email,
+      action: 'PIPELINE_DELETED',
+      resourceType: 'pipeline',
+      resourceId: targetPipe.code,
+      summary: `Deleted pipeline ${targetPipe.name} (${targetPipe.code}).`,
+    });
+    res.json({ deletedId: id });
+  } catch (error) {
+    sendError(res, 500, error instanceof Error ? error.message : 'Failed to delete pipeline.');
   }
 });
 

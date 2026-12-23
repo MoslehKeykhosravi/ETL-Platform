@@ -250,7 +250,7 @@ const WAREHOUSE_DEST_FIELDS: ComponentConfigField[] = [
 ];
 
 const PARQUET_DEST_FIELDS: ComponentConfigField[] = [
-  { key: 'outputDirectory', label: 'Output Directory', type: 'text', required: true, placeholder: '/data/tenants/1/staging/requests', group: 'specific' },
+  { key: 'outputDirectory', label: 'Saved File Directory', type: 'text', required: true, placeholder: '/data/tenants/1/staging/requests', helpText: 'Folder where the Parquet files are written.', group: 'specific' },
   {
     key: 'compression',
     label: 'Compression Codec',
@@ -264,7 +264,7 @@ const PARQUET_DEST_FIELDS: ComponentConfigField[] = [
     group: 'specific',
   },
   { key: 'partitionColumns', label: 'Partition Columns', type: 'text', placeholder: 'RequestDate', group: 'specific' },
-  { key: 'fileNaming', label: 'File Naming Strategy', type: 'text', defaultValue: 'part-{index}-{execution_id}.parquet', group: 'specific' },
+  { key: 'fileNaming', label: 'Saved File Name', type: 'text', defaultValue: 'part-{index}-{execution_id}.parquet', helpText: 'File name pattern written inside the saved file directory. Tokens: {index}, {execution_id}.', group: 'specific' },
   { key: 'maxFileSizeMb', label: 'Max File Size (MB)', type: 'number', defaultValue: 256, group: 'advanced' },
   {
     key: 'writeMode',
@@ -959,7 +959,7 @@ export const COMPONENT_REGISTRY: EtlComponentDefinition[] = [
     compatibilityRequirements: 'PyArrow Parquet writer',
     officialPackageUrl: 'https://pypi.org/project/pyarrow/',
     documentationUrl: 'https://arrow.apache.org/docs/python/parquet.html',
-    defaultConfig: { outputDirectory: '/data/staging', compression: 'zstd', writeMode: 'overwrite', preserveSchema: true, maxFileSizeMb: 256 },
+    defaultConfig: { outputDirectory: '/data/staging', fileNaming: 'part-{index}-{execution_id}.parquet', compression: 'zstd', writeMode: 'overwrite', preserveSchema: true, maxFileSizeMb: 256 },
     configFields: PARQUET_DEST_FIELDS,
   },
   {

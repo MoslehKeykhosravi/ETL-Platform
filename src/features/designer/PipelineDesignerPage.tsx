@@ -49,9 +49,7 @@ import {
 } from '../../server/domain/dag-engine';
 import { apiRequest } from '../../shared/api/client';
 import { useApp } from '../../shared/lib/app-context';
-import { formatDateTime } from '../../shared/lib/format';
-import type { ConnectionDTO, DiscoveryObjectType, ExecutionDTO, PipelineDTO, PipelineVersionDTO } from '../../shared/types/platform';
-import { Timeline, type TimelineItem } from '../../shared/ui/Timeline';
+import type { ConnectionDTO, DiscoveryObjectType, PipelineDTO } from '../../shared/types/platform';
 import { CreatePipelineDialog } from '../pipelines/CreatePipelineDialog';
 import { Button } from '../../shared/ui/Button';
 import { ActionIconButton, AddActionButton } from '../../shared/ui/DataTable';
@@ -168,10 +166,6 @@ export function PipelineDesignerPage() {
   const [previewOpen, setPreviewOpen] = useState(false);
   const [addSourceOpen, setAddSourceOpen] = useState(false);
   const [newPipelineOpen, setNewPipelineOpen] = useState(false);
-  const [timelineOpen, setTimelineOpen] = useState(true);
-  const [versions, setVersions] = useState<PipelineVersionDTO[]>([]);
-  const [executions, setExecutions] = useState<ExecutionDTO[]>([]);
-  const [lastSavedAt, setLastSavedAt] = useState<string | null>(null);
   const [undoStack, setUndoStack] = useState<Array<{ nodes: DesignerFlowNode[]; edges: Edge[] }>>([]);
   const [redoStack, setRedoStack] = useState<Array<{ nodes: DesignerFlowNode[]; edges: Edge[] }>>([]);
   const clipboardRef = useRef<DesignerFlowNode | null>(null);
@@ -179,62 +173,6 @@ export function PipelineDesignerPage() {
 
   const selectedPipeline = pipelines.find((p) => p.id === selectedPipelineId) ?? null;
   const selectedNode = nodes.find((n) => n.id === selectedNodeId) ?? null;
-  const designerTimeline = useMemo<TimelineItem[]>(() => {
-    if (!selectedPipeline) {
-      return [{
-        id: 'empty',
-        title: 'No pipeline selected',
-        detail: 'Create or select a pipeline to review designer activity.',
-        icon: GitBranch,
-        tone: 'slate',
-        status: 'idle',
-      }];
-    }
-    const items: TimelineItem[] = [
-      {
-        id: 'opened',
-        title: 'Pipeline workspace opened',
-        detail: `${selectedPipeline.name} · ${selectedPipeline.status}`,
-        timestamp: formatDateTime(selectedPipeline.updatedAt || selectedPipeline.createdAt),
-        icon: GitBranch,
-        tone: 'violet',
-        status: 'done',
-      },
-      {
-        id: 'graph',
-        title: 'Graph composition',
-        detail: `${nodes.length} nodes · ${edges.length} edges`,
-        timestamp: lastSavedAt ? formatDateTime(lastSavedAt) : undefined,
-        icon: LayoutGrid,
-        tone: 'blue',
-        status: nodes.length ? 'done' : 'active',
-      },
-    ];
-    for (const version of versions.slice(0, 4)) {
-      items.push({
-        id: `version-${version.id}`,
-        title: `Version v${version.versionNumber}`,
-        detail: version.changeSummary,
-        timestamp: formatDateTime(version.publishedAt ?? version.createdAt),
-        icon: History,
-        tone: 'indigo',
-        status: 'done',
-      });
-    }
-    for (const execution of executions.slice(0, 4)) {
-      items.push({
-        id: `execution-${execution.id}`,
-        title: `Execution ${execution.executionCode}`,
-        detail: `${execution.status.replace(/_/g, ' ')} · ${execution.rowsLoaded} rows loaded`,
-        timestamp: formatDateTime(execution.finishedAt ?? execution.startedAt),
-        icon: Play,
-        tone: execution.status === 'failed' ? 'red' : execution.status === 'succeeded' ? 'green' : 'amber',
-        status: execution.status === 'failed' ? 'error' : execution.status === 'running' || execution.status === 'queued' ? 'active' : 'done',
-      });
-    }
-    return items;
-  }, [selectedPipeline, nodes.length, edges.length, lastSavedAt, versions, executions]);
-
   const pushHistory = useCallback(() => {
     setUndoStack((prev) => [...prev.slice(-24), { nodes, edges }]);
     setRedoStack([]);
@@ -308,26 +246,6 @@ export function PipelineDesignerPage() {
       void loadContext();
     }
   }, [loadContext, pendingDesignerPipelineId, clearPendingDesignerPipelineId]);
-
-  useEffect(() => {
-    if (!selectedPipelineId) {
-      setVersions([]);
-      setExecutions([]);
-      return;
-    }
-    let cancelled = false;
-    void Promise.all([
-      apiRequest<{ versions: PipelineVersionDTO[] }>(`/pipeline-versions?pipelineId=${selectedPipelineId}`).catch(() => ({ versions: [] as PipelineVersionDTO[] })),
-      apiRequest<{ executions: ExecutionDTO[] }>(`/executions?pipelineId=${selectedPipelineId}`).catch(() => ({ executions: [] as ExecutionDTO[] })),
-    ]).then(([versionRes, executionRes]) => {
-      if (cancelled) return;
-      setVersions(versionRes.versions);
-      setExecutions(executionRes.executions);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [selectedPipelineId, lastSavedAt, execStatus]);
 
   const onConnect = useCallback(
     (conn: Connection) => {
@@ -566,7 +484,7 @@ export function PipelineDesignerPage() {
       notify('Create or select a pipeline before saving.', 'warning');
       return;
     }
-    const res = handleValidate();
+    handleValidate();
     try {
       await apiRequest(`/pipelines/${selectedPipelineId}/graph`, {
         method: 'PUT',
@@ -576,8 +494,13 @@ export function PipelineDesignerPage() {
           viewport: rfInstance.current?.getViewport(),
         }),
       });
-      setLastSavedAt(new Date().toISOString());
-      notify(`Saved DAG graph (${res.valid ? 'valid' : 'with warnings/errors'}).`, 'success');
+      const hasDestination = nodes.some((node) => getComponentById(node.data.componentId)?.category === 'destinations');
+      notify(
+        hasDestination
+          ? 'Pipeline saved.'
+          : 'Pipeline saved. Add a destination before running it.',
+        'success',
+      );
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Failed to save graph.', 'error');
     }
@@ -590,6 +513,11 @@ export function PipelineDesignerPage() {
     }
     const val = handleValidate();
     if (!val.valid) return;
+    const hasDestination = nodes.some((node) => getComponentById(node.data.componentId)?.category === 'destinations');
+    if (!hasDestination) {
+      notify('Add a destination node before running this pipeline.', 'warning');
+      return;
+    }
     try {
       await apiRequest(`/pipelines/${selectedPipelineId}/execute`, { method: 'POST' });
       setExecStatus('queued');
@@ -773,10 +701,6 @@ export function PipelineDesignerPage() {
               Schedule
             </Button>
           )}
-          <Button size="sm" variant="secondary" onClick={() => setTimelineOpen((open) => !open)} className="px-2.5 whitespace-nowrap">
-            <History className="w-3.5 h-3.5" strokeWidth={1.65} />
-            Timeline
-          </Button>
           {canWrite && (
             <Button size="sm" variant="secondary" onClick={() => void handleSave()} disabled={!selectedPipelineId} className="px-2.5 whitespace-nowrap">
               <Save className="w-3.5 h-3.5" strokeWidth={1.65} />
@@ -823,16 +747,6 @@ export function PipelineDesignerPage() {
           </span>
         </div>
       </div>
-
-      {timelineOpen && (
-        <div className="px-4 py-3 border-b border-line-subtle bg-surface max-h-44 overflow-y-auto">
-          <Timeline
-            items={designerTimeline}
-            orientation="vertical"
-            size="sm"
-          />
-        </div>
-      )}
 
       {/* Main 3-pane Workspace */}
       <div className="flex-1 flex min-h-0">

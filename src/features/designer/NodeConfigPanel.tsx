@@ -57,7 +57,7 @@ import type { DesignerFlowNode } from './designer-nodes';
 import { StoredProcedureParamsEditor } from './StoredProcedureParamsEditor';
 
 type PanelTab = 'general' | 'specific' | 'io' | 'advanced' | 'validation' | 'preview';
-type ObjectTab = 'config' | 'preview';
+type ObjectTab = 'config' | 'extraction' | 'columns' | 'preview';
 
 interface DiscoveredObject {
   objectId?: string;
@@ -232,6 +232,7 @@ export function NodeConfigPanel({
   const [validatingBackend, setValidatingBackend] = useState(false);
 
   const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewLoaded, setPreviewLoaded] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [previewCols, setPreviewCols] = useState<string[]>([]);
   const [previewRows, setPreviewRows] = useState<Array<Record<string, unknown>>>([]);
@@ -501,6 +502,7 @@ export function NodeConfigPanel({
     setPreviewCols([]);
     setPreviewRows([]);
     setPreviewError(null);
+    setPreviewLoaded(false);
     setSelectedObjMap({});
     setObjectTab('config');
     setManualName('');
@@ -542,6 +544,14 @@ export function NodeConfigPanel({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isIndividualSourceObject, isStoredProcedureObject, selectedConnectionId, selectedDatabase, selectedTable]);
+
+  useEffect(() => {
+    if (isIndividualSourceObject && objectTab === 'preview' && selectedConnectionId && selectedDatabase && selectedTable) {
+      void loadSamplePreview();
+    }
+    // Load the first rows whenever the Preview tab is opened for this object.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isIndividualSourceObject, objectTab, selectedConnectionId, selectedDatabase, selectedSchema, selectedTable, node.id]);
 
   const spBindings: StoredProcedureParameterBinding[] = Array.isArray(node.data.config.parameters)
     ? (node.data.config.parameters as StoredProcedureParameterBinding[])
@@ -616,6 +626,7 @@ export function NodeConfigPanel({
   const loadSamplePreview = async () => {
     if (!selectedConnectionId) return;
     setPreviewLoading(true);
+    setPreviewLoaded(false);
     setPreviewError(null);
     try {
       const selectedCols = parseColumnsList(node.data.config.columns);
@@ -646,6 +657,7 @@ export function NodeConfigPanel({
       setPreviewRows([]);
     } finally {
       setPreviewLoading(false);
+      setPreviewLoaded(true);
     }
   };
 
@@ -1370,25 +1382,30 @@ export function NodeConfigPanel({
       {/* ================== WORKFLOW 2: INDIVIDUAL SOURCE OBJECT CONFIGURATION (SECTIONS A-F) ================== */}
       {isIndividualSourceObject && (
         <>
-          <div className="px-3 pt-1.5 border-b border-slate-200 dark:border-slate-800 flex items-center gap-3">
-            {(['config', 'preview'] as ObjectTab[]).map((t) => (
+          <div className="px-3 pt-1.5 border-b border-slate-200 dark:border-slate-800 flex items-center gap-3 overflow-x-auto">
+            {([
+              ['config', 'Configuration'],
+              ['extraction', 'Extraction'],
+              ['columns', 'Columns'],
+              ['preview', 'Preview'],
+            ] as Array<[ObjectTab, string]>).map(([id, label]) => (
               <button
-                key={t}
+                key={id}
                 type="button"
-                onClick={() => setObjectTab(t)}
+                onClick={() => setObjectTab(id)}
                 className={`px-1 py-1.5 text-xs font-medium border-b-2 transition-colors cursor-pointer ${
-                  objectTab === t
+                  objectTab === id
                     ? 'border-violet-700 text-violet-700 dark:text-violet-400'
                     : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
                 }`}
               >
-                {t === 'config' ? 'Configuration' : 'Preview'}
+                {label}
               </button>
             ))}
           </div>
 
           <div className="flex-1 overflow-y-auto p-4 space-y-5 text-xs">
-            {objectTab === 'config' ? (
+            {objectTab === 'config' && (
               <>
                 {/* A. General Information */}
                 <section className="space-y-2.5">
@@ -1457,10 +1474,172 @@ export function NodeConfigPanel({
                   </label>
                 </section>
 
-                {/* B. Extraction Driver */}
-                <section className="space-y-2 pt-4 border-t border-slate-100 dark:border-slate-800">
+                {/* E. Advanced Configuration */}
+                <section className="space-y-2.5 pt-4 border-t border-slate-100 dark:border-slate-800">
                   <h3 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                    B. Extraction Driver
+                    Advanced Configuration
+                  </h3>
+                  <div className="grid grid-cols-2 gap-2">
+                    <Field label="Chunk / Batch Size" htmlFor="obj-batch-size">
+                      <input
+                        id="obj-batch-size"
+                        type="number"
+                        dir="ltr"
+                        className={`${inputClass} font-mono tabular-nums`}
+                        value={batchSizeVal}
+                        onChange={(e) => setConfigKey('batchSize', Number(e.target.value))}
+                      />
+                    </Field>
+                    <Field label="Query Timeout (s)" htmlFor="obj-timeout">
+                      <input
+                        id="obj-timeout"
+                        type="number"
+                        dir="ltr"
+                        className={`${inputClass} font-mono tabular-nums`}
+                        value={timeoutVal}
+                        onChange={(e) => setConfigKey('queryTimeoutSec', Number(e.target.value))}
+                      />
+                    </Field>
+                    {showParallelAndFetch && (
+                      <>
+                        <Field label="Fetch Size" htmlFor="obj-fetch-size">
+                          <input
+                            id="obj-fetch-size"
+                            type="number"
+                            dir="ltr"
+                            className={`${inputClass} font-mono tabular-nums`}
+                            value={fetchSizeVal}
+                            onChange={(e) => setConfigKey('fetchSize', Number(e.target.value))}
+                          />
+                        </Field>
+                        <Field label="Parallel Readers" htmlFor="obj-parallelism">
+                          <input
+                            id="obj-parallelism"
+                            type="number"
+                            dir="ltr"
+                            className={`${inputClass} font-mono tabular-nums`}
+                            value={parallelVal}
+                            onChange={(e) => setConfigKey('parallelism', Number(e.target.value))}
+                          />
+                        </Field>
+                      </>
+                    )}
+                  </div>
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={node.data.config.readOnly !== false}
+                      onChange={(e) => setConfigKey('readOnly', e.target.checked)}
+                      className="rounded border-slate-300 text-violet-700"
+                    />
+                    <span className="text-slate-700 dark:text-slate-300">
+                      Enforce Read-Only Extraction
+                    </span>
+                  </label>
+                  <div className="space-y-1 text-[11px]">
+                    {(batchSizeVal < 100 || batchSizeVal > 1_000_000) && (
+                      <p className="text-amber-700 dark:text-amber-400">Batch Size must be between 100 and 1,000,000.</p>
+                    )}
+                    {showParallelAndFetch && (fetchSizeVal < 100 || fetchSizeVal > 500_000) && (
+                      <p className="text-amber-700 dark:text-amber-400">Fetch Size must be between 100 and 500,000.</p>
+                    )}
+                    {(timeoutVal < 5 || timeoutVal > 3600) && (
+                      <p className="text-amber-700 dark:text-amber-400">Query Timeout must be between 5 and 3,600 seconds.</p>
+                    )}
+                    {showParallelAndFetch && (parallelVal < 1 || parallelVal > 32) && (
+                      <p className="text-amber-700 dark:text-amber-400">Parallel Readers must be between 1 and 32.</p>
+                    )}
+                  </div>
+                </section>
+
+                {/* F. Validation */}
+                <section className="space-y-2.5 pt-4 border-t border-slate-100 dark:border-slate-800">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                      Validation
+                    </h3>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      disabled={validatingBackend || !selectedConnectionId}
+                      onClick={() => void runBackendValidation()}
+                    >
+                      {validatingBackend ? (
+                        <>
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          Validating...
+                        </>
+                      ) : (
+                        'Validate Object'
+                      )}
+                    </Button>
+                  </div>
+
+                  {backendChecks && (
+                    <div className="space-y-1.5">
+                      {backendChecks.map((chk) => (
+                        <div
+                          key={chk.key}
+                          className={`rounded-lg border px-2.5 py-2 text-[11px] flex items-start gap-2 ${
+                            chk.status === 'pass'
+                              ? 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-300'
+                              : chk.status === 'warn'
+                                ? 'border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-300'
+                                : 'border-red-200 bg-red-50 text-red-800 dark:border-red-900 dark:bg-red-950/40 dark:text-red-300'
+                          }`}
+                        >
+                          {chk.status === 'pass' ? (
+                            <CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                          ) : chk.status === 'warn' ? (
+                            <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                          ) : (
+                            <XCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                          )}
+                          <div>
+                            <p className="font-semibold">{chk.label}</p>
+                            <p>{chk.detail}</p>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {nodeIssues.length > 0 && (
+                    <div className="space-y-1.5">
+                      {nodeIssues.map((issue, idx) => (
+                        <div
+                          key={`${issue.code}-${idx}`}
+                          className={`rounded-lg border p-2.5 text-[11px] flex items-start gap-2 ${
+                            issue.severity === 'error'
+                              ? 'border-red-200 bg-red-50 text-red-800 dark:border-red-900 dark:bg-red-950/40 dark:text-red-300'
+                              : 'border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-300'
+                          }`}
+                        >
+                          <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                          <div>
+                            <p className="font-mono font-semibold">{issue.code}</p>
+                            <p>{issue.message}</p>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {!backendChecks && nodeIssues.length === 0 && (
+                    <p className="text-[11px] text-slate-500">
+                      Run validation to verify connection availability, database accessibility, object existence, column validity, driver compatibility, and extraction parameters.
+                    </p>
+                  )}
+                </section>
+              </>
+            )}
+
+            {objectTab === 'extraction' && (
+              <>
+                {/* B. Extraction Driver */}
+                <section className="space-y-2">
+                  <h3 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                    Extraction Driver
                   </h3>
                   <select
                     aria-label="Extraction driver"
@@ -1494,10 +1673,9 @@ export function NodeConfigPanel({
                     onChangeBindings={(next) => setConfigKey('parameters', next)}
                   />
                 ) : (
-                <>
                 <section className="space-y-2.5 pt-4 border-t border-slate-100 dark:border-slate-800">
                   <h3 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                    C. Extraction Mode
+                    Extraction Mode
                   </h3>
                   <select
                     aria-label="Extraction mode"
@@ -1573,12 +1751,22 @@ export function NodeConfigPanel({
                     </Field>
                   )}
                 </section>
+                )}
+              </>
+            )}
 
+            {objectTab === 'columns' && (
+              <>
                 {/* D. Column Selection */}
-                <section className="space-y-2.5 pt-4 border-t border-slate-100 dark:border-slate-800">
+                {isStoredProcedureObject ? (
+                  <p className="text-[11px] text-slate-500">
+                    Stored procedure results use the columns returned by the procedure.
+                  </p>
+                ) : (
+                <section className="space-y-2.5">
                   <div className="flex items-center justify-between">
                     <h3 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                      D. Column Selection ({selectedColsSet.size || 'All'})
+                      Column Selection ({selectedColsSet.size || 'All'})
                     </h3>
                     <button
                       type="button"
@@ -1671,168 +1859,12 @@ export function NodeConfigPanel({
                     </Field>
                   )}
                 </section>
-                </>
                 )}
-
-                {/* E. Advanced Configuration */}
-                <section className="space-y-2.5 pt-4 border-t border-slate-100 dark:border-slate-800">
-                  <h3 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                    E. Advanced Configuration
-                  </h3>
-                  <div className="grid grid-cols-2 gap-2">
-                    <Field label="Chunk / Batch Size" htmlFor="obj-batch-size">
-                      <input
-                        id="obj-batch-size"
-                        type="number"
-                        dir="ltr"
-                        className={`${inputClass} font-mono tabular-nums`}
-                        value={batchSizeVal}
-                        onChange={(e) => setConfigKey('batchSize', Number(e.target.value))}
-                      />
-                    </Field>
-                    <Field label="Query Timeout (s)" htmlFor="obj-timeout">
-                      <input
-                        id="obj-timeout"
-                        type="number"
-                        dir="ltr"
-                        className={`${inputClass} font-mono tabular-nums`}
-                        value={timeoutVal}
-                        onChange={(e) => setConfigKey('queryTimeoutSec', Number(e.target.value))}
-                      />
-                    </Field>
-                    {showParallelAndFetch && (
-                      <>
-                        <Field label="Fetch Size" htmlFor="obj-fetch-size">
-                          <input
-                            id="obj-fetch-size"
-                            type="number"
-                            dir="ltr"
-                            className={`${inputClass} font-mono tabular-nums`}
-                            value={fetchSizeVal}
-                            onChange={(e) => setConfigKey('fetchSize', Number(e.target.value))}
-                          />
-                        </Field>
-                        <Field label="Parallel Readers" htmlFor="obj-parallelism">
-                          <input
-                            id="obj-parallelism"
-                            type="number"
-                            dir="ltr"
-                            className={`${inputClass} font-mono tabular-nums`}
-                            value={parallelVal}
-                            onChange={(e) => setConfigKey('parallelism', Number(e.target.value))}
-                          />
-                        </Field>
-                      </>
-                    )}
-                  </div>
-                  <label className="flex items-center gap-2 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={node.data.config.readOnly !== false}
-                      onChange={(e) => setConfigKey('readOnly', e.target.checked)}
-                      className="rounded border-slate-300 text-violet-700"
-                    />
-                    <span className="text-slate-700 dark:text-slate-300">
-                      Enforce Read-Only Extraction
-                    </span>
-                  </label>
-                  <div className="space-y-1 text-[11px]">
-                    {(batchSizeVal < 100 || batchSizeVal > 1_000_000) && (
-                      <p className="text-amber-700 dark:text-amber-400">Batch Size must be between 100 and 1,000,000.</p>
-                    )}
-                    {showParallelAndFetch && (fetchSizeVal < 100 || fetchSizeVal > 500_000) && (
-                      <p className="text-amber-700 dark:text-amber-400">Fetch Size must be between 100 and 500,000.</p>
-                    )}
-                    {(timeoutVal < 5 || timeoutVal > 3600) && (
-                      <p className="text-amber-700 dark:text-amber-400">Query Timeout must be between 5 and 3,600 seconds.</p>
-                    )}
-                    {showParallelAndFetch && (parallelVal < 1 || parallelVal > 32) && (
-                      <p className="text-amber-700 dark:text-amber-400">Parallel Readers must be between 1 and 32.</p>
-                    )}
-                  </div>
-                </section>
-
-                {/* F. Validation */}
-                <section className="space-y-2.5 pt-4 border-t border-slate-100 dark:border-slate-800">
-                  <div className="flex items-center justify-between gap-2">
-                    <h3 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                      F. Validation
-                    </h3>
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      disabled={validatingBackend || !selectedConnectionId}
-                      onClick={() => void runBackendValidation()}
-                    >
-                      {validatingBackend ? (
-                        <>
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          Validating...
-                        </>
-                      ) : (
-                        'Validate Object'
-                      )}
-                    </Button>
-                  </div>
-
-                  {backendChecks && (
-                    <div className="space-y-1.5">
-                      {backendChecks.map((chk) => (
-                        <div
-                          key={chk.key}
-                          className={`rounded-lg border px-2.5 py-2 text-[11px] flex items-start gap-2 ${
-                            chk.status === 'pass'
-                              ? 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-300'
-                              : chk.status === 'warn'
-                                ? 'border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-300'
-                                : 'border-red-200 bg-red-50 text-red-800 dark:border-red-900 dark:bg-red-950/40 dark:text-red-300'
-                          }`}
-                        >
-                          {chk.status === 'pass' ? (
-                            <CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                          ) : chk.status === 'warn' ? (
-                            <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                          ) : (
-                            <XCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                          )}
-                          <div>
-                            <p className="font-semibold">{chk.label}</p>
-                            <p>{chk.detail}</p>
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-
-                  {nodeIssues.length > 0 && (
-                    <div className="space-y-1.5">
-                      {nodeIssues.map((issue, idx) => (
-                        <div
-                          key={`${issue.code}-${idx}`}
-                          className={`rounded-lg border p-2.5 text-[11px] flex items-start gap-2 ${
-                            issue.severity === 'error'
-                              ? 'border-red-200 bg-red-50 text-red-800 dark:border-red-900 dark:bg-red-950/40 dark:text-red-300'
-                              : 'border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-300'
-                          }`}
-                        >
-                          <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                          <div>
-                            <p className="font-mono font-semibold">{issue.code}</p>
-                            <p>{issue.message}</p>
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-
-                  {!backendChecks && nodeIssues.length === 0 && (
-                    <p className="text-[11px] text-slate-500">
-                      Run validation to verify connection availability, database accessibility, object existence, column validity, driver compatibility, and extraction parameters.
-                    </p>
-                  )}
-                </section>
               </>
-            ) : (
+            )}
+
+
+            {objectTab === 'preview' && (
               <div className="space-y-3">
                 {selectedConnectionId && (
                   <Button
@@ -1848,7 +1880,7 @@ export function NodeConfigPanel({
                         Loading sample...
                       </>
                     ) : (
-                      'Load Sample Preview (25 rows)'
+                      'Refresh top rows'
                     )}
                   </Button>
                 )}
@@ -1931,18 +1963,13 @@ export function NodeConfigPanel({
                   </TableContainer>
                 )}
 
-                <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3 space-y-1.5">
-                  <p className="font-medium text-slate-800 dark:text-slate-200 inline-flex items-center gap-1.5">
-                    <Eye className="w-3.5 h-3.5" />
-                    Object Configuration Snapshot
-                  </p>
-                  <pre
-                    dir="ltr"
-                    className="font-mono text-[10px] text-slate-600 dark:text-slate-400 overflow-x-auto whitespace-pre-wrap"
-                  >
-                    {JSON.stringify(node.data.config, null, 2)}
-                  </pre>
-                </div>
+                {previewLoading && (
+                  <p className="text-[11px] text-slate-500">Loading the first rows of this object...</p>
+                )}
+
+                {previewLoaded && !previewLoading && !previewError && previewRows.length === 0 && (
+                  <p className="text-[11px] text-slate-500">No rows returned for this object.</p>
+                )}
               </div>
             )}
           </div>
@@ -2182,6 +2209,19 @@ export function NodeConfigPanel({
                             </span>
                           </div>
                         )}
+                      </div>
+                    )}
+                    {node.data.componentId === 'dst_parquet' && (
+                      <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 px-3 py-2 space-y-1">
+                        <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">Saved file</p>
+                        <p className="text-[11px] text-slate-700 dark:text-slate-200 font-mono break-all">
+                          {String(node.data.config.outputDirectory ?? '').replace(/[\\/]+$/, '') || '/data/staging'}
+                          /
+                          {String(node.data.config.fileNaming ?? 'part-{index}-{execution_id}.parquet')}
+                        </p>
+                        <p className="text-[11px] text-slate-500">
+                          Parquet parts are written to this directory using the saved file name.
+                        </p>
                       </div>
                     )}
                     <Field
