@@ -93,7 +93,14 @@ export function validateLeaseOwnership(params: {
   if (!params.claimedBy || params.claimedBy !== params.workerId) {
     return { ok: false, reason: 'lease_owned_by_another_worker' };
   }
-  if (
+  if (params.storedLeaseGeneration > 0) {
+    if (params.leaseGeneration === undefined || params.leaseGeneration === null) {
+      return { ok: false, reason: 'missing_lease_generation' };
+    }
+    if (params.leaseGeneration !== params.storedLeaseGeneration) {
+      return { ok: false, reason: 'stale_lease_generation' };
+    }
+  } else if (
     params.leaseGeneration !== undefined &&
     params.leaseGeneration !== null &&
     params.leaseGeneration !== params.storedLeaseGeneration
@@ -112,6 +119,22 @@ export function validateLeaseOwnership(params: {
     }
   }
   return { ok: true };
+}
+
+/**
+ * Bounds a minted credential envelope TTL so it never outlives the worker's remaining lease window.
+ * Returns null if the remaining lease window is too short (< 1 second).
+ */
+export function computeBoundedCredentialTtlSeconds(
+  requestedTtlSeconds: number,
+  leaseExpiresAt: Date | null,
+  nowMs = Date.now(),
+): number | null {
+  const safeRequested = Math.min(Math.max(Math.floor(requestedTtlSeconds), 15), 900);
+  if (!leaseExpiresAt) return safeRequested;
+  const remainingSeconds = Math.floor((leaseExpiresAt.getTime() - nowMs) / 1000);
+  if (remainingSeconds <= 0) return null;
+  return Math.max(1, Math.min(safeRequested, remainingSeconds));
 }
 
 /**
@@ -342,13 +365,15 @@ export async function renewDurableJobLease(params: {
   const safeLease = Math.min(Math.max(params.leaseSeconds ?? 300, 30), 3600);
 
   return db.transaction(async (tx) => {
-    const [existing] = await tx
-      .select()
-      .from(executionJobs)
-      .where(eq(executionJobs.id, params.jobId))
-      .limit(1);
+    const locked = await tx.execute(sql`
+      SELECT id, execution_id, status, claimed_by, lease_token, lease_generation, lease_expires_at
+      FROM execution_jobs
+      WHERE id = ${params.jobId}
+      FOR UPDATE
+    `);
+    const existingRaw = locked.rows[0] as Record<string, unknown> | undefined;
 
-    if (!existing) {
+    if (!existingRaw) {
       return {
         found: false,
         renewed: false,
@@ -360,19 +385,35 @@ export async function renewDurableJobLease(params: {
       };
     }
 
-    const [execRow] = await tx
-      .select({ status: pipelineExecutions.status })
-      .from(pipelineExecutions)
-      .where(eq(pipelineExecutions.id, existing.executionId))
-      .limit(1);
-    const cancelled = execRow?.status === 'cancelled' || execRow?.status === 'cancelling';
+    const existingStatus = String(existingRaw['status']);
+    const existingExecutionId = Number(existingRaw['execution_id']);
+    const existingClaimedBy =
+      typeof existingRaw['claimed_by'] === 'string' ? existingRaw['claimed_by'] : null;
+    const existingLeaseToken =
+      typeof existingRaw['lease_token'] === 'string' ? existingRaw['lease_token'] : null;
+    const existingLeaseGeneration = Number(existingRaw['lease_generation'] ?? 0);
+    const existingLeaseExpiresAt =
+      existingRaw['lease_expires_at'] instanceof Date
+        ? existingRaw['lease_expires_at']
+        : existingRaw['lease_expires_at']
+          ? new Date(String(existingRaw['lease_expires_at']))
+          : null;
+
+    const execLocked = await tx.execute(sql`
+      SELECT status
+      FROM pipeline_executions
+      WHERE id = ${existingExecutionId}
+      FOR SHARE
+    `);
+    const execStatus = String((execLocked.rows[0] as Record<string, unknown> | undefined)?.['status'] ?? '');
+    const cancelled = execStatus === 'cancelled' || execStatus === 'cancelling';
 
     const ownership = validateLeaseOwnership({
-      jobStatus: existing.status,
-      claimedBy: existing.claimedBy,
-      storedLeaseToken: existing.leaseToken,
-      storedLeaseGeneration: existing.leaseGeneration,
-      leaseExpiresAt: existing.leaseExpiresAt,
+      jobStatus: existingStatus,
+      claimedBy: existingClaimedBy,
+      storedLeaseToken: existingLeaseToken,
+      storedLeaseGeneration: existingLeaseGeneration,
+      leaseExpiresAt: existingLeaseExpiresAt,
       workerId: params.workerId,
       leaseToken: params.leaseToken,
       leaseGeneration: params.leaseGeneration,
@@ -384,9 +425,9 @@ export async function renewDurableJobLease(params: {
         found: true,
         renewed: false,
         cancelled,
-        status: existing.status,
-        leaseGeneration: existing.leaseGeneration,
-        leaseExpiresAt: existing.leaseExpiresAt ? existing.leaseExpiresAt.toISOString() : null,
+        status: existingStatus,
+        leaseGeneration: existingLeaseGeneration,
+        leaseExpiresAt: existingLeaseExpiresAt ? existingLeaseExpiresAt.toISOString() : null,
         reason: ownership.reason,
       };
     }
@@ -402,7 +443,7 @@ export async function renewDurableJobLease(params: {
           eq(executionJobs.id, params.jobId),
           eq(executionJobs.status, 'claimed'),
           eq(executionJobs.claimedBy, params.workerId),
-          eq(executionJobs.leaseGeneration, existing.leaseGeneration),
+          eq(executionJobs.leaseGeneration, existingLeaseGeneration),
         ),
       )
       .returning();
@@ -411,8 +452,8 @@ export async function renewDurableJobLease(params: {
       found: true,
       renewed: Boolean(updated),
       cancelled,
-      status: updated?.status ?? existing.status,
-      leaseGeneration: updated?.leaseGeneration ?? existing.leaseGeneration,
+      status: updated?.status ?? existingStatus,
+      leaseGeneration: updated?.leaseGeneration ?? existingLeaseGeneration,
       leaseExpiresAt: updated?.leaseExpiresAt ? updated.leaseExpiresAt.toISOString() : null,
     };
   });

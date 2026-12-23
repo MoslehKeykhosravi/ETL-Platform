@@ -8,12 +8,13 @@ ENV NEXT_TELEMETRY_DISABLED=1
 FROM base AS deps
 COPY package.json package-lock.json ./
 COPY apps/web/package.json ./apps/web/package.json
-RUN npm ci --legacy-peer-deps
+RUN npm ci
 
 FROM deps AS builder
 COPY tsconfig.json ./
 COPY src/db ./src/db
 COPY src/shared ./src/shared
+COPY src/server/domain ./src/server/domain
 COPY apps/web ./apps/web
 ENV NODE_ENV=production
 RUN npm --workspace @meridian/web run build

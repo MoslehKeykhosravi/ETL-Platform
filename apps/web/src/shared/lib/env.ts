@@ -60,7 +60,11 @@ export function getEnvReadiness() {
   const redisConfigured = isEnvPresent('REDIS_URL') || isEnvPresent('REDIS_HOST');
   const parquetConfigured = isEnvPresent('PARQUET_STORAGE_ROOT');
   const secretEncryptionKeyConfigured = isEnvPresent('SECRET_ENCRYPTION_KEY');
+  const credentialEnvelopeKeyConfigured = isEnvPresent('CREDENTIAL_ENVELOPE_KEY');
+  const workerTokensRegistryConfigured = isEnvPresent('ETL_WORKER_TOKENS_JSON');
   const workerApiTokenConfigured = isEnvPresent('ETL_WORKER_API_TOKEN');
+  const legacySharedWorkerTokenEnabled =
+    process.env['ETL_ALLOW_LEGACY_SHARED_WORKER_TOKEN'] === 'true';
   const firebaseAdminConfigured =
     isEnvPresent('FIREBASE_PROJECT_ID') ||
     isEnvPresent('GOOGLE_CLOUD_PROJECT') ||
@@ -82,7 +86,10 @@ export function getEnvReadiness() {
     redisConfigured,
     parquetConfigured,
     secretEncryptionKeyConfigured,
+    credentialEnvelopeKeyConfigured,
+    workerTokensRegistryConfigured,
     workerApiTokenConfigured,
+    legacySharedWorkerTokenEnabled,
     firebaseAdminConfigured,
     otelConfigured,
     otelServiceName,

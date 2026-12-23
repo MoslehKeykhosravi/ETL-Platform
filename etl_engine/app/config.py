@@ -54,7 +54,11 @@ class EngineSettings:
             watermark_overlap_minutes=int(os.getenv("ETL_WATERMARK_OVERLAP_MINUTES", "15")),
             query_timeout_seconds=int(os.getenv("ETL_QUERY_TIMEOUT_SECONDS", "300")),
             control_plane_log_url=os.getenv("CONTROL_PLANE_LOG_URL") or None,
-            worker_api_token=os.getenv("ETL_WORKER_API_TOKEN") or None,
+            worker_api_token=(
+                os.getenv("ETL_WORKER_TOKEN")
+                or os.getenv("ETL_WORKER_API_TOKEN")
+                or None
+            ),
             env=(os.getenv("ETL_ENV", "development").strip().lower() or "development"),
             control_plane_url=control_plane_url,
             queue_consumer_enabled=raw_enabled in ("1", "true", "yes"),

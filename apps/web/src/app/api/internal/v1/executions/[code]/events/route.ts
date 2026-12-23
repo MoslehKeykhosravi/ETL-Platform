@@ -1,7 +1,6 @@
 import { and, eq, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import {
-  executionJobs,
   executionLogs,
   extractionCheckpoints,
   getDb,
@@ -91,30 +90,73 @@ export async function POST(
     const db = getDb();
 
     return await db.transaction(async (tx) => {
-      const [execution] = await tx
-        .select()
-        .from(pipelineExecutions)
-        .where(eq(pipelineExecutions.executionCode, code))
-        .limit(1);
+      // Canonical lock order: execution_jobs -> pipeline_executions to prevent deadlocks
+      // with claimNextDurableJob, renewDurableJobLease, completeDurableJob, and credentials.
+      const jobLocked = await tx.execute(sql`
+        SELECT id, execution_id, status, claimed_by, lease_token, lease_generation, lease_expires_at
+        FROM execution_jobs
+        WHERE execution_code = ${code}
+        FOR UPDATE
+      `);
+      const jobRaw = jobLocked.rows[0] as Record<string, unknown> | undefined;
 
-      if (!execution) {
+      const execLocked = await tx.execute(sql`
+        SELECT *
+        FROM pipeline_executions
+        WHERE execution_code = ${code}
+        FOR UPDATE
+      `);
+      const execRaw = execLocked.rows[0] as Record<string, unknown> | undefined;
+
+      if (!execRaw) {
         return jsonError(404, `Execution "${code}" not found.`);
       }
 
-      const [job] = await tx
-        .select()
-        .from(executionJobs)
-        .where(eq(executionJobs.executionId, execution.id))
-        .limit(1);
+      const execution = {
+        id: Number(execRaw['id']),
+        tenantId: Number(execRaw['tenant_id']),
+        pipelineId: Number(execRaw['pipeline_id']),
+        status: String(execRaw['status']),
+        currentStage: String(execRaw['current_stage'] ?? ''),
+        workerId: typeof execRaw['worker_id'] === 'string' ? execRaw['worker_id'] : null,
+        rowsExtracted: Number(execRaw['rows_extracted'] ?? 0),
+        rowsLoaded: Number(execRaw['rows_loaded'] ?? 0),
+        rowsRejected: Number(execRaw['rows_rejected'] ?? 0),
+        errorMessage:
+          typeof execRaw['error_message'] === 'string' ? execRaw['error_message'] : null,
+        startedAt:
+          execRaw['started_at'] instanceof Date
+            ? execRaw['started_at']
+            : execRaw['started_at']
+              ? new Date(String(execRaw['started_at']))
+              : null,
+        finishedAt:
+          execRaw['finished_at'] instanceof Date
+            ? execRaw['finished_at']
+            : execRaw['finished_at']
+              ? new Date(String(execRaw['finished_at']))
+              : null,
+        durationMs:
+          execRaw['duration_ms'] !== null && execRaw['duration_ms'] !== undefined
+            ? Number(execRaw['duration_ms'])
+            : null,
+      };
 
-      // Always verify lease ownership against the durable queue row when one exists.
-      if (job) {
+      // Always verify strict fenced lease ownership against the locked durable queue row.
+      if (jobRaw) {
+        const leaseExpiresAt =
+          jobRaw['lease_expires_at'] instanceof Date
+            ? jobRaw['lease_expires_at']
+            : jobRaw['lease_expires_at']
+              ? new Date(String(jobRaw['lease_expires_at']))
+              : null;
         const leaseCheck = validateLeaseOwnership({
-          jobStatus: job.status,
-          claimedBy: job.claimedBy,
-          storedLeaseToken: job.leaseToken,
-          storedLeaseGeneration: job.leaseGeneration,
-          leaseExpiresAt: job.leaseExpiresAt,
+          jobStatus: String(jobRaw['status']),
+          claimedBy: typeof jobRaw['claimed_by'] === 'string' ? jobRaw['claimed_by'] : null,
+          storedLeaseToken:
+            typeof jobRaw['lease_token'] === 'string' ? jobRaw['lease_token'] : null,
+          storedLeaseGeneration: Number(jobRaw['lease_generation'] ?? 0),
+          leaseExpiresAt,
           workerId: worker.workerId,
           leaseToken: input.leaseToken,
           leaseGeneration: input.leaseGeneration,
@@ -140,6 +182,8 @@ export async function POST(
         input.status === 'failed' ||
         input.status === 'cancelled' ||
         input.status === 'timed_out';
+      const isCancelledOrCancelling =
+        execution.status === 'cancelled' || execution.status === 'cancelling';
 
       // Prevent stale workers from overwriting terminal or cancelled execution states.
       if (input.status && !isValidExecutionTransition(execution.status, input.status)) {
@@ -149,11 +193,13 @@ export async function POST(
         );
       }
 
-      if (
-        input.checkpoint?.watermarkCommitted &&
-        (execution.status === 'cancelled' || execution.status === 'cancelling')
-      ) {
-        return jsonError(409, 'Cannot commit watermark checkpoint for a cancelled execution.');
+      if (isCancelledOrCancelling) {
+        if (input.checkpoint) {
+          return jsonError(409, 'Cannot record checkpoint for a cancelled execution.');
+        }
+        if (input.nodeEvent) {
+          return jsonError(409, 'Cannot record node completion for a cancelled execution.');
+        }
       }
 
       if (

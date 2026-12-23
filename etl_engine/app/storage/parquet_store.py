@@ -152,8 +152,8 @@ def cleanup_execution_storage(
         return False
     ensure_within_root(Path(storage_root), base)
     if keep_manifest:
-        for layer in ("landing", "transformed"):
-            target = paths[layer]
+        for layer in ("landing", "transformed", "dag"):
+            target = paths[layer] if layer in paths else paths["base"] / layer
             if target.exists():
                 shutil.rmtree(target)
         # Retain rejected/ if quarantine rows exist so auditors can inspect them.
@@ -198,16 +198,30 @@ class ParquetBatchWriter:
             created_at=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         )
 
+    def _resolve_layer_dir(self, layer: str) -> Path:
+        if layer in ("landing", "transformed", "rejected"):
+            target = self.paths[layer]
+        elif layer.startswith("dag_"):
+            safe_sub = validate_path_segment(layer, "layer")
+            target = self.paths["base"] / "dag" / safe_sub
+        else:
+            raise PermanentConfigurationError(f"Invalid storage layer '{layer}'.")
+        ensure_within_root(Path(self._storage_root), target)
+        target.mkdir(parents=True, exist_ok=True)
+        self._part_counters.setdefault(layer, 0)
+        self._layer_bytes.setdefault(layer, 0)
+        return target
+
     def _next_part_path(self, layer: str, ext: str) -> Path:
+        layer_dir = self._resolve_layer_dir(layer)
         self._part_counters[layer] += 1
         idx = self._part_counters[layer]
-        target = self.paths[layer] / f"part-{idx:05d}.{ext}"
+        target = layer_dir / f"part-{idx:05d}.{ext}"
         ensure_within_root(Path(self._storage_root), target)
         return target
 
     def write_batch(self, layer: str, batch: Any) -> ParquetFileEntry | None:
-        if layer not in self._part_counters:
-            raise PermanentConfigurationError(f"Invalid storage layer '{layer}'.")
+        self._resolve_layer_dir(layer)
         if batch is None:
             return None
 
@@ -259,10 +273,9 @@ class ParquetBatchWriter:
         manifest_file = self.paths["manifests"] / "manifest.json"
         return write_manifest(manifest_file, self.manifest)
 
-    def iter_layer_batches(self, layer: str):
+    def iter_layer_batches(self, layer: str, *, as_dicts: bool = False):
         """Stream previously staged batches one file at a time to avoid unbounded RAM growth."""
-        if layer not in self._part_counters:
-            raise PermanentConfigurationError(f"Invalid storage layer '{layer}'.")
+        self._resolve_layer_dir(layer)
         for entry in self.manifest.files:
             if entry.layer != layer:
                 continue
@@ -273,7 +286,7 @@ class ParquetBatchWriter:
 
                 parquet_file = pq.ParquetFile(str(file_path))
                 for record_batch in parquet_file.iter_batches():
-                    yield record_batch
+                    yield record_batch.to_pylist() if as_dicts else record_batch
             else:
                 rows: list[dict[str, Any]] = []
                 with file_path.open("r", encoding="utf-8") as fh:

@@ -103,16 +103,30 @@ export function assertTenantScope(actor: ActorContext, requestedTenantId?: numbe
 }
 
 /**
- * Allows either a valid constant-time `ETL_WORKER_API_TOKEN` bearer token
- * OR an authenticated Firebase user actor. Returns null actor when authenticated as worker.
+ * Allows either an authenticated per-worker credential (DB `worker_identities`,
+ * `ETL_WORKER_TOKENS_JSON`, or explicitly opted-in legacy `ETL_WORKER_API_TOKEN` outside prod defaults)
+ * OR an authenticated active Firebase user actor.
  */
 export async function requireWorkerOrActor(request: Request): Promise<{
   mode: 'worker' | 'user';
+  workerId: string | null;
   actor: ActorContext | null;
 }> {
-  if (matchesWorkerBearerToken(request.headers.get('authorization'))) {
-    return { mode: 'worker', actor: null };
+  const authHeader = request.headers.get('authorization');
+  if (authHeader?.startsWith('Bearer mwrk_')) {
+    const { requireAuthenticatedWorker } = await import('./worker-auth');
+    const worker = await requireAuthenticatedWorker(request, 'jobs:heartbeat');
+    return { mode: 'worker', workerId: worker.workerId, actor: null };
+  }
+  const { verifyWorkerCredentialSync } = await import('./worker-auth');
+  const envWorker = verifyWorkerCredentialSync({
+    authHeader,
+    claimedWorkerId: request.headers.get('x-worker-id'),
+    requiredScope: 'jobs:heartbeat',
+  });
+  if (envWorker) {
+    return { mode: 'worker', workerId: envWorker.workerId, actor: null };
   }
   const actor = await requireActor(request);
-  return { mode: 'user', actor };
+  return { mode: 'user', workerId: null, actor };
 }

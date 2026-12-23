@@ -50,15 +50,18 @@ function buildAad(header: {
 }
 
 function resolveMasterSecret(explicitSecret?: string): string {
+  const isProd = process.env['NODE_ENV'] === 'production';
   const secret = (
     explicitSecret ??
     process.env['CREDENTIAL_ENVELOPE_KEY'] ??
-    process.env['ETL_WORKER_API_TOKEN'] ??
+    (isProd ? '' : process.env['ETL_WORKER_API_TOKEN']) ??
     ''
   ).trim();
   if (!secret) {
     throw new Error(
-      'CREDENTIAL_ENVELOPE_KEY (or ETL_WORKER_API_TOKEN) must be configured to mint scoped credential envelopes.',
+      isProd
+        ? 'CREDENTIAL_ENVELOPE_KEY must be explicitly configured in production to mint scoped credential envelopes.'
+        : 'CREDENTIAL_ENVELOPE_KEY (or ETL_WORKER_API_TOKEN in non-production) must be configured to mint scoped credential envelopes.',
     );
   }
   return secret;

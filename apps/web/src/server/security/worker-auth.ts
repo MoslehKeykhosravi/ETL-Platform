@@ -90,8 +90,41 @@ function parsePerWorkerIdFromToken(token: string): string | null {
   return workerId.length > 0 ? workerId : null;
 }
 
+export const ALL_WORKER_SCOPES: readonly WorkerScope[] = [
+  'jobs:claim',
+  'jobs:heartbeat',
+  'jobs:complete',
+  'executions:events',
+  'executions:credentials',
+  'logs:purge',
+];
+
 /**
- * Pure verifier for env-configured per-worker credentials and legacy shared token fallback.
+ * Shared-token fallback (`ETL_WORKER_API_TOKEN`) is disabled by default in production.
+ * Production deployments must use per-worker credentials (`worker_identities` or
+ * `ETL_WORKER_TOKENS_JSON`) unless `ETL_ALLOW_LEGACY_SHARED_WORKER_TOKEN=true` is set explicitly.
+ */
+export function isLegacySharedTokenAllowed(params?: {
+  nodeEnv?: string;
+  registrySize?: number;
+  allowEnv?: string;
+}): boolean {
+  const nodeEnv = (params?.nodeEnv ?? process.env['NODE_ENV'] ?? '').trim().toLowerCase();
+  const registrySize = params?.registrySize ?? 0;
+  const allowEnv = (params?.allowEnv ?? process.env['ETL_ALLOW_LEGACY_SHARED_WORKER_TOKEN'] ?? '')
+    .trim()
+    .toLowerCase();
+
+  if (registrySize > 0) return false;
+  if (allowEnv === 'false') return false;
+  if (nodeEnv === 'production') {
+    return allowEnv === 'true';
+  }
+  return true;
+}
+
+/**
+ * Pure verifier for env-configured per-worker credentials and gated legacy shared token fallback.
  * Strictly binds worker identity when authenticated via a per-worker token.
  */
 export function verifyWorkerCredentialSync(params: {
@@ -101,6 +134,7 @@ export function verifyWorkerCredentialSync(params: {
   envRegistryJson?: string;
   legacySharedToken?: string;
   allowLegacyShared?: boolean;
+  nodeEnv?: string;
 }): AuthenticatedWorker | null {
   const presented = extractBearerToken(params.authHeader);
   if (!presented) return null;
@@ -123,7 +157,10 @@ export function verifyWorkerCredentialSync(params: {
 
   const allowLegacy =
     params.allowLegacyShared ??
-    (registry.size === 0 && process.env['ETL_ALLOW_LEGACY_SHARED_WORKER_TOKEN'] !== 'false');
+    isLegacySharedTokenAllowed({
+      nodeEnv: params.nodeEnv,
+      registrySize: registry.size,
+    });
 
   const configuredShared = (params.legacySharedToken ?? process.env['ETL_WORKER_API_TOKEN'])?.trim();
   if (allowLegacy && configuredShared && timingSafeEqualUtf8(presented, configuredShared)) {

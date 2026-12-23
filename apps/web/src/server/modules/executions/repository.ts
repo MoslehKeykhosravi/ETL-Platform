@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { and, desc, eq, inArray } from 'drizzle-orm';
+import { and, desc, eq, inArray, sql } from 'drizzle-orm';
 import {
   getDb,
   pipelineExecutions,
@@ -295,17 +295,46 @@ export async function cancelExecutionRecord(params: {
     ? params.reason.trim().slice(0, 240)
     : `Cancelled by ${params.actorEmail}`;
 
-  const [updated] = await db
-    .update(pipelineExecutions)
-    .set({
-      status: 'cancelled',
-      currentStage: 'cancelled',
-      errorMessage: note,
-      finishedAt,
-      durationMs,
-    })
-    .where(eq(pipelineExecutions.id, existing.id))
-    .returning();
+  const [updated] = await db.transaction(async (tx) => {
+    await tx.execute(sql`
+      SELECT id
+      FROM execution_jobs
+      WHERE execution_id = ${existing.id}
+      FOR UPDATE
+    `);
+    await tx.execute(sql`
+      SELECT id
+      FROM pipeline_executions
+      WHERE id = ${existing.id}
+      FOR UPDATE
+    `);
+
+    const rows = await tx
+      .update(pipelineExecutions)
+      .set({
+        status: 'cancelled',
+        currentStage: 'cancelled',
+        errorMessage: note,
+        finishedAt,
+        durationMs,
+      })
+      .where(eq(pipelineExecutions.id, existing.id))
+      .returning();
+
+    await tx.execute(sql`
+      UPDATE execution_jobs
+      SET
+        status = 'cancelled',
+        lease_token = NULL,
+        lease_expires_at = NULL,
+        last_error = ${note},
+        updated_at = now()
+      WHERE execution_id = ${existing.id}
+        AND status IN ('queued', 'claimed')
+    `);
+
+    return rows;
+  });
 
   await db
     .update(pipelines)

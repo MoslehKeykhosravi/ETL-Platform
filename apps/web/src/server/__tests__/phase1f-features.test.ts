@@ -106,7 +106,10 @@ test('delivery automation files exist with required services and fail-fast secre
     assert.equal(compose.includes(svc), true, `docker-compose.yml missing ${svc}`);
   }
   assert.equal(compose.includes('SECRET_ENCRYPTION_KEY: ${SECRET_ENCRYPTION_KEY:?'), true);
-  assert.equal(compose.includes('ETL_WORKER_API_TOKEN: ${ETL_WORKER_API_TOKEN:?'), true);
+  assert.equal(compose.includes('CREDENTIAL_ENVELOPE_KEY: ${CREDENTIAL_ENVELOPE_KEY:?'), true);
+  assert.equal(compose.includes('ETL_WORKER_TOKENS_JSON: ${ETL_WORKER_TOKENS_JSON:?'), true);
+  assert.equal(compose.includes('ETL_WORKER_TOKEN: ${ETL_WORKER_TOKEN:?'), true);
+  assert.equal(compose.includes('ETL_ALLOW_LEGACY_SHARED_WORKER_TOKEN: "false"'), true);
 
   const ci = fs.readFileSync(ciPath, 'utf8');
   assert.equal(ci.includes('npm run web:lint'), true);

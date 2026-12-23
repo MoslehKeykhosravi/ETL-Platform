@@ -52,7 +52,7 @@ def derive_envelope_key(master_secret: str) -> bytes:
     secret = (master_secret or "").strip()
     if not secret:
         raise EnvelopeError(
-            "CREDENTIAL_ENVELOPE_KEY (or ETL_WORKER_API_TOKEN) must be configured."
+            "CREDENTIAL_ENVELOPE_KEY must be configured."
         )
     return _hkdf_sha256(secret.encode("utf-8"), _HKDF_SALT, _HKDF_INFO, 32)
 

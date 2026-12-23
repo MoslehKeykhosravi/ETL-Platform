@@ -30,7 +30,8 @@ Every authenticated request passes through `apps/web/src/server/security/auth-se
 Worker authentication (`apps/web/src/server/security/worker-auth.ts`) replaces blind reliance on a shared token plus caller-supplied `workerId`:
 - **Primary mode (PostgreSQL `worker_identities`)**: Per-worker bearer tokens formatted as `mwrk_<workerId>_<secret>` are hashed with SHA-256 and verified in constant time against active, non-revoked, non-expired rows in `worker_identities`. A mismatched `workerId` in the payload or `X-Worker-Id` header returns `403`. Scopes (`jobs:claim`, `jobs:heartbeat`, `jobs:complete`, `executions:credentials`, `executions:events`, `logs:purge`) are enforced per route.
 - **Registry fallback (`ETL_WORKER_TOKENS_JSON`)**: JSON map of worker IDs to scoped credentials for deployments before seeding `worker_identities`.
-- **Legacy compatibility (`ETL_WORKER_API_TOKEN`)**: Retained only when explicitly configured and scoped as a fallback; credentials and bearer tokens are never logged.
+- **Legacy compatibility (`ETL_WORKER_API_TOKEN`)**: Disabled **by default in production** (`NODE_ENV === 'production'` requires explicit `ETL_ALLOW_LEGACY_SHARED_WORKER_TOKEN=true`). Not set in `docker-compose.yml`. Credentials and bearer tokens are never logged.
+- **Worker provisioning**: Managed via `platform_admin`-only endpoints (`GET/POST /api/v1/workers/identities`, `POST /api/v1/workers/identities/[workerId]/rotate`, `POST /api/v1/workers/identities/[workerId]/revoke`) and CLI `npx tsx scripts/provision-worker.ts` (`create`, `rotate`, `revoke`, `list`, `generate-env`).
 
 ## 3. Durable Execution Queue & Lease Fencing Lifecycle
 
@@ -45,24 +46,26 @@ Default dispatch mode is **pull** (`ETL_WORKER_DISPATCH_MODE=pull`) to prevent p
    - Cancelled executions are excluded from reclaim.
    - Eligible jobs must satisfy `attempt_count < max_attempts`, increment `attempt_count` and `lease_generation`, and receive a fresh cryptographic `lease_token`.
 3. **Credential Delivery (`/api/internal/v1/executions/[code]/credentials`)**:
-   - Authenticates worker identity and validates active lease ownership (`workerId`, `leaseToken`, `leaseGeneration`, expiry) plus non-cancelled status.
+   - Runs inside a PostgreSQL transaction locking `execution_jobs FOR UPDATE` -> `pipeline_executions FOR SHARE` (canonical lock order).
+   - Authenticates worker identity and validates active lease ownership (`workerId`, `leaseToken`, `leaseGeneration`, expiry — fails closed if `leaseGeneration` is omitted on a fenced job) plus non-cancelled/non-terminal status.
    - Resolves `sourceConnectionId` and `destinationConnectionId` from immutable `pipeline_versions.definitionJson` when present.
-   - Delivers scoped, encrypted credential envelopes decrypted strictly in memory inside the worker. The Python worker fails closed when retrieval fails rather than falling back to global environment credentials.
+   - Bounds envelope TTL to the remaining lease window, sets `Cache-Control: no-store`, and delivers scoped encrypted envelopes decrypted strictly in memory inside the worker.
 4. **Heartbeat (`/api/internal/v1/jobs/[id]/heartbeat`)**:
-   - Requires valid lease ownership and rejects stale workers with `409 Conflict`.
+   - Locks `execution_jobs FOR UPDATE` -> `pipeline_executions FOR SHARE` (canonical lock order), requires valid lease ownership, and rejects stale workers with `409 Conflict`.
    - On the Python worker (`etl_engine/app/execution/queue_consumer.py`), heartbeat timeout, network error, or rejection immediately sets `lease_lost`, cancels active execution, halts further writes, and prevents reporting success.
 5. **Events & Checkpoints (`/api/internal/v1/executions/[code]/events`)**:
-   - Transactional lease check against `execution_jobs` plus monotonic status guard (`isValidExecutionTransition`) prevents stale workers from overwriting terminal or cancelled states.
-   - Watermark commits are blocked for cancelled executions.
-6. **Completion (`/api/internal/v1/jobs/[id]/complete`)**:
-   - Locks the job row with `FOR UPDATE`, verifies lease ownership/generation, handles idempotent duplicate completion safely, computes bounded exponential retry backoff when retries remain, or dead-letters on budget exhaustion.
+   - Runs inside a PostgreSQL transaction locking `execution_jobs FOR UPDATE` -> `pipeline_executions FOR UPDATE` (canonical lock order) with strict lease ownership checks and monotonic status guard (`isValidExecutionTransition`).
+   - Blocks `checkpoint`, `nodeEvent`, and watermark commits on cancelled/cancelling executions.
+6. **Cancellation (`cancelExecutionRecord`) & Completion (`/api/internal/v1/jobs/[id]/complete`)**:
+   - Cancellation locks `execution_jobs FOR UPDATE` -> `pipeline_executions FOR UPDATE`, atomically transitions both rows to `cancelled`, and clears `lease_token`/`lease_expires_at`.
+   - Completion locks `execution_jobs FOR UPDATE`, verifies lease ownership/generation, handles idempotent duplicate completion safely, computes bounded exponential retry backoff when retries remain, or dead-letters on budget exhaustion.
 
 ## 4. Python ETL Engine Execution Flow
 
 - `spec_from_job_payload()` forwards `transforms`, watermark boundaries, partition column, overlap window, custom query metadata, `leaseToken`, and `leaseGeneration`.
 - `_build_source_connector()` and `_build_destination_loader()` consume in-memory `direct_uri` (`SqlServerAdbcConfig`) and `override_params` (`ClickHouseConfig`) derived from decrypted credential envelopes.
-- `_default_node_runner()` streams/spills extracted batches to `ParquetBatchWriter` once row counts exceed `max_in_memory_rows` (default `250000`) instead of unconditionally accumulating unbounded Python lists.
-- Declarative transform nodes execute through `etl_engine/app/transformation/dag_node_executor.py` (`select`, `drop_columns`, `rename`, `cast`, `trim`, `upper`, `lower`, `filter`, `derived_column`, `sort`, `aggregate`, `deduplicate`, `join`, `union`, `conditional`, `data_quality`, `not_null_filter`, `range_filter`). Unknown/unsupported components fail closed with `PermanentConfigurationError`.
+- `_default_node_runner()` streams/spills extracted batches to `ParquetBatchWriter` (safe dynamic `dag_<nodeId>` layer directories) once row counts exceed `max_in_memory_rows` (default `250000`).
+- Declarative transform nodes execute through `etl_engine/app/transformation/dag_node_executor.py` — both in-memory and batch-streaming via `execute_dag_transform_node_streaming()` (batch-streaming row-wise ops, streaming dedup/union_distinct, incremental aggregate accumulators, smart build-side hash join, and disk-backed external merge sort using `heapq.merge`). `ExecutionCancelledError` is propagated as `status="cancelled"` (not swallowed as `failed`), and destination loading checks cancellation between batches. Unknown/unsupported components fail closed with `PermanentConfigurationError`.
 
 ## 5. AI Integration Boundary
 
@@ -82,4 +85,5 @@ Default dispatch mode is **pull** (`ETL_WORKER_DISPATCH_MODE=pull`) to prevent p
 ## 7. Proxy & Network Security
 
 - `apps/web/src/server/security/rate-limit.ts` ignores `X-Forwarded-For` and `X-Real-IP` unless `TRUST_PROXY_HEADERS=true` is explicitly set behind a trusted reverse proxy.
-- `docker-compose.yml` configures `no-new-privileges:true`, fail-fast secret references (`SQL_PASSWORD`, `SECRET_ENCRYPTION_KEY`, `ETL_WORKER_API_TOKEN`), and service healthchecks.
+- `docker-compose.yml` configures `no-new-privileges:true`, fail-fast secret references (`SQL_PASSWORD`, `SECRET_ENCRYPTION_KEY`, `CREDENTIAL_ENVELOPE_KEY`, `ETL_WORKER_TOKEN`, `ETL_WORKER_TOKENS_JSON`), `ETL_ALLOW_LEGACY_SHARED_WORKER_TOKEN: "false"`, and service healthchecks.
+- Node version alignment is enforced via `.nvmrc` (`22`) and `engines` (`>=22.12.0`). `apps/web/Dockerfile` and `.github/workflows/ci.yml` run strict `npm ci` (no `--legacy-peer-deps`), and the Dockerfile copies `src/server/domain` alongside `drizzle/` and `scripts/`.

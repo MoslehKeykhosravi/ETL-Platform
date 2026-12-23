@@ -19,7 +19,10 @@ from ..extraction.strategies import build_extraction_plan, compute_adaptive_batc
 from ..quality.reconciliation import ReconciliationReport, can_commit_watermark, reconcile_counts
 from ..security_envelopes import redact_secrets
 from ..storage.parquet_store import ParquetBatchWriter, cleanup_execution_storage
-from ..transformation.dag_node_executor import execute_dag_transform_node
+from ..transformation.dag_node_executor import (
+    execute_dag_transform_node,
+    execute_dag_transform_node_streaming,
+)
 from ..transformation.polars_runner import TransformStep, apply_transforms, validate_transform_steps
 from .callback_client import emit_execution_event
 from .checkpoints import CheckpointStore, ExecutionCheckpoint, ExecutionLock, determine_resume_stage
@@ -631,7 +634,9 @@ class ExecutionEngine:
                     if staged_sources:
                         def _iter_staged():
                             for sw, layer in staged_sources:
-                                yield from sw.iter_layer_batches(layer)
+                                for staged_batch in sw.iter_layer_batches(layer):
+                                    self._check_cancelled(spec.execution_code)
+                                    yield staged_batch
                         input_count = sum(int(out.get("output_rows", 0)) for out in upstream_outputs.values())
                         batch_iterable: Any = _iter_staged()
                     else:
@@ -642,10 +647,11 @@ class ExecutionEngine:
                                 combined_rows.extend(parent_rows)
                         input_count = len(combined_rows)
                         chunk_size = max(1, min(spec.batch_size, 50000))
-                        batch_iterable = [
-                            combined_rows[i : i + chunk_size]
-                            for i in range(0, len(combined_rows), chunk_size)
-                        ] if combined_rows else []
+                        def _iter_chunked():
+                            for i in range(0, len(combined_rows), chunk_size):
+                                self._check_cancelled(spec.execution_code)
+                                yield combined_rows[i : i + chunk_size]
+                        batch_iterable = _iter_chunked() if combined_rows else []
 
                     summary = dest.load_batches(
                         dest_table,
@@ -671,14 +677,35 @@ class ExecutionEngine:
                         pass
 
             # Transform / join / union / quality / branch node: execute strictly from node.config.
-            # Never silently skip unknown/unsupported nodes.
+            # When any upstream output is Parquet/NDJSON-staged, stream batches via disk layers
+            # instead of rejecting or materializing unbounded rows in memory.
+            upstream_list = list(upstream_outputs.values())
+            staged_upstream_writer = next(
+                (out.get("staged_writer") for out in upstream_list if out.get("staged_writer") is not None),
+                None,
+            )
+            if staged_upstream_writer is not None:
+                stream_res = execute_dag_transform_node_streaming(
+                    node_id=node.id,
+                    component_id=node.component_id,
+                    config=node.config,
+                    upstream_sources=upstream_list,
+                    output_writer=staged_upstream_writer,
+                    chunk_size=max(1, min(spec.batch_size, 50000)),
+                    max_in_memory_rows=spec.max_in_memory_rows,
+                    check_cancelled=lambda: self._check_cancelled(spec.execution_code),
+                )
+                return {
+                    "status": "partially_succeeded" if stream_res.rejected_count > 0 else "succeeded",
+                    "input_rows": stream_res.input_rows,
+                    "output_rows": stream_res.output_rows,
+                    "rejected_rows": stream_res.rejected_count,
+                    "staged_writer": stream_res.staged_writer,
+                    "staged_layer": stream_res.staged_layer,
+                }
+
             upstream_batches: list[list[dict[str, Any]]] = []
-            for out in upstream_outputs.values():
-                if out.get("staged_writer") is not None:
-                    raise DependencyUnavailableError(
-                        f"Transform node '{node.id}' ({node.component_id}) received a Parquet-staged dataset exceeding "
-                        f"in-memory limit ({spec.max_in_memory_rows} rows). Configure a DuckDB/Polars streaming runner."
-                    )
+            for out in upstream_list:
                 parent_rows = out.get("rows")
                 if isinstance(parent_rows, list):
                     upstream_batches.append(parent_rows)

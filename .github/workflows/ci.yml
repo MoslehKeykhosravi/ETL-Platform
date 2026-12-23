@@ -24,7 +24,7 @@ jobs:
           cache: npm
 
       - name: Install dependencies
-        run: npm ci --legacy-peer-deps
+        run: npm ci
 
       - name: Type-check Next.js workspace (TS 5.8)
         run: npm run web:lint
@@ -76,8 +76,10 @@ jobs:
       - name: Validate root docker-compose.yml
         env:
           SQL_PASSWORD: ci-placeholder-password
-          ETL_WORKER_API_TOKEN: ci-placeholder-token
           SECRET_ENCRYPTION_KEY: ci-placeholder-encryption-key
+          CREDENTIAL_ENVELOPE_KEY: ci-placeholder-envelope-key
+          ETL_WORKER_TOKEN: mwrk_python-worker-01_ci-placeholder-secret
+          ETL_WORKER_TOKENS_JSON: '{"python-worker-01":"mwrk_python-worker-01_ci-placeholder-secret"}'
         run: docker compose -f docker-compose.yml config --quiet
 
       - name: Validate OpenTelemetry Collector config
@@ -123,7 +125,7 @@ jobs:
           cache: npm
 
       - name: Install dependencies
-        run: npm ci --legacy-peer-deps
+        run: npm ci
 
       - name: Offline migration integrity check (strict journal)
         run: npx tsx scripts/verify-migrations.ts --strict-journal
@@ -172,3 +174,6 @@ jobs:
               console.log(`Verified ${names.size} tables and ${migRes.rows[0].cnt} tracked migrations.`);
             })().catch((e) => { console.error(e); process.exit(1); });
           '
+
+      - name: Run live PostgreSQL 16 queue, lease-fencing, and worker-identity integration tests
+        run: npx tsx --tsconfig apps/web/tsconfig.json --test scripts/integration-postgres.test.ts

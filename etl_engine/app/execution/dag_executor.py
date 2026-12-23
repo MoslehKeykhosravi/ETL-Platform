@@ -253,9 +253,38 @@ def execute_dag(
                             "node_timings": node_timings,
                         }
             except Exception as exc:
+                from ..exceptions import ExecutionCancelledError
+
                 duration_ms = max(0, int((time.monotonic() - t0) * 1000))
                 finished_at = _utc_now_iso()
                 err_msg = str(exc)
+                if isinstance(exc, ExecutionCancelledError):
+                    node_statuses[node.id] = "cancelled"
+                    node_results[node.id] = {"status": "cancelled", "error": err_msg}
+                    node_timings[node.id] = {
+                        "started_at": started_at,
+                        "finished_at": finished_at,
+                        "duration_ms": duration_ms,
+                    }
+                    if on_node_event:
+                        on_node_event(
+                            node,
+                            "cancelled",
+                            {"status": "cancelled", "error": err_msg, "duration_ms": duration_ms},
+                        )
+                    for rem_stage in stages[stages_executed - 1 :]:
+                        for rem in rem_stage:
+                            if rem.id not in node_statuses:
+                                node_statuses[rem.id] = "cancelled"
+                    return {
+                        "status": "cancelled",
+                        "stages_executed": stages_executed,
+                        "stage_count": len(stages),
+                        "node_statuses": node_statuses,
+                        "node_results": node_results,
+                        "node_timings": node_timings,
+                        "failed_nodes": failed_nodes,
+                    }
                 node_statuses[node.id] = "failed"
                 node_results[node.id] = {"status": "failed", "error": err_msg}
                 node_timings[node.id] = {

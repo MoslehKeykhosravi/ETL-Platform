@@ -6,14 +6,15 @@ export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 /**
- * Accepts either a valid constant-time `ETL_WORKER_API_TOKEN` bearer token
- * (fails closed when unset) OR an authenticated Firebase user actor.
+ * Accepts an authenticated per-worker credential (DB `worker_identities` or
+ * `ETL_WORKER_TOKENS_JSON`) OR an authenticated active Firebase user actor.
  */
 export async function POST(request: Request) {
   try {
     const auth = await requireWorkerOrActor(request);
     const body = await parseJsonBody(request);
-    const updatedBy = auth.mode === 'worker' ? 'etl-worker-token' : (auth.actor?.email ?? 'unknown');
+    const updatedBy =
+      auth.mode === 'worker' ? (auth.workerId ?? 'worker') : (auth.actor?.email ?? 'unknown');
     const worker = await recordWorkerHeartbeat(body, updatedBy);
     return jsonOk({ worker });
   } catch (err) {
