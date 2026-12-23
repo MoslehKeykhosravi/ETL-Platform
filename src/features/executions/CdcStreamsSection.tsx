@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Activity, Plus, RefreshCw, Trash2 } from 'lucide-react';
+import { Activity, RefreshCw, Trash2 } from 'lucide-react';
 import { apiRequest } from '../../shared/api/client';
 import { DEMO_CDC_STREAMS, DEMO_CONNECTIONS, DEMO_PIPELINES } from '../../shared/api/demo-seed';
 import { useApp } from '../../shared/lib/app-context';
+import { downloadTableCsv } from '../../shared/lib/export-table';
 import { formatDateTime, formatNumber } from '../../shared/lib/format';
+import { useTableState } from '../../shared/lib/use-table-state';
 import type { CdcEngine, CdcStreamDTO } from '../../shared/lib/phase6-release';
 import type { ConnectionDTO, PipelineDTO } from '../../shared/types/platform';
 import { Button } from '../../shared/ui/Button';
@@ -12,10 +14,17 @@ import {
   TableBody,
   TableCell,
   TableContainer,
+  TableEntityGrid,
+  TableEntityGridCard,
   TableHead,
   TableHeaderCell,
   TableIdCell,
   TableRow,
+  ActionIconButton,
+  AddActionButton,
+  RefreshIconButton,
+  TablePagination,
+  TableState,
   TableToolbar,
 } from '../../shared/ui/DataTable';
 import { Dialog } from '../../shared/ui/Dialog';
@@ -30,7 +39,10 @@ const ENGINE_LABEL: Record<CdcEngine, string> = {
 };
 
 export function CdcStreamsSection({ pipelines: parentPipelines }: { pipelines: PipelineDTO[] }) {
-  const { isLiveMode, locale, notify } = useApp();
+  const { isLiveMode, locale, notify, can, activeTenantId } = useApp();
+  const canPoll = can('execution:trigger');
+  const canManage = can('pipeline:write');
+  const canRegister = canManage && can('connection:read') && can('pipeline:read');
   const [streams, setStreams] = useState<CdcStreamDTO[]>(() =>
     isLiveMode ? [] : DEMO_CDC_STREAMS,
   );
@@ -40,6 +52,7 @@ export function CdcStreamsSection({ pipelines: parentPipelines }: { pipelines: P
   const [workerConfigured, setWorkerConfigured] = useState(false);
   const [pollingId, setPollingId] = useState<string | null>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
+  const [viewMode, setViewMode] = useState<'table' | 'grid'>('table');
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
@@ -64,17 +77,20 @@ export function CdcStreamsSection({ pipelines: parentPipelines }: { pipelines: P
       return;
     }
     try {
+      const tenantQuery = typeof activeTenantId === 'number' ? `?tenantId=${activeTenantId}` : '';
       const [sRes, cRes] = await Promise.all([
-        apiRequest<{ workerConfigured: boolean; streams: CdcStreamDTO[] }>('/cdc/streams'),
-        apiRequest<{ connections: ConnectionDTO[] }>('/connections'),
+        apiRequest<{ workerConfigured: boolean; streams: CdcStreamDTO[] }>(`/cdc/streams${tenantQuery}`),
+        canRegister
+          ? apiRequest<{ connections: ConnectionDTO[] }>(`/connections${tenantQuery}`).catch(() => null)
+          : null,
       ]);
       setStreams(sRes.streams);
       setWorkerConfigured(sRes.workerConfigured);
-      setConnections(cRes.connections);
+      setConnections(cRes?.connections ?? []);
     } catch {
       setStreams([]);
     }
-  }, [isLiveMode]);
+  }, [isLiveMode, activeTenantId, canRegister]);
 
   useEffect(() => {
     void load();
@@ -185,6 +201,24 @@ export function CdcStreamsSection({ pipelines: parentPipelines }: { pipelines: P
   const unconfiguredCount = streams.filter((s) => s.status === 'not_configured').length;
   const totalEvents = streams.reduce((acc, s) => acc + s.eventsProcessed, 0);
 
+  const streamsTable = useTableState<CdcStreamDTO, 'id' | 'name' | 'engine' | 'lsn' | 'lag' | 'status'>({
+    rows: streams,
+    searchText: (s) =>
+      `${s.id} ${s.name} ${s.sourceTable} ${s.sourceEngine} ${s.slotOrInstance} ${s.primaryKeyColumn} ${s.status} ${s.lastCommittedLsn ?? ''} ${s.lastError ?? ''}`,
+    sortValue: (s, key) => {
+      if (key === 'id') return s.id;
+      if (key === 'name') return s.name;
+      if (key === 'engine') return s.sourceEngine;
+      if (key === 'lsn') return s.lastCommittedLsn ?? '';
+      if (key === 'lag') return s.lagSeconds ?? -1;
+      return s.status;
+    },
+    initialSort: 'name',
+    initialDir: 'asc',
+  });
+
+  const actionCol = canPoll || canManage;
+
   return (
     <div className="space-y-6">
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
@@ -239,19 +273,54 @@ export function CdcStreamsSection({ pipelines: parentPipelines }: { pipelines: P
             className="!border-0 !rounded-none !shadow-none !bg-transparent !p-0"
             title="CDC Log Reader Streams"
             subtitle="Atomic forward-only LSN offset tracking with hard-delete tombstone compaction."
+            searchValue={streamsTable.search}
+            onSearchChange={streamsTable.onSearchChange}
+            searchPlaceholder="Search CDC streams..."
+            viewMode={viewMode === 'grid' ? 'grid' : 'list'}
+            onViewModeChange={(mode) => setViewMode(mode === 'grid' ? 'grid' : 'table')}
             actions={
               <>
-                <Button size="sm" variant="secondary" onClick={() => void load()}>
-                  <RefreshCw className="w-3.5 h-3.5" />
-                  Refresh
-                </Button>
-                <Button size="sm" variant="primary" onClick={() => setDialogOpen(true)}>
-                  <Plus className="w-3.5 h-3.5" />
-                  Register CDC Stream
-                </Button>
+                {canRegister && (
+                  <AddActionButton icon={Activity} label="Register CDC Stream" onClick={() => {
+                    setForm((prev) => ({
+                      ...prev,
+                      pipelineId: String(pipelines[0]?.id ?? ''),
+                      connectionId: String(connections[0]?.id ?? ''),
+                    }));
+                    setDialogOpen(true);
+                  }} />
+                )}
+                <RefreshIconButton label="Refresh CDC streams" onClick={() => void load()} />
               </>
             }
           />
+        }
+        footer={
+          streams.length > 0 ? (
+            <TablePagination
+              page={streamsTable.page}
+              pageSize={streamsTable.pageSize}
+              totalItems={streamsTable.filtered.length}
+              onPageChange={streamsTable.setPage}
+              onPageSizeChange={streamsTable.setPageSize}
+              exportLabel="Export displayed CDC streams"
+              onExport={() =>
+                downloadTableCsv(
+                  'cdc-streams',
+                  ['ID', 'Name', 'Source Table', 'Engine', 'LSN', 'Lag', 'Status'],
+                  streamsTable.pageRows.map((s) => [
+                    s.id,
+                    s.name,
+                    s.sourceTable,
+                    s.sourceEngine,
+                    s.lastCommittedLsn,
+                    s.lagSeconds ?? '',
+                    s.status,
+                  ]),
+                )
+              }
+            />
+          ) : undefined
         }
       >
         {streams.length === 0 ? (
@@ -260,21 +329,73 @@ export function CdcStreamsSection({ pipelines: parentPipelines }: { pipelines: P
             description="Register a WAL or transaction log capture stream to track forward-only LSN offsets."
             icon={Activity}
           />
+        ) : viewMode === 'grid' ? (
+          <TableEntityGrid>
+            {streamsTable.pageRows.length === 0 ? (
+              <p className="col-span-full px-5 py-10 text-center text-xs text-ink-muted">
+                No CDC streams match this search.
+              </p>
+            ) : (
+            streamsTable.pageRows.map((s) => (
+              <TableEntityGridCard
+                key={s.id}
+                title={s.name}
+                subtitle={`${s.id} · ${s.sourceTable}`}
+                status={<StatusLabel status={s.status} />}
+                meta={<p className="font-mono text-ink-muted">{s.sourceEngine} · {s.lastCommittedLsn}</p>}
+              />
+            )))}
+          </TableEntityGrid>
         ) : (
           <Table>
             <TableHead>
               <tr>
-                <TableHeaderCell className="w-[120px]">ID</TableHeaderCell>
-                <TableHeaderCell>Stream / Source Table</TableHeaderCell>
-                <TableHeaderCell>Engine / Slot</TableHeaderCell>
-                <TableHeaderCell>Committed LSN</TableHeaderCell>
-                <TableHeaderCell align="end">Lag</TableHeaderCell>
-                <TableHeaderCell>Status</TableHeaderCell>
-                <TableHeaderCell align="end">Actions</TableHeaderCell>
+                <TableHeaderCell
+                  className="w-[120px]"
+                  sortDir={streamsTable.sortKey === 'id' ? streamsTable.sortDir : null}
+                  onSort={() => streamsTable.toggleSort('id')}
+                >
+                  ID
+                </TableHeaderCell>
+                <TableHeaderCell
+                  sortDir={streamsTable.sortKey === 'name' ? streamsTable.sortDir : null}
+                  onSort={() => streamsTable.toggleSort('name')}
+                >
+                  Stream / Source Table
+                </TableHeaderCell>
+                <TableHeaderCell
+                  sortDir={streamsTable.sortKey === 'engine' ? streamsTable.sortDir : null}
+                  onSort={() => streamsTable.toggleSort('engine')}
+                >
+                  Engine / Slot
+                </TableHeaderCell>
+                <TableHeaderCell
+                  sortDir={streamsTable.sortKey === 'lsn' ? streamsTable.sortDir : null}
+                  onSort={() => streamsTable.toggleSort('lsn')}
+                >
+                  Committed LSN
+                </TableHeaderCell>
+                <TableHeaderCell
+                  align="end"
+                  sortDir={streamsTable.sortKey === 'lag' ? streamsTable.sortDir : null}
+                  onSort={() => streamsTable.toggleSort('lag')}
+                >
+                  Lag
+                </TableHeaderCell>
+                <TableHeaderCell
+                  sortDir={streamsTable.sortKey === 'status' ? streamsTable.sortDir : null}
+                  onSort={() => streamsTable.toggleSort('status')}
+                >
+                  Status
+                </TableHeaderCell>
+                {actionCol && <TableHeaderCell align="end">Actions</TableHeaderCell>}
               </tr>
             </TableHead>
             <TableBody>
-              {streams.map((s) => (
+              {streamsTable.pageRows.length === 0 ? (
+                <TableState colSpan={actionCol ? 7 : 6}>No CDC streams match this search.</TableState>
+              ) : (
+              streamsTable.pageRows.map((s) => (
                 <TableRow key={s.id}>
                   <TableIdCell id={s.id} prefix="" className="w-[120px] max-w-[140px] truncate" />
                   <TableCell className="max-w-[240px]">
@@ -304,36 +425,33 @@ export function CdcStreamsSection({ pipelines: parentPipelines }: { pipelines: P
                   <TableCell className="whitespace-nowrap">
                     <StatusLabel status={s.status} />
                   </TableCell>
-                  <TableCell align="end" className="whitespace-nowrap">
+                  {(canPoll || canManage) && <TableCell align="end" className="whitespace-nowrap">
                     <div className="inline-flex items-center gap-1.5">
-                      <Button
-                        size="sm"
-                        variant="secondary"
-                        onClick={() => handlePoll(s)}
+                      {canPoll && <ActionIconButton
+                        label={pollingId === s.id ? 'Polling stream' : `Poll ${s.name}`}
                         disabled={pollingId === s.id}
+                        onClick={() => handlePoll(s)}
                       >
                         <RefreshCw className={`w-3.5 h-3.5 ${pollingId === s.id ? 'animate-spin' : ''}`} strokeWidth={1.65} />
-                        Poll
-                      </Button>
-                      <Button
-                        size="sm"
-                        variant="ghost"
+                      </ActionIconButton>}
+                      {canManage && <ActionIconButton
+                        tone="danger"
+                        label={`Remove ${s.name}`}
                         onClick={() => handleDelete(s)}
-                        aria-label={`Delete ${s.name}`}
                       >
-                        <Trash2 className="w-3.5 h-3.5 text-ink-muted hover:text-rose-600" strokeWidth={1.65} />
-                      </Button>
+                        <Trash2 className="w-3.5 h-3.5" strokeWidth={1.65} />
+                      </ActionIconButton>}
                     </div>
-                  </TableCell>
+                  </TableCell>}
                 </TableRow>
-              ))}
+              )))}
             </TableBody>
           </Table>
         )}
       </TableContainer>
 
       <Dialog
-        open={dialogOpen}
+        open={canRegister && dialogOpen}
         title="Register CDC Log Reader"
         description="Configure a log-based replication slot or SQL Server capture instance."
         onClose={() => setDialogOpen(false)}

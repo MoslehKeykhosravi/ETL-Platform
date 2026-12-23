@@ -1,50 +1,160 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
-  Check,
-  ChevronDown,
   Eye,
   EyeOff,
-  Languages,
   Loader2,
   Lock,
   Moon,
   Sun,
   User,
+  Warehouse,
 } from 'lucide-react';
 import { useApp } from '../../shared/lib/app-context';
-import type { AuthProviderType, Locale } from '../../shared/types/platform';
 import { ConnectorIcon } from '../../shared/ui/ConnectorIcon';
+import { IconBadge } from '../../shared/ui/IconBadge';
+import { LanguageSelector } from '../../shared/ui/LanguageSelector';
 import { MeridianLogo, MeridianSymbol } from '../../shared/ui/MeridianLogo';
 
 type FlowStageKey = 'sources' | 'core' | 'destinations';
 
-const LANGUAGE_OPTIONS: ReadonlyArray<{ code: Locale; label: string; native: string }> = [
-  { code: 'en', label: 'English', native: 'English' },
-  { code: 'fa', label: 'Persian', native: 'فارسی' },
-];
-
 const SOURCE_NODES = [
-  { type: 'sqlserver', label: 'SQL Server', pathId: 'flow-src-0' },
-  { type: 'postgresql', label: 'PostgreSQL', pathId: 'flow-src-1' },
-  { type: 'rest_api', label: 'REST API', pathId: 'flow-src-2' },
-  { type: 'csv', label: 'CSV', pathId: 'flow-src-3' },
+  { type: 'sqlserver', label: 'SQL Server' },
+  { type: 'postgresql', label: 'PostgreSQL' },
+  { type: 'mysql', label: 'MySQL' },
+  { type: 'csv', label: 'CSV' },
 ] as const;
 
 const DESTINATION_NODES = [
-  { type: 'clickhouse', label: 'ClickHouse', pathId: 'flow-dst-0' },
-  { type: 'parquet', label: 'Parquet', pathId: 'flow-dst-1' },
-  { type: 'duckdb', label: 'DuckDB', pathId: 'flow-dst-2' },
+  { type: 'clickhouse', label: 'ClickHouse', warehouse: false },
+  { type: 'warehouse', label: 'Data Warehouse', warehouse: true },
+  { type: 'parquet', label: 'Parquet', warehouse: false },
 ] as const;
 
-const FLOW_PATHS = [
-  { id: 'flow-src-0', d: 'M 150 38 C 212 38, 218 122, 268 122', stage: 'sources' as const, dur: '3.2s', delay: '0s' },
-  { id: 'flow-src-1', d: 'M 150 94 C 206 94, 218 122, 268 122', stage: 'sources' as const, dur: '2.8s', delay: '0.7s' },
-  { id: 'flow-src-2', d: 'M 150 150 C 206 150, 218 122, 268 122', stage: 'sources' as const, dur: '3.4s', delay: '1.3s' },
-  { id: 'flow-src-3', d: 'M 150 206 C 212 206, 218 122, 268 122', stage: 'sources' as const, dur: '3.0s', delay: '0.4s' },
-  { id: 'flow-dst-0', d: 'M 332 122 C 382 122, 392 56, 450 56', stage: 'destinations' as const, dur: '3.1s', delay: '0.3s' },
-  { id: 'flow-dst-1', d: 'M 332 122 L 450 122', stage: 'destinations' as const, dur: '2.7s', delay: '1.0s' },
-  { id: 'flow-dst-2', d: 'M 332 122 C 382 122, 392 188, 450 188', stage: 'destinations' as const, dur: '3.3s', delay: '1.6s' },
+const SOURCE_TIMING = [
+  { dur: '3.2s', delay: '0s' },
+  { dur: '2.8s', delay: '0.55s' },
+  { dur: '3.3s', delay: '1.1s' },
+  { dur: '3.0s', delay: '0.35s' },
 ] as const;
+
+const DEST_TIMING = [
+  { dur: '3.0s', delay: '0.35s' },
+  { dur: '2.6s', delay: '0.9s' },
+  { dur: '3.2s', delay: '1.4s' },
+] as const;
+
+type FlowPath = {
+  id: string;
+  d: string;
+  stage: FlowStageKey;
+  dur: string;
+  delay: string;
+};
+
+type FlowGeometry = {
+  width: number;
+  height: number;
+  paths: FlowPath[];
+  converge: { x: number; y: number };
+  split: { x: number; y: number };
+};
+
+function curvePath(x1: number, y1: number, x2: number, y2: number) {
+  const bend = Math.max(16, Math.abs(x2 - x1) * 0.48);
+  return `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${(x1 + bend).toFixed(1)} ${y1.toFixed(1)}, ${(x2 - bend).toFixed(1)} ${y2.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
+}
+
+function useLoginFlowGeometry() {
+  const boardRef = useRef<HTMLDivElement | null>(null);
+  const coreRef = useRef<HTMLButtonElement | null>(null);
+  const sourceRefs = useRef<Array<HTMLSpanElement | null>>([]);
+  const destRefs = useRef<Array<HTMLSpanElement | null>>([]);
+  const [geometry, setGeometry] = useState<FlowGeometry | null>(null);
+
+  useLayoutEffect(() => {
+    const board = boardRef.current;
+    if (!board) return;
+
+    const measure = () => {
+      const boardBox = board.getBoundingClientRect();
+      const coreEl = coreRef.current;
+      if (!coreEl || boardBox.width < 8 || boardBox.height < 8) {
+        setGeometry(null);
+        return;
+      }
+
+      const point = (el: Element) => {
+        const box = el.getBoundingClientRect();
+        return {
+          left: box.left - boardBox.left,
+          right: box.right - boardBox.left,
+          cx: box.left - boardBox.left + box.width / 2,
+          cy: box.top - boardBox.top + box.height / 2,
+          width: box.width,
+        };
+      };
+
+      const core = point(coreEl);
+      const sources = SOURCE_NODES.map((_, index) => sourceRefs.current[index]).filter(Boolean).map((el) => point(el!));
+      const dests = DESTINATION_NODES.map((_, index) => destRefs.current[index]).filter(Boolean).map((el) => point(el!));
+      if (sources.length !== SOURCE_NODES.length || dests.length !== DESTINATION_NODES.length) {
+        setGeometry(null);
+        return;
+      }
+
+      const gap = Math.max(14, core.width * 0.16);
+      const converge = { x: core.left - gap, y: core.cy };
+      const split = { x: core.right + gap, y: core.cy };
+      const paths: FlowPath[] = [
+        ...sources.map((src, index) => ({
+          id: `flow-src-${index}`,
+          d: curvePath(src.right + 2, src.cy, converge.x, converge.y),
+          stage: 'sources' as const,
+          ...SOURCE_TIMING[index]!,
+        })),
+        {
+          id: 'flow-src-core',
+          d: curvePath(converge.x, converge.y, core.left - 2, core.cy),
+          stage: 'sources',
+          dur: '1.6s',
+          delay: '0.2s',
+        },
+        {
+          id: 'flow-core-split',
+          d: curvePath(core.right + 2, core.cy, split.x, split.y),
+          stage: 'destinations',
+          dur: '1.5s',
+          delay: '0.15s',
+        },
+        ...dests.map((dst, index) => ({
+          id: `flow-dst-${index}`,
+          d: curvePath(split.x, split.y, dst.left - 2, dst.cy),
+          stage: 'destinations' as const,
+          ...DEST_TIMING[index]!,
+        })),
+      ];
+
+      setGeometry({
+        width: boardBox.width,
+        height: boardBox.height,
+        paths,
+        converge,
+        split,
+      });
+    };
+
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(board);
+    window.addEventListener('resize', measure);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener('resize', measure);
+    };
+  }, []);
+
+  return { boardRef, coreRef, sourceRefs, destRefs, geometry };
+}
 
 export function LoginPage() {
   const {
@@ -59,25 +169,19 @@ export function LoginPage() {
 
   const isSetupMode = Boolean(authStatus?.adminSetupRequired);
   const defaultAdminUsername = authStatus?.adminUsername || 'admin';
-  const ldapConfigured = Boolean(authStatus?.ldapConfigured);
   const isFa = locale === 'fa';
 
-  const [provider, setProvider] = useState<AuthProviderType>('local');
   const [username, setUsername] = useState('');
   const [displayName, setDisplayName] = useState('Administrator');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
-  const [rememberMe, setRememberMe] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [langOpen, setLangOpen] = useState(false);
   const [activeStage, setActiveStage] = useState<FlowStageKey | null>(null);
   const [parallax, setParallax] = useState({ x: 0, y: 0 });
   const [prefersReducedMotion, setPrefersReducedMotion] = useState(false);
-
-  const langMenuRef = useRef<HTMLDivElement | null>(null);
-  const currentLang = LANGUAGE_OPTIONS.find((l) => l.code === locale) ?? LANGUAGE_OPTIONS[0];
+  const { boardRef, coreRef, sourceRefs, destRefs, geometry } = useLoginFlowGeometry();
 
   useEffect(() => {
     if (isSetupMode && !username) {
@@ -93,24 +197,6 @@ export function LoginPage() {
     mq.addEventListener('change', onChange);
     return () => mq.removeEventListener('change', onChange);
   }, []);
-
-  useEffect(() => {
-    if (!langOpen) return;
-    const handlePointerDown = (event: MouseEvent) => {
-      if (langMenuRef.current && !langMenuRef.current.contains(event.target as Node)) {
-        setLangOpen(false);
-      }
-    };
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setLangOpen(false);
-    };
-    document.addEventListener('mousedown', handlePointerDown);
-    document.addEventListener('keydown', handleKeyDown);
-    return () => {
-      document.removeEventListener('mousedown', handlePointerDown);
-      document.removeEventListener('keydown', handleKeyDown);
-    };
-  }, [langOpen]);
 
   const handlePanelPointerMove = (event: React.PointerEvent<HTMLElement>) => {
     if (prefersReducedMotion) return;
@@ -134,11 +220,11 @@ export function LoginPage() {
       setError(isFa ? 'لطفاً نام کاربری یا ایمیل خود را وارد کنید.' : 'Please enter your email or username.');
       return;
     }
-    if (!/^[a-zA-Z0-9._@+-]+$/.test(trimmedUsername)) {
+    if (isSetupMode && !/^[a-zA-Z0-9._-]+$/.test(trimmedUsername)) {
       setError(
         isFa
           ? 'نام کاربری تنها می‌تواند شامل حروف، اعداد، نقطه، خط تیره یا زیرخط باشد.'
-          : 'Enter a valid email or username.',
+          : 'Use letters, numbers, dots, hyphens, or underscores for the administrator username.',
       );
       return;
     }
@@ -173,7 +259,7 @@ export function LoginPage() {
 
     setSubmitting(true);
     try {
-      await signInWithPassword(trimmedUsername, password, rememberMe, provider);
+      await signInWithPassword(trimmedUsername, password);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to sign in. Please try again.');
     } finally {
@@ -216,14 +302,6 @@ export function LoginPage() {
             </p>
           </div>
 
-          {!isSetupMode && provider === 'ldap' && (
-            <div className="mb-5 rounded-2xl border border-amber-200/80 dark:border-amber-800/55 bg-amber-50/90 dark:bg-amber-950/35 px-4 py-2.5 text-xs text-amber-900 dark:text-amber-200 leading-relaxed">
-              {ldapConfigured
-                ? 'Directory settings detected. Live Active Directory binding is not enabled in this build.'
-                : 'LDAP / Active Directory sign-in requires LDAP_URL and LDAP_BASE_DN.'}
-            </div>
-          )}
-
           {isSetupMode && (
             <div className="mb-5 rounded-2xl border border-violet-200/80 dark:border-violet-800/55 bg-violet-50/90 dark:bg-violet-950/35 px-4 py-2.5 text-xs text-violet-900 dark:text-violet-200 leading-relaxed">
               First-run setup is active and locks automatically once saved.
@@ -247,10 +325,10 @@ export function LoginPage() {
                 htmlFor="login-username"
                 className="block text-[13px] font-medium text-slate-800 dark:text-slate-200 ps-1"
               >
-                {provider === 'ldap' && !isSetupMode
+                {isSetupMode
                   ? isFa
-                    ? 'نام کاربری دایرکتوری'
-                    : 'Directory Username'
+                    ? 'نام کاربری'
+                    : 'Username'
                   : isFa
                     ? 'ایمیل یا نام کاربری'
                     : 'Email or Username'}
@@ -406,61 +484,7 @@ export function LoginPage() {
                 )}
               </button>
 
-              {/* Language Selector Pill Dropdown */}
-              <div ref={langMenuRef} className="relative">
-                <button
-                  type="button"
-                  onClick={() => setLangOpen((prev) => !prev)}
-                  aria-haspopup="listbox"
-                  aria-expanded={langOpen}
-                  aria-label="Select language"
-                  className="h-11 min-w-[138px] px-4 rounded-full border border-slate-200/90 dark:border-white/14 bg-white/95 dark:bg-white/[0.05] inline-flex items-center justify-between gap-2.5 text-[13px] font-medium text-slate-700 dark:text-slate-200 shadow-[0_2px_10px_-4px_rgba(16,17,22,0.12)] dark:shadow-[0_4px_14px_-4px_rgba(0,0,0,0.55)] hover:border-violet-300 dark:hover:border-violet-400/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500/45 transition-all duration-200 cursor-pointer"
-                >
-                  <span className="inline-flex items-center gap-2">
-                    <Languages className="w-4 h-4 text-slate-500 dark:text-slate-400" strokeWidth={1.7} aria-hidden="true" />
-                    <span>{currentLang.native}</span>
-                  </span>
-                  <ChevronDown
-                    className={`w-3.5 h-3.5 text-slate-400 dark:text-slate-500 transition-transform duration-200 ${
-                      langOpen ? 'rotate-180' : ''
-                    }`}
-                    strokeWidth={1.9}
-                    aria-hidden="true"
-                  />
-                </button>
-
-                {langOpen && (
-                  <div
-                    role="listbox"
-                    aria-label="Language options"
-                    className="meridian-popover-enter absolute end-0 bottom-[calc(100%+8px)] z-30 w-40 rounded-2xl border border-slate-200/90 dark:border-white/12 bg-white/98 dark:bg-[#13111c]/98 p-1.5 backdrop-blur-md shadow-[0_16px_40px_-14px_rgba(16,17,22,0.22)] dark:shadow-[0_20px_48px_-14px_rgba(0,0,0,0.75)]"
-                  >
-                    {LANGUAGE_OPTIONS.map((opt) => {
-                      const active = opt.code === locale;
-                      return (
-                        <button
-                          key={opt.code}
-                          type="button"
-                          role="option"
-                          aria-selected={active}
-                          onClick={() => {
-                            setLocale(opt.code);
-                            setLangOpen(false);
-                          }}
-                          className={`w-full flex items-center justify-between px-3 py-2 rounded-xl text-[13px] transition-colors cursor-pointer ${
-                            active
-                              ? 'bg-violet-50 text-violet-700 dark:bg-violet-500/18 dark:text-violet-200 font-medium'
-                              : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100/80 dark:hover:bg-white/[0.06]'
-                          }`}
-                        >
-                          <span>{opt.native}</span>
-                          {active && <Check className="w-3.5 h-3.5" strokeWidth={2.2} aria-hidden="true" />}
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
+              <LanguageSelector locale={locale} onChange={setLocale} placement="up" align="end" />
             </div>
 
             {/* Primary Full-Width Pill Sign In Button */}
@@ -495,38 +519,6 @@ export function LoginPage() {
                 </span>
               )}
             </button>
-
-            {/* Discreet Utility Footer (preserves Remember Me & LDAP switching cleanly) */}
-            {!isSetupMode && (
-              <div className="flex items-center justify-between pt-1.5 px-1.5 text-xs text-slate-500 dark:text-slate-400">
-                <label className="inline-flex items-center gap-2 cursor-pointer select-none hover:text-slate-700 dark:hover:text-slate-200 transition-colors">
-                  <input
-                    type="checkbox"
-                    checked={rememberMe}
-                    onChange={(e) => setRememberMe(e.target.checked)}
-                    className="h-3.5 w-3.5 rounded border-slate-300 dark:border-slate-700 text-violet-600 focus:ring-violet-500/30"
-                  />
-                  <span>{isFa ? 'مرا به خاطر بسپار' : 'Keep me signed in'}</span>
-                </label>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    setProvider((prev) => (prev === 'local' ? 'ldap' : 'local'));
-                    setError(null);
-                  }}
-                  className="font-medium text-slate-500 dark:text-slate-400 hover:text-violet-700 dark:hover:text-violet-300 transition-colors cursor-pointer"
-                >
-                  {provider === 'local'
-                    ? isFa
-                      ? 'ورود با LDAP / AD'
-                      : 'LDAP / AD'
-                    : isFa
-                      ? 'حساب محلی'
-                      : 'Local Account'}
-                </button>
-              </div>
-            )}
           </form>
 
           <p className="mt-7 text-center text-[11.5px] text-slate-400 dark:text-slate-500 tracking-wide">
@@ -543,7 +535,8 @@ export function LoginPage() {
         aria-label="Meridian data pipeline visualization"
         onPointerMove={handlePanelPointerMove}
         onPointerLeave={handlePanelPointerLeave}
-        className="hidden lg:flex lg:w-[50%] xl:w-[51%] relative rounded-[28px] overflow-hidden login-arcs-panel border border-violet-200/60 dark:border-white/[0.09] flex-col items-center justify-between p-10 xl:p-14 select-none"
+        dir="ltr"
+        className="hidden lg:flex lg:w-[50%] xl:w-[51%] relative rounded-[28px] overflow-hidden login-arcs-panel border border-violet-200/60 dark:border-white/[0.09] flex-col items-center justify-end p-6 xl:p-10 2xl:p-12 select-none"
       >
         {/* Sculptural Overlapping Concentric Arc Spheres (reference visual signature) */}
         <div aria-hidden="true" className="pointer-events-none absolute inset-0 overflow-hidden">
@@ -575,157 +568,192 @@ export function LoginPage() {
           />
         </div>
 
-        {/* Top subtle spacer for vertical balance */}
-        <div aria-hidden="true" className="h-4" />
+        {/* Pipeline diagram sits just above the Data in Motion lockup */}
+        <div className="relative z-10 mt-auto flex w-full flex-col items-center gap-6 xl:gap-7 pb-1">
+          <div
+            ref={boardRef}
+            className="relative w-full max-w-[min(100%,38rem)]"
+          >
+            <div className="relative grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-[clamp(0.4rem,1.6vw,1.15rem)] min-h-[clamp(15.5rem,34vh,19.5rem)]">
+              <svg
+                aria-hidden="true"
+                viewBox={geometry ? `0 0 ${geometry.width} ${geometry.height}` : '0 0 616 280'}
+                preserveAspectRatio="none"
+                className="pointer-events-none absolute inset-0 z-0 h-full w-full overflow-visible"
+              >
+                <defs>
+                  <linearGradient id="mFlowSrcLight" x1="0%" y1="0%" x2="100%" y2="0%">
+                    <stop offset="0%" stopColor="#94A3B8" stopOpacity="0.45" />
+                    <stop offset="100%" stopColor="#7C3AED" stopOpacity="0.88" />
+                  </linearGradient>
+                  <linearGradient id="mFlowDstLight" x1="0%" y1="0%" x2="100%" y2="0%">
+                    <stop offset="0%" stopColor="#7C3AED" stopOpacity="0.88" />
+                    <stop offset="100%" stopColor="#6366F1" stopOpacity="0.5" />
+                  </linearGradient>
+                  <linearGradient id="mFlowActive" x1="0%" y1="0%" x2="100%" y2="0%">
+                    <stop offset="0%" stopColor="#A78BFA" stopOpacity="0.95" />
+                    <stop offset="100%" stopColor="#7C3AED" stopOpacity="1" />
+                  </linearGradient>
+                  <filter id="mFlowGlow" filterUnits="userSpaceOnUse" x="-24" y="-24" width="2000" height="2000">
+                    <feGaussianBlur stdDeviation="2.2" result="blur" />
+                    <feMerge>
+                      <feMergeNode in="blur" />
+                      <feMergeNode in="SourceGraphic" />
+                    </feMerge>
+                  </filter>
+                </defs>
+                {geometry && (
+                  <>
+                    <circle cx={geometry.converge.x} cy={geometry.converge.y} r="4.5" fill={theme === 'dark' ? '#C4B5FD' : '#7C3AED'} opacity="0.9" />
+                    <circle cx={geometry.split.x} cy={geometry.split.y} r="4.5" fill={theme === 'dark' ? '#A5B4FC' : '#6366F1'} opacity="0.9" />
+                    {geometry.paths.map((fp) => {
+                      const isLit = fp.stage === 'sources' ? isSourceLit : isDestLit;
+                      return (
+                        <g key={fp.id}>
+                          <path
+                            id={fp.id}
+                            d={fp.d}
+                            fill="none"
+                            stroke={
+                              isLit
+                                ? 'url(#mFlowActive)'
+                                : fp.stage === 'sources'
+                                  ? 'url(#mFlowSrcLight)'
+                                  : 'url(#mFlowDstLight)'
+                            }
+                            strokeWidth={isLit ? 2.2 : 1.6}
+                            strokeDasharray="4 6"
+                            filter={theme === 'dark' ? 'url(#mFlowGlow)' : undefined}
+                            className="transition-all duration-300 motion-safe:animate-[dash_18s_linear_infinite]"
+                            opacity={activeStage && !isLit ? 0.35 : 0.95}
+                          />
+                          {!prefersReducedMotion && (
+                            <circle
+                              r={isLit ? 3.2 : 2.3}
+                              fill={theme === 'dark' ? '#C4B5FD' : '#7C3AED'}
+                              opacity={activeStage && !isLit ? 0.25 : 0.85}
+                            >
+                              <animateMotion
+                                dur={fp.dur}
+                                begin={fp.delay}
+                                repeatCount="indefinite"
+                                path={fp.d}
+                              />
+                            </circle>
+                          )}
+                        </g>
+                      );
+                    })}
+                  </>
+                )}
+              </svg>
 
-        {/* Interactive Minimal ETL Pipeline Constellation */}
-        <div className="relative z-10 w-full max-w-[560px] my-auto">
-          <div className="relative grid grid-cols-[1fr_auto_1fr] items-center gap-4 xl:gap-6">
-            {/* Animated Flow Splines + Traveling Data Particles */}
-            <svg
-              aria-hidden="true"
-              viewBox="0 0 600 244"
-              preserveAspectRatio="none"
-              className="pointer-events-none absolute inset-0 w-full h-full z-0"
-            >
-              <defs>
-                <linearGradient id="mFlowSrcLight" x1="0%" y1="0%" x2="100%" y2="0%">
-                  <stop offset="0%" stopColor="#94A3B8" stopOpacity="0.38" />
-                  <stop offset="100%" stopColor="#7C3AED" stopOpacity="0.82" />
-                </linearGradient>
-                <linearGradient id="mFlowDstLight" x1="0%" y1="0%" x2="100%" y2="0%">
-                  <stop offset="0%" stopColor="#7C3AED" stopOpacity="0.82" />
-                  <stop offset="100%" stopColor="#6366F1" stopOpacity="0.46" />
-                </linearGradient>
-                <linearGradient id="mFlowActive" x1="0%" y1="0%" x2="100%" y2="0%">
-                  <stop offset="0%" stopColor="#A78BFA" stopOpacity="0.95" />
-                  <stop offset="100%" stopColor="#7C3AED" stopOpacity="1" />
-                </linearGradient>
-              </defs>
+              <div
+                onMouseEnter={() => setActiveStage('sources')}
+                onMouseLeave={() => setActiveStage(null)}
+                onFocus={() => setActiveStage('sources')}
+                className="relative z-10 flex flex-col items-center gap-[clamp(0.45rem,1.4vh,0.85rem)]"
+              >
+                {SOURCE_NODES.map((src, index) => (
+                  <div
+                    key={src.type}
+                    className={`flex w-[clamp(4.6rem,9vw,5.75rem)] flex-col items-center gap-1.5 transition-all duration-200 ${
+                      isSourceLit ? '-translate-y-0.5' : ''
+                    }`}
+                  >
+                    <span
+                      ref={(el) => {
+                        sourceRefs.current[index] = el;
+                      }}
+                      className="inline-flex"
+                    >
+                      <ConnectorIcon
+                        type={src.type}
+                        className={`h-[clamp(2.25rem,3.4vw,2.85rem)] w-[clamp(2.25rem,3.4vw,2.85rem)] shadow-[0_8px_20px_-12px_rgba(16,17,22,0.28)] ${
+                          isSourceLit ? 'ring-2 ring-violet-300/80 dark:ring-violet-400/50' : ''
+                        }`}
+                      />
+                    </span>
+                    <span className="text-center text-[clamp(10px,1.05vw,11px)] font-medium leading-tight text-slate-700 dark:text-slate-100">
+                      {src.label}
+                    </span>
+                  </div>
+                ))}
+              </div>
 
-              {FLOW_PATHS.map((fp) => {
-                const isLit = fp.stage === 'sources' ? isSourceLit : isDestLit;
-                return (
-                  <g key={fp.id}>
-                    <path
-                      id={fp.id}
-                      d={fp.d}
-                      fill="none"
-                      stroke={
-                        isLit
-                          ? 'url(#mFlowActive)'
-                          : fp.stage === 'sources'
-                            ? 'url(#mFlowSrcLight)'
-                            : 'url(#mFlowDstLight)'
-                      }
-                      strokeWidth={isLit ? 2.1 : 1.35}
-                      strokeDasharray="4 6"
-                      className="transition-all duration-300 motion-safe:animate-[dash_18s_linear_infinite]"
-                      opacity={activeStage && !isLit ? 0.35 : 0.9}
-                    />
-                    {!prefersReducedMotion && (
-                      <circle
-                        r={isLit ? 3.2 : 2.3}
-                        fill={theme === 'dark' ? '#C4B5FD' : '#7C3AED'}
-                        opacity={activeStage && !isLit ? 0.25 : 0.85}
-                      >
-                        <animateMotion
-                          dur={fp.dur}
-                          begin={fp.delay}
-                          repeatCount="indefinite"
-                          path={fp.d}
+              <button
+                ref={coreRef}
+                type="button"
+                onMouseEnter={() => setActiveStage('core')}
+                onMouseLeave={() => setActiveStage(null)}
+                onFocus={() => setActiveStage('core')}
+                onBlur={() => setActiveStage(null)}
+                aria-label="Highlight Meridian orchestration core"
+                className={`login-core-orb relative z-10 flex h-[clamp(6.1rem,9.4vw,8.25rem)] w-[clamp(6.1rem,9.4vw,8.25rem)] flex-col items-center justify-center gap-1.5 rounded-full border backdrop-blur-xl transition-all duration-300 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500/60 ${
+                  activeStage === 'core'
+                    ? 'scale-[1.06] border-violet-400/80'
+                    : 'border-violet-200/90 dark:border-violet-400/40'
+                }`}
+              >
+                <span className="pointer-events-none absolute inset-2 rounded-full border border-violet-300/40 dark:border-violet-300/25" aria-hidden="true" />
+                <MeridianSymbol variant="auto" className="h-[clamp(2.1rem,3.2vw,2.75rem)] w-[clamp(2.1rem,3.2vw,2.75rem)]" label="" />
+                <span className="text-[clamp(9.5px,1vw,10.5px)] font-semibold uppercase tracking-[0.08em] text-slate-600 dark:text-violet-100">
+                  Core
+                </span>
+              </button>
+
+              <div
+                onMouseEnter={() => setActiveStage('destinations')}
+                onMouseLeave={() => setActiveStage(null)}
+                onFocus={() => setActiveStage('destinations')}
+                className="relative z-10 flex flex-col items-center gap-[clamp(0.7rem,1.8vh,1.15rem)]"
+              >
+                {DESTINATION_NODES.map((dst, index) => (
+                  <div
+                    key={dst.label}
+                    className={`flex w-[clamp(5.4rem,10vw,6.75rem)] flex-col items-center gap-1.5 transition-all duration-200 ${
+                      isDestLit ? '-translate-y-0.5' : ''
+                    }`}
+                  >
+                    <span
+                      ref={(el) => {
+                        destRefs.current[index] = el;
+                      }}
+                      className="inline-flex"
+                    >
+                      {dst.warehouse ? (
+                        <IconBadge
+                          icon={Warehouse}
+                          tone="indigo"
+                          size="lg"
+                          className={`h-[clamp(2.25rem,3.4vw,2.85rem)] w-[clamp(2.25rem,3.4vw,2.85rem)] ${isDestLit ? 'ring-2 ring-violet-300/80 dark:ring-violet-400/50' : ''}`}
                         />
-                      </circle>
-                    )}
-                  </g>
-                );
-              })}
-            </svg>
-
-            {/* Sources Column */}
-            <div
-              onMouseEnter={() => setActiveStage('sources')}
-              onMouseLeave={() => setActiveStage(null)}
-              onFocus={() => setActiveStage('sources')}
-              className="relative z-10 flex flex-col gap-2.5"
-            >
-              {SOURCE_NODES.map((src) => (
-                <div
-                  key={src.type}
-                  className={`flex items-center gap-2.5 px-3 py-2 rounded-2xl border backdrop-blur-md transition-all duration-200 ${
-                    isSourceLit
-                      ? 'bg-white/95 border-violet-300/90 shadow-[0_10px_28px_-12px_rgba(124,58,237,0.34)] dark:bg-white/[0.12] dark:border-violet-400/50 -translate-y-0.5'
-                      : 'bg-white/75 border-slate-200/80 shadow-[0_6px_18px_-12px_rgba(16,17,22,0.14)] dark:bg-white/[0.06] dark:border-white/12'
-                  }`}
-                >
-                  <ConnectorIcon
-                    type={src.type}
-                    className="w-6 h-6 shrink-0 bg-white border-slate-200/70 dark:bg-white/95 dark:border-white/30"
-                  />
-                  <span className="text-[12px] font-medium text-slate-700 dark:text-slate-100 truncate">
-                    {src.label}
-                  </span>
-                </div>
-              ))}
-            </div>
-
-            {/* Center Meridian Orchestration Core */}
-            <button
-              type="button"
-              onMouseEnter={() => setActiveStage('core')}
-              onMouseLeave={() => setActiveStage(null)}
-              onFocus={() => setActiveStage('core')}
-              onBlur={() => setActiveStage(null)}
-              aria-label="Highlight Meridian orchestration core"
-              className={`relative z-10 w-24 h-24 xl:w-28 xl:h-28 rounded-[28px] border flex flex-col items-center justify-center gap-1.5 backdrop-blur-xl transition-all duration-300 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500/60 ${
-                activeStage === 'core'
-                  ? 'bg-white/98 border-violet-400/80 shadow-[0_18px_46px_-14px_rgba(124,58,237,0.48)] scale-[1.06] dark:bg-violet-500/24 dark:border-violet-300/70'
-                  : 'bg-white/88 border-violet-200/90 shadow-[0_14px_38px_-16px_rgba(124,58,237,0.28)] dark:bg-[#19122e]/85 dark:border-violet-400/35'
-              }`}
-            >
-              <MeridianSymbol variant="auto" className="w-9 h-9 xl:w-10 xl:h-10" label="" />
-              <span className="text-[10.5px] font-semibold tracking-[0.06em] uppercase text-slate-600 dark:text-violet-200">
-                Core
-              </span>
-            </button>
-
-            {/* Destinations Column */}
-            <div
-              onMouseEnter={() => setActiveStage('destinations')}
-              onMouseLeave={() => setActiveStage(null)}
-              onFocus={() => setActiveStage('destinations')}
-              className="relative z-10 flex flex-col gap-3"
-            >
-              {DESTINATION_NODES.map((dst) => (
-                <div
-                  key={dst.type}
-                  className={`flex items-center gap-2.5 px-3 py-2.5 rounded-2xl border backdrop-blur-md transition-all duration-200 ${
-                    isDestLit
-                      ? 'bg-white/95 border-violet-300/90 shadow-[0_10px_28px_-12px_rgba(124,58,237,0.34)] dark:bg-white/[0.12] dark:border-violet-400/50 -translate-y-0.5'
-                      : 'bg-white/75 border-slate-200/80 shadow-[0_6px_18px_-12px_rgba(16,17,22,0.14)] dark:bg-white/[0.06] dark:border-white/12'
-                  }`}
-                >
-                  <ConnectorIcon
-                    type={dst.type}
-                    className="w-6 h-6 shrink-0 bg-white border-slate-200/70 dark:bg-white/95 dark:border-white/30"
-                  />
-                  <span className="text-[12px] font-medium text-slate-700 dark:text-slate-100 truncate">
-                    {dst.label}
-                  </span>
-                </div>
-              ))}
+                      ) : (
+                        <ConnectorIcon
+                          type={dst.type}
+                          className={`h-[clamp(2.25rem,3.4vw,2.85rem)] w-[clamp(2.25rem,3.4vw,2.85rem)] shadow-[0_8px_20px_-12px_rgba(16,17,22,0.28)] ${
+                            isDestLit ? 'ring-2 ring-violet-300/80 dark:ring-violet-400/50' : ''
+                          }`}
+                        />
+                      )}
+                    </span>
+                    <span className="text-center text-[clamp(10px,1.05vw,11px)] font-medium leading-tight text-slate-700 dark:text-slate-100">
+                      {dst.label}
+                    </span>
+                  </div>
+                ))}
+              </div>
             </div>
           </div>
-        </div>
 
-        {/* Airy Editorial Brand Signature (echoes reference display lockup) */}
-        <div className="relative z-10 text-center pb-2">
-          <h2 className="text-[28px] xl:text-[34px] font-light tracking-[0.28em] uppercase text-slate-900/90 dark:text-white/92">
-            Data in Motion
-          </h2>
-          <p className="mt-2.5 text-[14px] font-light tracking-[0.12em] text-slate-400 dark:text-slate-400/85">
-            by Meridian
-          </p>
+          <div className="relative z-10 text-center">
+            <h2 className="text-[clamp(1.35rem,2.3vw,2.1rem)] font-light uppercase tracking-[0.28em] text-slate-900/90 dark:text-white/92">
+              Data in Motion
+            </h2>
+            <p className="mt-2 text-[clamp(12px,1.2vw,14px)] font-light tracking-[0.12em] text-slate-400 dark:text-slate-400/85">
+              by Meridian
+            </p>
+          </div>
         </div>
       </aside>
     </div>

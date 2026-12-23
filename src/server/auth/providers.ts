@@ -1,5 +1,8 @@
+import { isLdapConfigured, verifyDirectoryPassword } from './ldap.ts';
 import { constantTimeEqualStrings, verifyPassword } from './password.ts';
 import type { SessionAuthProvider } from './session.ts';
+
+export { isLdapConfigured };
 
 export interface AuthProviderConfig {
   id: SessionAuthProvider;
@@ -8,15 +11,17 @@ export interface AuthProviderConfig {
   detail: string;
 }
 
-export interface AuthIdentityResult {
+export type AuthIdentityResult = {
   ok: true;
   provider: SessionAuthProvider;
   username: string;
   displayName: string;
   email: string;
   ldapDn?: string | null;
-  source: 'env_admin' | 'local_db' | 'ldap';
-}
+} & (
+  | { source: 'env_admin' }
+  | { source: 'local_db' | 'ldap'; userId: number; uid: string }
+);
 
 export interface AuthFailureResult {
   ok: false;
@@ -36,6 +41,7 @@ export interface LocalUserLookup {
   status: string;
   authProvider: string;
   passwordHash: string | null;
+  ldapDn?: string | null;
 }
 
 export interface AuthProviderContext {
@@ -63,114 +69,92 @@ export function isAdminEnvPasswordConfigured(): boolean {
   return typeof raw === 'string' && raw.length >= 8;
 }
 
-export function isLdapConfigured(): boolean {
-  return Boolean(process.env['LDAP_URL']?.trim() && process.env['LDAP_BASE_DN']?.trim());
+function invalidCredentials(): AuthFailureResult {
+  return { ok: false, status: 401, error: 'Invalid username or password.' };
 }
 
-/**
- * Local username/password provider.
- * Supports:
- * 1) Optional ADMIN_USERNAME / ADMIN_PASSWORD environment override (always takes precedence).
- * 2) PostgreSQL-backed local accounts with scrypt password hashes.
- */
-export const localAuthProvider: AuthProviderAdapter = {
-  id: 'local',
-  label: 'Local Account',
-  isConfigured: () => true,
-  async authenticate(rawUsername, password, ctx): Promise<AuthenticationResult> {
-    const username = rawUsername.trim().toLowerCase();
-    if (!username || !password) {
-      return { ok: false, status: 400, error: 'Enter both username and password.' };
-    }
+/** A legacy provider selection can restrict authentication, never change the account's provider. */
+async function authenticate(
+  rawUsername: string,
+  password: string,
+  ctx: AuthProviderContext,
+  requiredProvider?: SessionAuthProvider,
+): Promise<AuthenticationResult> {
+  const login = rawUsername.trim().toLowerCase();
+  if (!login || !password) {
+    return { ok: false, status: 400, error: 'Enter both username and password.' };
+  }
 
-    // Environment-configured platform administrator override (never stored plaintext in DB).
-    const envAdminUsername = getConfiguredAdminUsername();
-    const envAdminPassword = process.env['ADMIN_PASSWORD'];
+  const admin = getConfiguredAdminUsername();
+  const adminPassword = process.env['ADMIN_PASSWORD'];
+  const hasOverride = isAdminEnvPasswordConfigured();
+  const isAdminLogin = hasOverride && constantTimeEqualStrings(login, admin);
+  const user = isAdminLogin ? null : await ctx.findLocalUserByUsername(login);
+  if (user && (user.status !== 'active' || (requiredProvider && user.authProvider !== requiredProvider))) {
+    return invalidCredentials();
+  }
+
+  // Resolve email aliases to the provisioned username before checking any credentials.
+  const username = user?.username?.trim().toLowerCase();
+  if (isAdminLogin || (hasOverride && username === admin)) {
     if (
-      typeof envAdminPassword === 'string' &&
-      envAdminPassword.length >= 8 &&
-      constantTimeEqualStrings(username, envAdminUsername)
+      requiredProvider === 'ldap' ||
+      (user && user.authProvider !== 'local') ||
+      !adminPassword ||
+      !constantTimeEqualStrings(password, adminPassword)
     ) {
-      if (constantTimeEqualStrings(password, envAdminPassword)) {
-        return {
-          ok: true,
-          provider: 'local',
-          username: envAdminUsername,
-          displayName: 'Administrator',
-          email: '',
-          source: 'env_admin',
-        };
-      }
-      return { ok: false, status: 401, error: 'Invalid username or password.' };
-    }
-
-    const user = await ctx.findLocalUserByUsername(username);
-    if (!user) {
-      return { ok: false, status: 401, error: 'Invalid username or password.' };
-    }
-    if (user.status && user.status !== 'active') {
-      return {
-        ok: false,
-        status: 403,
-        error: 'This account has been disabled. Contact your administrator.',
-      };
-    }
-    if (user.authProvider === 'ldap') {
-      return {
-        ok: false,
-        status: 401,
-        error: 'This account uses LDAP / Active Directory sign-in. Switch provider to LDAP / AD once configured.',
-      };
-    }
-    const valid = await verifyPassword(password, user.passwordHash);
-    if (!valid) {
-      return { ok: false, status: 401, error: 'Invalid username or password.' };
+      return invalidCredentials();
     }
     return {
       ok: true,
       provider: 'local',
-      username: (user.username ?? username).toLowerCase(),
-      displayName: user.displayName || user.username || username,
-      email: user.email || '',
-      source: 'local_db',
+      username: admin,
+      displayName: 'Administrator',
+      email: '',
+      source: 'env_admin',
     };
-  },
+  }
+  if (!user) return invalidCredentials();
+
+  const identity = {
+    userId: user.id,
+    uid: user.uid,
+    username: username || login,
+    displayName: user.displayName || user.username || login,
+    email: user.email,
+  };
+  if (user.authProvider === 'ldap') {
+    if (!username) return invalidCredentials();
+    const ldapDn = await verifyDirectoryPassword(username, user.ldapDn, password);
+    if (!ldapDn) return invalidCredentials();
+    return { ok: true, provider: 'ldap', source: 'ldap', ldapDn, ...identity };
+  }
+  if (user.authProvider !== 'local' || !(await verifyPassword(password, user.passwordHash))) {
+    return invalidCredentials();
+  }
+  return { ok: true, provider: 'local', source: 'local_db', ...identity };
+}
+
+export function authenticateAccount(
+  username: string,
+  password: string,
+  ctx: AuthProviderContext,
+): Promise<AuthenticationResult> {
+  return authenticate(username, password, ctx);
+}
+
+export const localAuthProvider: AuthProviderAdapter = {
+  id: 'local',
+  label: 'Local Account',
+  isConfigured: () => true,
+  authenticate: (username, password, ctx) => authenticate(username, password, ctx, 'local'),
 };
 
-/**
- * LDAP / Active Directory provider boundary.
- * Ready to attach an LDAP bind client (e.g. ldapts) using:
- *   LDAP_URL, LDAP_BASE_DN, LDAP_BIND_DN, LDAP_BIND_PASSWORD, LDAP_USER_FILTER
- * Returns an honest not-configured response until LDAP directory integration is enabled.
- */
 export const ldapAuthProvider: AuthProviderAdapter = {
   id: 'ldap',
   label: 'LDAP / Active Directory',
   isConfigured: isLdapConfigured,
-  async authenticate(rawUsername, password): Promise<AuthenticationResult> {
-    if (!rawUsername.trim() || !password) {
-      return { ok: false, status: 400, error: 'Enter both directory username and password.' };
-    }
-    if (!isLdapConfigured()) {
-      return {
-        ok: false,
-        status: 501,
-        error:
-          'LDAP / Active Directory authentication is not configured on this server yet. Set LDAP_URL and LDAP_BASE_DN and enable directory binding to activate it.',
-      };
-    }
-    return {
-      ok: false,
-      status: 501,
-      error:
-        'LDAP directory settings are detected, but the live LDAP bind transport is not enabled yet in this build. Use a local account until AD bind is wired.',
-    };
-  },
-};
-
-const providers: Record<SessionAuthProvider, AuthProviderAdapter> = {
-  local: localAuthProvider,
-  ldap: ldapAuthProvider,
+  authenticate: (username, password, ctx) => authenticate(username, password, ctx, 'ldap'),
 };
 
 export function listAuthProviderConfigs(): AuthProviderConfig[] {
@@ -185,9 +169,7 @@ export function listAuthProviderConfigs(): AuthProviderConfig[] {
       id: 'ldap',
       label: ldapAuthProvider.label,
       configured: ldapAuthProvider.isConfigured(),
-      detail: isLdapConfigured()
-        ? 'Directory environment settings detected; live bind transport can be connected here.'
-        : 'Ready for future Active Directory integration (LDAP_URL, LDAP_BASE_DN, LDAP_BIND_DN, LDAP_BIND_PASSWORD).',
+      detail: 'Active, provisioned directory accounts are verified over LDAPS or StartTLS.',
     },
   ];
 }
@@ -198,6 +180,5 @@ export async function authenticateWithProvider(
   password: string,
   ctx: AuthProviderContext,
 ): Promise<AuthenticationResult> {
-  const provider = providers[providerId] ?? localAuthProvider;
-  return provider.authenticate(username, password, ctx);
+  return authenticate(username, password, ctx, providerId);
 }

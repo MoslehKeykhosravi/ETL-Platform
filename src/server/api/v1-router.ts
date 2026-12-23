@@ -1,3 +1,5 @@
+import { authorize as checkPermissionOrDeny, accessProfile, mayManageUser, type AuthorizedActor } from '../middleware/access.ts';
+import { rolesRouter } from './roles-router.ts';
 import crypto from 'node:crypto';
 import { Router, type Response } from 'express';
 import { z } from 'zod';
@@ -25,6 +27,7 @@ import {
   setupAdminSchema,
   updateDriftResolutionSchema,
   updateTenantSchema,
+  userRoleEnum,
   updateUserSchema,
   updateUserTenantsSchema,
   workerHeartbeatSchema,
@@ -32,13 +35,14 @@ import {
 import { hashPassword } from '../auth/password.ts';
 import { issueSessionToken, revokeSessionToken } from '../auth/session.ts';
 import {
-  authenticateWithProvider,
+  authenticateAccount,
   getConfiguredAdminUsername,
   isAdminEnvPasswordConfigured,
   isLdapConfigured,
   listAuthProviderConfigs,
 } from '../auth/providers.ts';
 import {
+  buildDagId,
   reconcileAirflowDags,
   validateAlertTarget,
 } from '../../shared/lib/phase4-ops.ts';
@@ -62,9 +66,7 @@ import {
   summarizeVersionDiff,
 } from '../../shared/lib/pipeline-phase3.ts';
 import {
-  hasPermission,
   validateStrategyConfiguration,
-  type PermissionAction,
 } from '../domain/etl-logic.ts';
 import {
   claimFirstRunAdmin,
@@ -177,8 +179,6 @@ import {
 } from '../domain/dag-engine.ts';
 import {
   canAccessTenant,
-  resolveTenantScopeForUser,
-  type TenantScopeFilter,
 } from '../middleware/tenant-scope.ts';
 import { aiRouter } from './ai-router.ts';
 import type { ServiceHealthItem, UserRole } from '../../shared/types/platform.ts';
@@ -242,43 +242,33 @@ function parseOptionalId(value: unknown): number | undefined {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
 }
 
-async function resolveActor(req: AuthRequest) {
-  const email = req.user!.email ?? '';
-  const user = await upsertUserFromToken({
-    uid: req.user!.uid,
-    username: req.user!.username,
-    authProvider: req.user!.authProvider,
-    email,
-    displayName: typeof req.user!.name === 'string' ? req.user!.name : req.user!.username,
-  });
-  const role = user.role as UserRole;
-  const tenantScope: TenantScopeFilter = await resolveTenantScopeForUser(user.id, role);
-  return { user, role, tenantScope };
-}
-
-async function checkPermissionOrDeny(
-  req: AuthRequest,
-  res: Response,
-  action: PermissionAction,
-): Promise<{
-  user: Awaited<ReturnType<typeof upsertUserFromToken>>;
-  role: UserRole;
-  tenantScope: TenantScopeFilter;
-} | null> {
-  const actor = await resolveActor(req);
-  if (actor.user.status && actor.user.status !== 'active') {
-    sendError(res, 403, 'Forbidden: Your account has been disabled. Contact an administrator.');
-    return null;
-  }
-  if (!hasPermission(actor.role, action)) {
-    sendError(res, 403, `Forbidden: Role "${actor.role}" lacks "${action}" permission.`);
-    return null;
-  }
-  return actor;
-}
-
 function denyTenant(res: Response) {
   sendError(res, 403, 'Forbidden: You do not have access to this tenant.');
+}
+
+function denyGrant(res: Response) {
+  sendError(res, 403, 'You cannot grant or manage that role.');
+}
+
+function assignmentsAllowed(
+  actor: AuthorizedActor,
+  assignments: Array<{ tenantId: number; role: string }>,
+) {
+  return assignments.every(
+    (assignment) =>
+      canAccessTenant(actor.tenantScope, assignment.tenantId) &&
+      actor.canGrant(assignment.role, assignment.tenantId),
+  );
+}
+
+async function scopedPipelineIds(scope: AuthorizedActor['tenantScope']) {
+  const rows = await listPipelines(undefined, scope);
+  return new Set(rows.map((pipeline) => String(pipeline.id)));
+}
+
+async function pipelineForDag(dagId: string, scope: AuthorizedActor['tenantScope']) {
+  const rows = await listPipelines(undefined, scope);
+  return rows.find((pipeline) => buildDagId(pipeline.code) === dagId) ?? null;
 }
 
 // Public non-sensitive health check
@@ -384,7 +374,8 @@ v1Router.post('/auth/setup-admin', async (req, res) => {
       return;
     }
 
-    const memberships = await getUserTenantMemberships(created.id);
+    const profile = await accessProfile(created);
+    const { memberships } = profile;
     const session = issueSessionToken(
       {
         uid: created.uid,
@@ -411,7 +402,7 @@ v1Router.post('/auth/setup-admin', async (req, res) => {
         ...created,
         lastLoginAt: created.lastLoginAt ? created.lastLoginAt.toISOString() : null,
         createdAt: created.createdAt.toISOString(),
-        memberships,
+        ...profile,
       },
       isPlatformAdmin: true,
       memberships,
@@ -421,7 +412,7 @@ v1Router.post('/auth/setup-admin', async (req, res) => {
   }
 });
 
-// Public username/password login (local PostgreSQL/env override + future LDAP/AD provider boundary).
+// Public username/password login (local PostgreSQL/env override or pre-registered LDAP account).
 v1Router.post('/auth/login', async (req, res) => {
   try {
     const parsed = loginSchema.safeParse(req.body);
@@ -437,13 +428,12 @@ v1Router.post('/auth/login', async (req, res) => {
       return;
     }
 
-    if (!isPostgresConfigured() && parsed.data.provider === 'local') {
+    if (!isPostgresConfigured()) {
       sendError(res, 503, 'PostgreSQL is not configured yet.');
       return;
     }
 
-    const authResult = await authenticateWithProvider(
-      parsed.data.provider,
+    const authResult = await authenticateAccount(
       normalizedUsername,
       parsed.data.password,
       {
@@ -485,7 +475,8 @@ v1Router.post('/auth/login', async (req, res) => {
       return;
     }
 
-    const memberships = await getUserTenantMemberships(dbUser.id);
+    const profile = await accessProfile(dbUser);
+    const { memberships } = profile;
     const isPlatformAdmin = dbUser.role === 'platform_admin';
     const session = issueSessionToken(
       {
@@ -513,7 +504,7 @@ v1Router.post('/auth/login', async (req, res) => {
         ...dbUser,
         lastLoginAt: dbUser.lastLoginAt ? dbUser.lastLoginAt.toISOString() : null,
         createdAt: dbUser.createdAt.toISOString(),
-        memberships,
+        ...profile,
       },
       isPlatformAdmin,
       memberships,
@@ -555,6 +546,7 @@ v1Router.post(
 
 // Protected routes
 v1Router.use(requireAuth);
+v1Router.use(rolesRouter);
 v1Router.use('/', enterpriseRouter);
 v1Router.use('/', phase11Router);
 v1Router.use('/', tagsAndNotificationsRouter);
@@ -562,19 +554,21 @@ v1Router.use('/', aiRouter);
 
 v1Router.get('/me', async (req: AuthRequest, res) => {
   try {
-    const actor = await resolveActor(req);
+    const actor = await checkPermissionOrDeny(req, res, 'workspace:read');
+    if (!actor) return;
     if (actor.user.status && actor.user.status !== 'active') {
       sendError(res, 403, 'Forbidden: Your account has been disabled. Contact an administrator.');
       return;
     }
-    const memberships = await getUserTenantMemberships(actor.user.id);
+    const profile = await accessProfile(actor.user);
+    const { memberships } = profile;
     const isPlatformAdmin = actor.role === 'platform_admin';
     res.json({
       user: {
         ...actor.user,
         lastLoginAt: actor.user.lastLoginAt ? actor.user.lastLoginAt.toISOString() : null,
         createdAt: actor.user.createdAt.toISOString(),
-        memberships,
+        ...profile,
       },
       isPlatformAdmin,
       memberships,
@@ -587,13 +581,13 @@ v1Router.get('/me', async (req: AuthRequest, res) => {
 v1Router.post('/auth/logout', async (req: AuthRequest, res) => {
   try {
     revokeSessionToken(req.user?.jti, req.user?.exp);
-    const actor = await resolveActor(req).catch(() => null);
+    const actor = req.user ? { user: req.user } : null;
     if (actor) {
       await writeAuditLog({
         actorEmail: actor.user.username || actor.user.email,
         action: 'AUTH_LOGOUT',
         resourceType: 'user',
-        resourceId: String(actor.user.id),
+        resourceId: actor.user.uid,
         summary: `User "${actor.user.username}" signed out.`,
       }).catch(() => undefined);
     }
@@ -605,7 +599,7 @@ v1Router.post('/auth/logout', async (req: AuthRequest, res) => {
 
 v1Router.get('/dashboard/summary', async (req: AuthRequest, res) => {
   try {
-    const actor = await checkPermissionOrDeny(req, res, 'workspace:read');
+    const actor = await checkPermissionOrDeny(req, res, 'dashboard:read');
     if (!actor) return;
     const tenantId = parseOptionalId(req.query.tenantId);
     const pipelineId = parseOptionalId(req.query.pipelineId);
@@ -641,7 +635,7 @@ v1Router.get('/dashboard/summary', async (req: AuthRequest, res) => {
 
 v1Router.get('/dashboard/trends', async (req: AuthRequest, res) => {
   try {
-    const actor = await checkPermissionOrDeny(req, res, 'workspace:read');
+    const actor = await checkPermissionOrDeny(req, res, 'dashboard:read');
     if (!actor) return;
     const tenantId = parseOptionalId(req.query.tenantId);
     const pipelineId = parseOptionalId(req.query.pipelineId);
@@ -866,17 +860,13 @@ v1Router.post('/users', async (req: AuthRequest, res) => {
       sendError(res, 400, parsed.error.issues[0]?.message ?? 'Invalid user payload.');
       return;
     }
-    // Only platform_admin may assign platform_admin role or assign arbitrary tenants.
-    const isPlatformAdmin = actor.role === 'platform_admin';
-    if (!isPlatformAdmin && parsed.data.role === 'platform_admin') {
-      sendError(res, 403, 'Only an administrator can grant the platform_admin role.');
+    if (!actor.canGrant(parsed.data.role)) {
+      denyGrant(res);
       return;
     }
-    for (const assign of parsed.data.tenantAssignments) {
-      if (!canAccessTenant(actor.tenantScope, assign.tenantId)) {
-        denyTenant(res);
-        return;
-      }
+    if (!assignmentsAllowed(actor, parsed.data.tenantAssignments)) {
+      denyGrant(res);
+      return;
     }
 
     const normalizedUsername = parsed.data.username.trim().toLowerCase();
@@ -902,8 +892,8 @@ v1Router.post('/users', async (req: AuthRequest, res) => {
       }
     } else {
       authWarning = isLdapConfigured()
-        ? 'LDAP user created. Sign-in requires live Active Directory bind transport to be enabled.'
-        : 'LDAP user created for future Active Directory authentication (LDAP_URL is not configured yet).';
+        ? 'LDAP account created. This user signs in with directory credentials; no local password is stored.'
+        : 'LDAP account created. Sign-in stays unavailable until LDAP_URL is configured.';
     }
 
     const created = await createUserRecord({
@@ -961,16 +951,13 @@ v1Router.patch('/users/:id', async (req: AuthRequest, res) => {
       sendError(res, 404, 'User not found.');
       return;
     }
-    if (actor.role !== 'platform_admin') {
-      if (target.role === 'platform_admin' || parsed.data.role === 'platform_admin') {
-        sendError(res, 403, 'Only an administrator can modify platform_admin users or roles.');
-        return;
-      }
-      const targetMemberships = await getUserTenantMemberships(target.id);
-      if (!targetMemberships.some((m) => canAccessTenant(actor.tenantScope, m.tenantId))) {
-        denyTenant(res);
-        return;
-      }
+    if (!(await mayManageUser(actor, target))) {
+      sendError(res, 403, 'You cannot manage this account.');
+      return;
+    }
+    if (parsed.data.role && parsed.data.role !== target.role && !actor.canGrant(parsed.data.role)) {
+      denyGrant(res);
+      return;
     }
     const updated = await updateUserRecord(id, parsed.data);
     if (!updated) {
@@ -1017,16 +1004,9 @@ v1Router.patch('/users/:id/password', async (req: AuthRequest, res) => {
       sendError(res, 404, 'User not found.');
       return;
     }
-    if (actor.role !== 'platform_admin') {
-      if (target.role === 'platform_admin') {
-        sendError(res, 403, 'Only an administrator can reset a platform_admin password.');
-        return;
-      }
-      const targetMemberships = await getUserTenantMemberships(target.id);
-      if (!targetMemberships.some((m) => canAccessTenant(actor.tenantScope, m.tenantId))) {
-        denyTenant(res);
-        return;
-      }
+    if (!(await mayManageUser(actor, target))) {
+      sendError(res, 403, 'You cannot manage this account.');
+      return;
     }
     if (target.authProvider === 'ldap') {
       sendError(res, 400, 'LDAP / Active Directory passwords must be changed in your directory server.');
@@ -1056,17 +1036,7 @@ v1Router.patch('/users/:id/role', async (req: AuthRequest, res) => {
     const actor = await checkPermissionOrDeny(req, res, 'user:manage');
     if (!actor) return;
     const id = parseOptionalId(req.params.id);
-    const roleSchema = z.object({
-      role: z.enum([
-        'platform_admin',
-        'tenant_admin',
-        'data_engineer',
-        'operator',
-        'data_analyst',
-        'data_steward',
-        'auditor',
-      ]),
-    });
+    const roleSchema = z.object({ role: userRoleEnum });
     const parsed = roleSchema.safeParse(req.body);
     if (!id || !parsed.success) {
       sendError(res, 400, 'Invalid role update request.');
@@ -1077,16 +1047,9 @@ v1Router.patch('/users/:id/role', async (req: AuthRequest, res) => {
       sendError(res, 404, 'User not found.');
       return;
     }
-    if (actor.role !== 'platform_admin') {
-      if (target.role === 'platform_admin' || parsed.data.role === 'platform_admin') {
-        sendError(res, 403, 'Only an administrator can manage platform_admin roles.');
-        return;
-      }
-      const targetMemberships = await getUserTenantMemberships(target.id);
-      if (!targetMemberships.some((m) => canAccessTenant(actor.tenantScope, m.tenantId))) {
-        denyTenant(res);
-        return;
-      }
+    if (!(await mayManageUser(actor, target)) || !actor.canGrant(parsed.data.role)) {
+      denyGrant(res);
+      return;
     }
     const updated = await updateUserRole(id, parsed.data.role);
     if (!updated) {
@@ -1121,11 +1084,13 @@ v1Router.patch('/users/:id/tenants', async (req: AuthRequest, res) => {
       sendError(res, 404, 'User not found.');
       return;
     }
-    for (const a of parsed.data.assignments) {
-      if (!canAccessTenant(actor.tenantScope, a.tenantId)) {
-        denyTenant(res);
-        return;
-      }
+    if (target.role === 'platform_admin' && actor.role !== 'platform_admin') {
+      sendError(res, 403, 'You cannot manage this account.');
+      return;
+    }
+    if (!assignmentsAllowed(actor, parsed.data.assignments)) {
+      denyGrant(res);
+      return;
     }
     const allowedTenantIds = actor.tenantScope.mode === 'ids' ? actor.tenantScope.tenantIds : undefined;
     const memberships = await replaceUserTenantAssignments(
@@ -1160,6 +1125,15 @@ v1Router.delete('/users/:id/tenants/:tenantId', async (req: AuthRequest, res) =>
       denyTenant(res);
       return;
     }
+    const target = await getUserById(id);
+    if (!target) {
+      sendError(res, 404, 'User not found.');
+      return;
+    }
+    if (target.role === 'platform_admin' && actor.role !== 'platform_admin') {
+      sendError(res, 403, 'You cannot manage this account.');
+      return;
+    }
     const deleted = await removeUserTenantAssignment(id, tenantId);
     if (!deleted) {
       sendError(res, 404, 'Tenant membership not found.');
@@ -1182,7 +1156,7 @@ v1Router.delete('/users/:id/tenants/:tenantId', async (req: AuthRequest, res) =>
 // Connections
 v1Router.get('/connections', async (req: AuthRequest, res) => {
   try {
-    const actor = await checkPermissionOrDeny(req, res, 'workspace:read');
+    const actor = await checkPermissionOrDeny(req, res, 'connection:read');
     if (!actor) return;
     const tenantId = parseOptionalId(req.query.tenantId);
     if (tenantId !== undefined && !canAccessTenant(actor.tenantScope, tenantId)) {
@@ -1284,7 +1258,7 @@ v1Router.post('/connections/:id/test', async (req: AuthRequest, res) => {
 
 v1Router.delete('/connections/:id', async (req: AuthRequest, res) => {
   try {
-    const actor = await checkPermissionOrDeny(req, res, 'connection:write');
+    const actor = await checkPermissionOrDeny(req, res, 'connection:delete');
     if (!actor) return;
     const id = parseOptionalId(req.params.id);
     if (!id) {
@@ -1331,7 +1305,7 @@ v1Router.delete('/connections/:id', async (req: AuthRequest, res) => {
 // Metadata discovery & live preview (live Python Data Plane worker, with real PostgreSQL catalog fallback when worker is unconfigured)
 v1Router.get('/connections/:id/databases', async (req: AuthRequest, res) => {
   try {
-    const actor = await checkPermissionOrDeny(req, res, 'workspace:read');
+    const actor = await checkPermissionOrDeny(req, res, 'connection:read');
     if (!actor) return;
     const id = parseOptionalId(req.params.id);
     if (!id) {
@@ -1399,7 +1373,7 @@ v1Router.get('/connections/:id/databases', async (req: AuthRequest, res) => {
 
 v1Router.get('/connections/:id/objects', async (req: AuthRequest, res) => {
   try {
-    const actor = await checkPermissionOrDeny(req, res, 'workspace:read');
+    const actor = await checkPermissionOrDeny(req, res, 'connection:read');
     if (!actor) return;
     const id = parseOptionalId(req.params.id);
     const database = typeof req.query.database === 'string' ? req.query.database.trim() : '';
@@ -1505,7 +1479,7 @@ v1Router.get('/connections/:id/objects', async (req: AuthRequest, res) => {
 
 v1Router.get('/connections/:id/objects/:objectId/parameters', async (req: AuthRequest, res) => {
   try {
-    const actor = await checkPermissionOrDeny(req, res, 'workspace:read');
+    const actor = await checkPermissionOrDeny(req, res, 'connection:read');
     if (!actor) return;
     const id = parseOptionalId(req.params.id);
     const objectId = decodeURIComponent(req.params.objectId || '').trim();
@@ -1563,7 +1537,7 @@ v1Router.get('/connections/:id/objects/:objectId/parameters', async (req: AuthRe
 
 v1Router.post('/connections/:id/validate-procedure', async (req: AuthRequest, res) => {
   try {
-    const actor = await checkPermissionOrDeny(req, res, 'workspace:read');
+    const actor = await checkPermissionOrDeny(req, res, 'connection:read');
     if (!actor) return;
     const id = parseOptionalId(req.params.id);
     if (!id) {
@@ -1630,7 +1604,7 @@ v1Router.post('/connections/:id/validate-procedure', async (req: AuthRequest, re
 
 v1Router.get('/connections/:id/objects/:objectId/columns', async (req: AuthRequest, res) => {
   try {
-    const actor = await checkPermissionOrDeny(req, res, 'workspace:read');
+    const actor = await checkPermissionOrDeny(req, res, 'connection:read');
     if (!actor) return;
     const id = parseOptionalId(req.params.id);
     const objectId = decodeURIComponent(req.params.objectId || '').trim();
@@ -1724,7 +1698,7 @@ v1Router.get('/connections/:id/objects/:objectId/columns', async (req: AuthReque
 
 v1Router.post('/connections/:id/preview', async (req: AuthRequest, res) => {
   try {
-    const actor = await checkPermissionOrDeny(req, res, 'workspace:read');
+    const actor = await checkPermissionOrDeny(req, res, 'connection:read', 'connection:preview');
     if (!actor) return;
     const id = parseOptionalId(req.params.id);
     const parsed = connectionPreviewSchema.safeParse(req.body ?? {});
@@ -1787,7 +1761,7 @@ v1Router.post('/connections/:id/preview', async (req: AuthRequest, res) => {
 
 v1Router.post('/connections/:id/validate-source', async (req: AuthRequest, res) => {
   try {
-    const actor = await checkPermissionOrDeny(req, res, 'workspace:read');
+    const actor = await checkPermissionOrDeny(req, res, 'connection:read');
     if (!actor) return;
     const id = parseOptionalId(req.params.id);
     if (!id) {
@@ -1972,7 +1946,7 @@ v1Router.post('/connections/:id/validate-source', async (req: AuthRequest, res) 
 // Metadata & Schema Drift
 v1Router.get('/metadata', async (req: AuthRequest, res) => {
   try {
-    const actor = await checkPermissionOrDeny(req, res, 'workspace:read');
+    const actor = await checkPermissionOrDeny(req, res, 'catalog:read');
     if (!actor) return;
     const tenantId = parseOptionalId(req.query.tenantId);
     if (tenantId !== undefined && !canAccessTenant(actor.tenantScope, tenantId)) {
@@ -1992,7 +1966,7 @@ v1Router.get('/metadata', async (req: AuthRequest, res) => {
 // Pipelines & Versions
 v1Router.get('/pipelines', async (req: AuthRequest, res) => {
   try {
-    const actor = await checkPermissionOrDeny(req, res, 'workspace:read');
+    const actor = await checkPermissionOrDeny(req, res, 'pipeline:read');
     if (!actor) return;
     const tenantId = parseOptionalId(req.query.tenantId);
     if (tenantId !== undefined && !canAccessTenant(actor.tenantScope, tenantId)) {
@@ -2008,7 +1982,7 @@ v1Router.get('/pipelines', async (req: AuthRequest, res) => {
 
 v1Router.post('/pipelines', async (req: AuthRequest, res) => {
   try {
-    const actor = await checkPermissionOrDeny(req, res, 'pipeline:write');
+    const actor = await checkPermissionOrDeny(req, res, 'pipeline:create');
     if (!actor) return;
     const parsed = createPipelineSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -2089,7 +2063,7 @@ v1Router.post('/pipelines/:id/publish', async (req: AuthRequest, res) => {
 
 v1Router.get('/pipeline-versions', async (req: AuthRequest, res) => {
   try {
-    const actor = await checkPermissionOrDeny(req, res, 'workspace:read');
+    const actor = await checkPermissionOrDeny(req, res, 'pipeline:read');
     if (!actor) return;
     const pipelineId = parseOptionalId(req.query.pipelineId);
     if (pipelineId !== undefined) {
@@ -2120,7 +2094,7 @@ v1Router.get('/pipeline-templates', (_req: AuthRequest, res) => {
 
 v1Router.get('/pipelines/:id/versions/diff', async (req: AuthRequest, res) => {
   try {
-    const actor = await checkPermissionOrDeny(req, res, 'workspace:read');
+    const actor = await checkPermissionOrDeny(req, res, 'pipeline:read');
     if (!actor) return;
     const pipelineId = parseOptionalId(req.params.id);
     const baseVersion = parseOptionalId(req.query.base);
@@ -2307,7 +2281,7 @@ v1Router.post('/pipelines/:id/backfill', async (req: AuthRequest, res) => {
 // Executions
 v1Router.get('/executions', async (req: AuthRequest, res) => {
   try {
-    const actor = await checkPermissionOrDeny(req, res, 'workspace:read');
+    const actor = await checkPermissionOrDeny(req, res, 'execution:read');
     if (!actor) return;
     const tenantId = parseOptionalId(req.query.tenantId);
     const pipelineId = parseOptionalId(req.query.pipelineId);
@@ -2429,7 +2403,7 @@ v1Router.post('/pipelines/:id/execute', async (req: AuthRequest, res) => {
 // Data Quality
 v1Router.get('/quality-rules', async (req: AuthRequest, res) => {
   try {
-    const actor = await checkPermissionOrDeny(req, res, 'workspace:read');
+    const actor = await checkPermissionOrDeny(req, res, 'quality:read');
     if (!actor) return;
     const tenantId = parseOptionalId(req.query.tenantId);
     if (tenantId !== undefined && !canAccessTenant(actor.tenantScope, tenantId)) {
@@ -2474,7 +2448,7 @@ v1Router.post('/quality-rules', async (req: AuthRequest, res) => {
 // Observability & Audit
 v1Router.get('/logs', async (req: AuthRequest, res) => {
   try {
-    const actor = await checkPermissionOrDeny(req, res, 'audit:read');
+    const actor = await checkPermissionOrDeny(req, res, 'logs:read');
     if (!actor) return;
     const tenantId = parseOptionalId(req.query.tenantId);
     if (tenantId !== undefined && !canAccessTenant(actor.tenantScope, tenantId)) {
@@ -2570,7 +2544,7 @@ v1Router.put('/settings/:key', async (req: AuthRequest, res) => {
 // Phase 4: Workers, Live Airflow DAG Sync & Alerting Webhooks
 v1Router.get('/workers', async (req: AuthRequest, res) => {
   try {
-    const actor = await checkPermissionOrDeny(req, res, 'workspace:read');
+    const actor = await checkPermissionOrDeny(req, res, 'infrastructure:read');
     if (!actor) return;
     const workers = await listWorkers();
     res.json({ workers });
@@ -2581,7 +2555,7 @@ v1Router.get('/workers', async (req: AuthRequest, res) => {
 
 v1Router.get('/airflow/dags', async (req: AuthRequest, res) => {
   try {
-    const actor = await checkPermissionOrDeny(req, res, 'workspace:read');
+    const actor = await checkPermissionOrDeny(req, res, 'schedule:read');
     if (!actor) return;
     const tenantId = parseOptionalId(req.query.tenantId);
     if (tenantId !== undefined && !canAccessTenant(actor.tenantScope, tenantId)) {
@@ -2614,7 +2588,10 @@ v1Router.post('/airflow/sync', async (req: AuthRequest, res) => {
   try {
     const actor = await checkPermissionOrDeny(req, res, 'execution:trigger');
     if (!actor) return;
-    const [pipelineRows, remote] = await Promise.all([listPipelines(), fetchAirflowDags()]);
+    const [pipelineRows, remote] = await Promise.all([
+      listPipelines(undefined, actor.tenantScope),
+      fetchAirflowDags(),
+    ]);
     const rows = reconcileAirflowDags(
       pipelineRows,
       remote.configured && remote.ok ? remote.dags : null,
@@ -2663,6 +2640,11 @@ v1Router.post('/airflow/dags/:dagId/trigger', async (req: AuthRequest, res) => {
       sendError(res, 400, 'Invalid DAG identifier.');
       return;
     }
+    const pipeline = await pipelineForDag(dagId, actor.tenantScope);
+    if (!pipeline) {
+      sendError(res, 404, 'Pipeline DAG not found in your tenant scope.');
+      return;
+    }
     const result = await triggerAirflowDag(dagId, { triggeredBy: actor.user.email });
     await writeAuditLog({
       actorEmail: actor.user.email,
@@ -2680,12 +2662,17 @@ v1Router.post('/airflow/dags/:dagId/trigger', async (req: AuthRequest, res) => {
 
 v1Router.patch('/airflow/dags/:dagId/pause', async (req: AuthRequest, res) => {
   try {
-    const actor = await checkPermissionOrDeny(req, res, 'pipeline:publish');
+    const actor = await checkPermissionOrDeny(req, res, 'schedule:write');
     if (!actor) return;
     const dagId = req.params.dagId.replace(/[^a-zA-Z0-9_.-]/g, '');
     const parsed = z.object({ isPaused: z.boolean() }).safeParse(req.body);
     if (!dagId || !parsed.success) {
       sendError(res, 400, 'Valid DAG identifier and isPaused boolean are required.');
+      return;
+    }
+    const pipeline = await pipelineForDag(dagId, actor.tenantScope);
+    if (!pipeline) {
+      sendError(res, 404, 'Pipeline DAG not found in your tenant scope.');
       return;
     }
     const result = await setAirflowDagPaused(dagId, parsed.data.isPaused);
@@ -2705,7 +2692,7 @@ v1Router.patch('/airflow/dags/:dagId/pause', async (req: AuthRequest, res) => {
 
 v1Router.get('/alerts/channels', async (req: AuthRequest, res) => {
   try {
-    const actor = await checkPermissionOrDeny(req, res, 'settings:manage');
+    const actor = await checkPermissionOrDeny(req, res, 'alerts:manage');
     if (!actor) return;
     const channels = await listAlertChannels();
     res.json({ channels });
@@ -2716,7 +2703,7 @@ v1Router.get('/alerts/channels', async (req: AuthRequest, res) => {
 
 v1Router.post('/alerts/channels', async (req: AuthRequest, res) => {
   try {
-    const actor = await checkPermissionOrDeny(req, res, 'settings:manage');
+    const actor = await checkPermissionOrDeny(req, res, 'alerts:manage');
     if (!actor) return;
     const parsed = createAlertChannelSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -2744,7 +2731,7 @@ v1Router.post('/alerts/channels', async (req: AuthRequest, res) => {
 
 v1Router.post('/alerts/channels/:id/test', async (req: AuthRequest, res) => {
   try {
-    const actor = await checkPermissionOrDeny(req, res, 'settings:manage');
+    const actor = await checkPermissionOrDeny(req, res, 'alerts:manage');
     if (!actor) return;
     const id = req.params.id.replace(/[^a-zA-Z0-9_-]/g, '');
     const record = await getAlertChannelForDispatch(id);
@@ -2777,7 +2764,7 @@ v1Router.post('/alerts/channels/:id/test', async (req: AuthRequest, res) => {
 
 v1Router.delete('/alerts/channels/:id', async (req: AuthRequest, res) => {
   try {
-    const actor = await checkPermissionOrDeny(req, res, 'settings:manage');
+    const actor = await checkPermissionOrDeny(req, res, 'alerts:manage');
     if (!actor) return;
     const id = req.params.id.replace(/[^a-zA-Z0-9_-]/g, '');
     const removed = await deleteAlertChannel(id, actor.user.email);
@@ -2801,7 +2788,7 @@ v1Router.delete('/alerts/channels/:id', async (req: AuthRequest, res) => {
 // Phase 5: Column-Level Lineage, Automated Schema Drift Polling & Data Contracts
 v1Router.get('/lineage/graph', async (req: AuthRequest, res) => {
   try {
-    const actor = await checkPermissionOrDeny(req, res, 'workspace:read');
+    const actor = await checkPermissionOrDeny(req, res, 'catalog:read');
     if (!actor) return;
     const [pipelineRows, assets] = await Promise.all([
       listPipelines(undefined, actor.tenantScope),
@@ -2855,7 +2842,7 @@ v1Router.post('/lineage/parse', (req: AuthRequest, res) => {
 
 v1Router.get('/schema-drift/status', async (req: AuthRequest, res) => {
   try {
-    const actor = await checkPermissionOrDeny(req, res, 'workspace:read');
+    const actor = await checkPermissionOrDeny(req, res, 'catalog:read');
     if (!actor) return;
     const [changes, pollState] = await Promise.all([
       listSchemaChanges(undefined, actor.tenantScope),
@@ -2886,7 +2873,7 @@ v1Router.post('/schema-drift/poll', async (req: AuthRequest, res) => {
       return;
     }
 
-    const assets = await listMetadataAssets();
+    const assets = await listMetadataAssets(undefined, actor.tenantScope);
     let newDriftsDetected = 0;
 
     if (parsed.data.observedTable) {
@@ -2900,6 +2887,10 @@ v1Router.post('/schema-drift/poll', async (req: AuthRequest, res) => {
       );
       if (!baseline) {
         sendError(res, 404, 'Matching baseline table not found in metadata catalog.');
+        return;
+      }
+      if (!canAccessTenant(actor.tenantScope, baseline.tenantId)) {
+        denyTenant(res);
         return;
       }
       const drifts = diffTableSchemas(baseline.columnsJson, obs.columns);
@@ -2969,7 +2960,7 @@ v1Router.patch('/schema-changes/:id/resolve', async (req: AuthRequest, res) => {
       sendError(res, 400, 'Valid schema change id and resolutionStatus are required.');
       return;
     }
-    const updated = await resolveSchemaChange(id, parsed.data.resolutionStatus);
+    const updated = await resolveSchemaChange(id, parsed.data.resolutionStatus, actor.tenantScope);
     if (!updated) {
       sendError(res, 404, 'Schema change not found.');
       return;
@@ -2990,7 +2981,7 @@ v1Router.patch('/schema-changes/:id/resolve', async (req: AuthRequest, res) => {
 
 v1Router.get('/contracts', async (req: AuthRequest, res) => {
   try {
-    const actor = await checkPermissionOrDeny(req, res, 'workspace:read');
+    const actor = await checkPermissionOrDeny(req, res, 'quality:read');
     if (!actor) return;
     const [contracts, assets, executions, changes] = await Promise.all([
       listDataContracts(),
@@ -3020,9 +3011,9 @@ v1Router.post('/contracts', async (req: AuthRequest, res) => {
     }
     const created = await createDataContract(parsed.data, actor.user.email);
     const [assets, executions, changes] = await Promise.all([
-      listMetadataAssets(),
-      listExecutions(),
-      listSchemaChanges(),
+      listMetadataAssets(undefined, actor.tenantScope),
+      listExecutions(undefined, actor.tenantScope),
+      listSchemaChanges(undefined, actor.tenantScope),
     ]);
     const evaluation = evaluateDataContract(created, assets, executions, changes);
     const updated = await updateDataContractEvaluation(created.id, evaluation, actor.user.email);
@@ -3046,9 +3037,9 @@ v1Router.post('/contracts/:id/evaluate', async (req: AuthRequest, res) => {
     const id = req.params.id.replace(/[^a-zA-Z0-9_-]/g, '');
     const [contracts, assets, executions, changes] = await Promise.all([
       listDataContracts(),
-      listMetadataAssets(),
-      listExecutions(),
-      listSchemaChanges(),
+      listMetadataAssets(undefined, actor.tenantScope),
+      listExecutions(undefined, actor.tenantScope),
+      listSchemaChanges(undefined, actor.tenantScope),
     ]);
     const target = contracts.find((c) => c.id === id);
     if (!target) {
@@ -3096,9 +3087,10 @@ v1Router.delete('/contracts/:id', async (req: AuthRequest, res) => {
 // Phase 6: CDC Log Readers, Git Integration & Environment Promotion Approvals
 v1Router.get('/cdc/streams', async (req: AuthRequest, res) => {
   try {
-    const actor = await checkPermissionOrDeny(req, res, 'workspace:read');
+    const actor = await checkPermissionOrDeny(req, res, 'execution:read');
     if (!actor) return;
-    const streams = await listCdcStreams();
+    const allowed = await scopedPipelineIds(actor.tenantScope);
+    const streams = (await listCdcStreams()).filter((stream) => allowed.has(stream.pipelineId));
     res.json({
       workerConfigured: Boolean(process.env['ETL_WORKER_API_URL']?.trim()),
       streams,
@@ -3115,6 +3107,12 @@ v1Router.post('/cdc/streams', async (req: AuthRequest, res) => {
     const parsed = createCdcStreamSchema.safeParse(req.body);
     if (!parsed.success) {
       sendError(res, 400, parsed.error.issues[0]?.message ?? 'Invalid CDC stream payload.');
+      return;
+    }
+    const pipelineId = parseOptionalId(parsed.data.pipelineId);
+    const pipeline = pipelineId ? await getPipelineById(pipelineId) : null;
+    if (!pipeline || !canAccessTenant(actor.tenantScope, pipeline.tenantId)) {
+      sendError(res, 404, 'Pipeline not found.');
       return;
     }
     const stream = await createCdcStream(parsed.data, actor.user.email);
@@ -3136,9 +3134,10 @@ v1Router.post('/cdc/streams/:id/poll', async (req: AuthRequest, res) => {
     const actor = await checkPermissionOrDeny(req, res, 'execution:trigger');
     if (!actor) return;
     const id = req.params.id.replace(/[^a-zA-Z0-9_-]/g, '');
+    const allowed = await scopedPipelineIds(actor.tenantScope);
     const streams = await listCdcStreams();
     const target = streams.find((s) => s.id === id);
-    if (!target) {
+    if (!target || !allowed.has(target.pipelineId)) {
       sendError(res, 404, 'CDC stream not found.');
       return;
     }
@@ -3179,6 +3178,12 @@ v1Router.delete('/cdc/streams/:id', async (req: AuthRequest, res) => {
     const actor = await checkPermissionOrDeny(req, res, 'pipeline:write');
     if (!actor) return;
     const id = req.params.id.replace(/[^a-zA-Z0-9_-]/g, '');
+    const allowed = await scopedPipelineIds(actor.tenantScope);
+    const existing = (await listCdcStreams()).find((stream) => stream.id === id);
+    if (!existing || !allowed.has(existing.pipelineId)) {
+      sendError(res, 404, 'CDC stream not found.');
+      return;
+    }
     const removed = await deleteCdcStream(id, actor.user.email);
     if (!removed) {
       sendError(res, 404, 'CDC stream not found.');
@@ -3253,7 +3258,7 @@ v1Router.put('/git/config', async (req: AuthRequest, res) => {
 
 v1Router.get('/git/export/:pipelineId', async (req: AuthRequest, res) => {
   try {
-    const actor = await checkPermissionOrDeny(req, res, 'workspace:read');
+    const actor = await checkPermissionOrDeny(req, res, 'pipeline:read');
     if (!actor) return;
     const pipelineId = parseOptionalId(req.params.pipelineId);
     if (!pipelineId) {
@@ -3354,9 +3359,10 @@ v1Router.post('/git/sync', async (req: AuthRequest, res) => {
 
 v1Router.get('/promotions', async (req: AuthRequest, res) => {
   try {
-    const actor = await checkPermissionOrDeny(req, res, 'workspace:read');
+    const actor = await checkPermissionOrDeny(req, res, 'pipeline:read');
     if (!actor) return;
-    const requests = await listPromotionRequests();
+    const allowed = await scopedPipelineIds(actor.tenantScope);
+    const requests = (await listPromotionRequests()).filter((request) => allowed.has(request.pipelineId));
     res.json({ promotions: requests });
   } catch (error) {
     sendError(res, 500, error instanceof Error ? error.message : 'Failed to load promotion requests.');
@@ -3372,7 +3378,7 @@ v1Router.post('/promotions', async (req: AuthRequest, res) => {
       sendError(res, 400, parsed.error.issues[0]?.message ?? 'Invalid promotion request.');
       return;
     }
-    const pipelineRows = await listPipelines();
+    const pipelineRows = await listPipelines(undefined, actor.tenantScope);
     const pipeline = pipelineRows.find((p) => p.id === parsed.data.pipelineId);
     if (!pipeline) {
       sendError(res, 404, 'Pipeline not found.');
@@ -3418,9 +3424,10 @@ v1Router.post('/promotions/:id/approve', async (req: AuthRequest, res) => {
       sendError(res, 400, parsed.error.issues[0]?.message ?? 'Invalid review payload.');
       return;
     }
+    const allowed = await scopedPipelineIds(actor.tenantScope);
     const requests = await listPromotionRequests();
     const target = requests.find((r) => r.id === id);
-    if (!target) {
+    if (!target || !allowed.has(target.pipelineId)) {
       sendError(res, 404, 'Promotion request not found.');
       return;
     }
@@ -3468,9 +3475,10 @@ v1Router.post('/promotions/:id/promote', async (req: AuthRequest, res) => {
     const actor = await checkPermissionOrDeny(req, res, 'pipeline:publish');
     if (!actor) return;
     const id = req.params.id.replace(/[^a-zA-Z0-9_-]/g, '');
+    const allowed = await scopedPipelineIds(actor.tenantScope);
     const requests = await listPromotionRequests();
     const target = requests.find((r) => r.id === id);
-    if (!target) {
+    if (!target || !allowed.has(target.pipelineId)) {
       sendError(res, 404, 'Promotion request not found.');
       return;
     }
@@ -3481,6 +3489,11 @@ v1Router.post('/promotions/:id/promote', async (req: AuthRequest, res) => {
     const pipelineId = parseOptionalId(target.pipelineId);
     if (!pipelineId) {
       sendError(res, 400, 'Invalid pipeline reference on promotion request.');
+      return;
+    }
+    const existingPipeline = await getPipelineById(pipelineId);
+    if (!existingPipeline || !canAccessTenant(actor.tenantScope, existingPipeline.tenantId)) {
+      sendError(res, 404, 'Target pipeline no longer exists.');
       return;
     }
     const promotedPipeline = await promotePipelineEnvironment(pipelineId, target.toEnvironment);

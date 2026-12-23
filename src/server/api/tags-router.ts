@@ -1,7 +1,8 @@
 import { Router, type Response } from 'express';
 import { z } from 'zod';
 import { type AuthRequest } from '../../middleware/auth.ts';
-import { resolveTenantScopeForUser } from '../middleware/tenant-scope.ts';
+import { authorize } from '../middleware/access.ts';
+import { canAccessTenant, type TenantScopeFilter } from '../middleware/tenant-scope.ts';
 import {
   ALLOWED_ENTITY_TYPES,
   ALLOWED_TAG_COLORS,
@@ -14,17 +15,22 @@ import {
   updateTag,
 } from '../repositories/tags-repo.ts';
 import {
-  upsertUserFromToken,
   listAuditLogs,
   listConnections,
   listExecutions,
   listPipelines,
 } from '../repositories/platform-repo.ts';
-import { listRuntimeNotifications } from '../repositories/enterprise-repo.ts';
+import { listRuntimeNotifications, updateRuntimeNotificationStatus } from '../repositories/enterprise-repo.ts';
+import {
+  loadNotificationReadSet,
+  persistNotificationReadSet,
+} from '../infrastructure/notification-read-store.ts';
+import { runtimeComponentDisplayName } from '../../shared/lib/runtime-display.ts';
+import { inspectLocalPythonRuntime } from '../infrastructure/runtime-inspector.ts';
+import { RUNTIME_PACKAGES } from '../domain/component-registry.ts';
 import type {
   NotificationFeedItemDTO,
   TagEntityType,
-  UserRole,
 } from '../../shared/types/platform.ts';
 
 export const tagsAndNotificationsRouter = Router();
@@ -53,12 +59,22 @@ function sendErr(res: Response, status: number, error: string) {
   res.status(status).json({ error });
 }
 
+function tagVisible(scope: TenantScopeFilter, tenantId: number | null | undefined) {
+  return tenantId == null || canAccessTenant(scope, tenantId);
+}
+
 tagsAndNotificationsRouter.get('/tags', async (req: AuthRequest, res) => {
   try {
+    const actor = await authorize(req, res, 'workspace:read');
+    if (!actor) return;
     const rawTenant = typeof req.query.tenantId === 'string' ? Number(req.query.tenantId) : undefined;
     const tenantId = rawTenant && Number.isInteger(rawTenant) && rawTenant > 0 ? rawTenant : null;
+    if (tenantId && !canAccessTenant(actor.tenantScope, tenantId)) {
+      sendErr(res, 403, 'Forbidden: You do not have access to this tenant.');
+      return;
+    }
     const search = typeof req.query.search === 'string' ? req.query.search : undefined;
-    const items = await listTags({ tenantId, search });
+    const items = (await listTags({ tenantId, search })).filter((tag) => tagVisible(actor.tenantScope, tag.tenantId));
     res.json({ tags: items });
   } catch (err) {
     sendErr(res, 500, err instanceof Error ? err.message : 'Failed to load tags.');
@@ -67,17 +83,28 @@ tagsAndNotificationsRouter.get('/tags', async (req: AuthRequest, res) => {
 
 tagsAndNotificationsRouter.post('/tags', async (req: AuthRequest, res) => {
   try {
+    const actor = await authorize(req, res, 'tags:write');
+    if (!actor) return;
     const parsed = createTagSchema.safeParse(req.body ?? {});
     if (!parsed.success) {
       sendErr(res, 400, parsed.error.issues[0]?.message ?? 'Invalid tag payload.');
       return;
     }
+    const tenantId = parsed.data.tenantId ?? null;
+    if (tenantId == null && actor.tenantScope.mode !== 'all') {
+      sendErr(res, 403, 'Only a platform administrator can create a shared tag.');
+      return;
+    }
+    if (tenantId != null && !canAccessTenant(actor.tenantScope, tenantId)) {
+      sendErr(res, 403, 'Forbidden: You do not have access to this tenant.');
+      return;
+    }
     const created = await createTag({
-      tenantId: parsed.data.tenantId ?? null,
+      tenantId,
       name: parsed.data.name,
       color: parsed.data.color,
       description: parsed.data.description ?? null,
-      createdBy: req.user?.email ?? req.user?.username ?? null,
+      createdBy: actor.user.email || actor.user.username,
     });
     res.status(201).json({ tag: created });
   } catch (err) {
@@ -87,6 +114,8 @@ tagsAndNotificationsRouter.post('/tags', async (req: AuthRequest, res) => {
 
 tagsAndNotificationsRouter.patch('/tags/:id', async (req: AuthRequest, res) => {
   try {
+    const actor = await authorize(req, res, 'tags:write');
+    if (!actor) return;
     const id = Number(req.params.id);
     if (!Number.isInteger(id) || id <= 0) {
       sendErr(res, 400, 'Invalid tag id.');
@@ -95,6 +124,11 @@ tagsAndNotificationsRouter.patch('/tags/:id', async (req: AuthRequest, res) => {
     const parsed = updateTagSchema.safeParse(req.body ?? {});
     if (!parsed.success) {
       sendErr(res, 400, parsed.error.issues[0]?.message ?? 'Invalid tag update.');
+      return;
+    }
+    const existing = (await listTags({})).find((tag) => tag.id === id);
+    if (!existing || !tagVisible(actor.tenantScope, existing.tenantId) || (existing.tenantId == null && actor.tenantScope.mode !== 'all')) {
+      sendErr(res, 404, 'Tag not found.');
       return;
     }
     const updated = await updateTag(id, parsed.data);
@@ -110,9 +144,16 @@ tagsAndNotificationsRouter.patch('/tags/:id', async (req: AuthRequest, res) => {
 
 tagsAndNotificationsRouter.delete('/tags/:id', async (req: AuthRequest, res) => {
   try {
+    const actor = await authorize(req, res, 'tags:write');
+    if (!actor) return;
     const id = Number(req.params.id);
     if (!Number.isInteger(id) || id <= 0) {
       sendErr(res, 400, 'Invalid tag id.');
+      return;
+    }
+    const existing = (await listTags({})).find((tag) => tag.id === id);
+    if (!existing || !tagVisible(actor.tenantScope, existing.tenantId) || (existing.tenantId == null && actor.tenantScope.mode !== 'all')) {
+      sendErr(res, 404, 'Tag not found.');
       return;
     }
     const removed = await deleteTag(id);
@@ -128,6 +169,8 @@ tagsAndNotificationsRouter.delete('/tags/:id', async (req: AuthRequest, res) => 
 
 tagsAndNotificationsRouter.get('/tags/assignments', async (req: AuthRequest, res) => {
   try {
+    const actor = await authorize(req, res, 'workspace:read');
+    if (!actor) return;
     const entityType = String(req.query.entityType ?? '').trim() as TagEntityType;
     if (!ALLOWED_ENTITY_TYPES.includes(entityType)) {
       sendErr(res, 400, `entityType must be one of: ${ALLOWED_ENTITY_TYPES.join(', ')}`);
@@ -147,9 +190,20 @@ tagsAndNotificationsRouter.get('/tags/assignments', async (req: AuthRequest, res
 
 tagsAndNotificationsRouter.post('/tags/assignments', async (req: AuthRequest, res) => {
   try {
+    const actor = await authorize(req, res, 'tags:write');
+    if (!actor) return;
     const parsed = assignTagSchema.safeParse(req.body ?? {});
     if (!parsed.success) {
       sendErr(res, 400, parsed.error.issues[0]?.message ?? 'Invalid tag assignment.');
+      return;
+    }
+    if (parsed.data.tenantId != null && !canAccessTenant(actor.tenantScope, parsed.data.tenantId)) {
+      sendErr(res, 403, 'Forbidden: You do not have access to this tenant.');
+      return;
+    }
+    const tag = (await listTags({})).find((item) => item.id === parsed.data.tagId);
+    if (!tag || !tagVisible(actor.tenantScope, tag.tenantId)) {
+      sendErr(res, 404, 'Tag not found.');
       return;
     }
     const ok = await assignTagToEntity({
@@ -157,7 +211,7 @@ tagsAndNotificationsRouter.post('/tags/assignments', async (req: AuthRequest, re
       entityType: parsed.data.entityType,
       entityId: parsed.data.entityId,
       tenantId: parsed.data.tenantId ?? null,
-      createdBy: req.user?.email ?? req.user?.username ?? null,
+      createdBy: actor.user.email || actor.user.username,
     });
     if (!ok) {
       sendErr(res, 404, 'Tag not found.');
@@ -171,6 +225,8 @@ tagsAndNotificationsRouter.post('/tags/assignments', async (req: AuthRequest, re
 
 tagsAndNotificationsRouter.delete('/tags/assignments', async (req: AuthRequest, res) => {
   try {
+    const actor = await authorize(req, res, 'tags:write');
+    if (!actor) return;
     const tagId = Number(req.query.tagId ?? req.body?.tagId);
     const entityType = String(req.query.entityType ?? req.body?.entityType ?? '') as TagEntityType;
     const entityId = Number(req.query.entityId ?? req.body?.entityId);
@@ -184,6 +240,11 @@ tagsAndNotificationsRouter.delete('/tags/assignments', async (req: AuthRequest, 
       sendErr(res, 400, 'tagId, entityType, and entityId are required.');
       return;
     }
+    const tag = (await listTags({})).find((item) => item.id === tagId);
+    if (!tag || !tagVisible(actor.tenantScope, tag.tenantId)) {
+      sendErr(res, 404, 'Tag not found.');
+      return;
+    }
     await unassignTagFromEntity({ tagId, entityType, entityId });
     res.json({ removed: true });
   } catch (err) {
@@ -195,43 +256,31 @@ tagsAndNotificationsRouter.delete('/tags/assignments', async (req: AuthRequest, 
 /* Unified Categorized Notifications Feed                                     */
 /* -------------------------------------------------------------------------- */
 
-const readStateByUser = new Map<string, Set<string>>();
-
-function getReadSet(userKey: string): Set<string> {
-  let set = readStateByUser.get(userKey);
-  if (!set) {
-    set = new Set<string>();
-    readStateByUser.set(userKey, set);
-  }
-  return set;
-}
-
 tagsAndNotificationsRouter.get('/notifications/feed', async (req: AuthRequest, res) => {
   try {
-    const userKey = req.user?.email || req.user?.username || 'anonymous';
-    const readSet = getReadSet(userKey);
+    const actor = await authorize(req, res, 'workspace:read');
+    if (!actor) return;
+    const userKey = actor.user.email || actor.user.username || 'anonymous';
+    const readSet = await loadNotificationReadSet(userKey);
     const rawTenant = typeof req.query.tenantId === 'string' ? Number(req.query.tenantId) : undefined;
     const tenantFilter = rawTenant && Number.isInteger(rawTenant) && rawTenant > 0 ? rawTenant : undefined;
-
-    let scope;
-    if (req.user) {
-      const dbUser = await upsertUserFromToken({
-        uid: req.user.uid,
-        username: req.user.username,
-        email: req.user.email,
-        displayName: req.user.name || req.user.username,
-      }).catch(() => null);
-      if (dbUser) {
-        scope = await resolveTenantScopeForUser(dbUser.id, dbUser.role as UserRole).catch(() => undefined);
-      }
+    if (tenantFilter && !canAccessTenant(actor.tenantScope, tenantFilter)) {
+      sendErr(res, 403, 'Forbidden: You do not have access to this tenant.');
+      return;
     }
 
-    const [executions, connections, pipelines, runtimeAlerts, audits] = await Promise.all([
-      listExecutions(tenantFilter, scope).catch(() => []),
-      listConnections(tenantFilter, scope).catch(() => []),
-      listPipelines(tenantFilter, scope).catch(() => []),
-      listRuntimeNotifications().catch(() => []),
-      listAuditLogs(tenantFilter, scope).catch(() => []),
+    const executionScope = actor.scopeFor('execution:read');
+    const connectionScope = actor.scopeFor('connection:read');
+    const pipelineScope = actor.scopeFor('pipeline:read');
+    const auditScope = actor.scopeFor('pipeline:read');
+    const runtimeScope = actor.scopeFor('runtime:read');
+    const [executions, connections, pipelines, runtimeAlerts, audits, inspection] = await Promise.all([
+      executionScope ? listExecutions(tenantFilter, executionScope).catch(() => []) : Promise.resolve([]),
+      connectionScope ? listConnections(tenantFilter, connectionScope).catch(() => []) : Promise.resolve([]),
+      pipelineScope ? listPipelines(tenantFilter, pipelineScope).catch(() => []) : Promise.resolve([]),
+      runtimeScope ? listRuntimeNotifications().catch(() => []) : Promise.resolve([]),
+      auditScope ? listAuditLogs(tenantFilter, auditScope).catch(() => []) : Promise.resolve([]),
+      runtimeScope ? inspectLocalPythonRuntime(false).catch(() => null) : Promise.resolve(null),
     ]);
 
     const feed: NotificationFeedItemDTO[] = [];
@@ -291,18 +340,25 @@ tagsAndNotificationsRouter.get('/notifications/feed', async (req: AuthRequest, r
     }
 
     for (const al of runtimeAlerts.slice(0, 15)) {
-      const id = `sys-${al.id}`;
+      const displayName = runtimeComponentDisplayName(al.componentId || al.packageName);
+      const pkg = RUNTIME_PACKAGES.find((item) => item.id === al.componentId);
+      const liveInstalled = pkg && inspection ? inspection.packages[pkg.pypiPackage] ?? null : null;
+      const installed = liveInstalled ?? al.installedVersion ?? 'not installed';
+      const id = `sys-${al.id}-${al.latestVersion}`;
       feed.push({
         id,
         category: 'system_alert',
         severity: al.isSecurityUpdate ? 'warning' : 'info',
-        title: `${al.packageName} ${al.latestVersion} available`,
-        message: al.releaseNotes || `Component ${al.componentId} has an update ready (${al.installedVersion ?? 'unknown'} → ${al.latestVersion}).`,
+        title: installed === al.latestVersion ? `${displayName} ${installed}` : `${displayName} ${installed} → ${al.latestVersion}`,
+        message:
+          installed === al.latestVersion
+            ? `${displayName} is up to date at ${installed}.`
+            : `${displayName} has an update ready (${installed} → ${al.latestVersion}).`,
         resourceType: 'runtime_update',
         resourceId: al.id,
         route: 'runtime',
         timestamp: al.createdAt || new Date().toISOString(),
-        read: al.status === 'resolved' || al.status === 'dismissed' || readSet.has(id),
+        read: al.status !== 'unread' || readSet.has(id),
       });
     }
 
@@ -333,31 +389,53 @@ tagsAndNotificationsRouter.get('/notifications/feed', async (req: AuthRequest, r
   }
 });
 
-tagsAndNotificationsRouter.patch('/notifications/feed/:id/read', (req: AuthRequest, res) => {
-  const userKey = req.user?.email || req.user?.username || 'anonymous';
+tagsAndNotificationsRouter.patch('/notifications/feed/:id/read', async (req: AuthRequest, res) => {
+  const actor = await authorize(req, res, 'workspace:read');
+  if (!actor) return;
+  const userKey = actor.user.email || actor.user.username || 'anonymous';
   const id = String(req.params.id ?? '').trim();
-  if (id) getReadSet(userKey).add(id);
-  res.json({ ok: true, id });
+  const readSet = await loadNotificationReadSet(userKey);
+  if (id) {
+    readSet.add(id);
+    await persistNotificationReadSet(userKey, readSet);
+    const runtimeMatch = /^sys-(\d+)-/.exec(id);
+    if (runtimeMatch) {
+      await updateRuntimeNotificationStatus(Number(runtimeMatch[1]), 'reviewed').catch(() => undefined);
+    }
+  }
+  res.json({ ok: true, id, unreadCount: undefined });
 });
 
 tagsAndNotificationsRouter.post('/notifications/feed/mark-all-read', async (req: AuthRequest, res) => {
-  const userKey = req.user?.email || req.user?.username || 'anonymous';
-  const set = getReadSet(userKey);
+  const actor = await authorize(req, res, 'workspace:read');
+  if (!actor) return;
+  const userKey = actor.user.email || actor.user.username || 'anonymous';
+  const set = await loadNotificationReadSet(userKey);
   const bodyIds = Array.isArray(req.body?.ids) ? req.body.ids : [];
   for (const id of bodyIds) {
     if (typeof id === 'string') set.add(id);
   }
+  const executionScope = actor.scopeFor('execution:read');
+  const connectionScope = actor.scopeFor('connection:read');
+  const pipelineScope = actor.scopeFor('pipeline:read');
+  const runtimeScope = actor.scopeFor('runtime:read');
   const [executions, connections, pipelines, runtimeAlerts, audits] = await Promise.all([
-    listExecutions().catch(() => []),
-    listConnections().catch(() => []),
-    listPipelines().catch(() => []),
-    listRuntimeNotifications().catch(() => []),
-    listAuditLogs().catch(() => []),
+    executionScope ? listExecutions(undefined, executionScope).catch(() => []) : Promise.resolve([]),
+    connectionScope ? listConnections(undefined, connectionScope).catch(() => []) : Promise.resolve([]),
+    pipelineScope ? listPipelines(undefined, pipelineScope).catch(() => []) : Promise.resolve([]),
+    runtimeScope ? listRuntimeNotifications().catch(() => []) : Promise.resolve([]),
+    pipelineScope ? listAuditLogs(undefined, pipelineScope).catch(() => []) : Promise.resolve([]),
   ]);
   for (const ex of executions.slice(0, 20)) set.add(`exec-fail-${ex.id}`);
   for (const conn of connections) set.add(`conn-issue-${conn.id}-${conn.status}`);
   for (const p of pipelines.slice(0, 12)) set.add(`sched-${p.id}-${p.scheduleCron}`);
-  for (const al of runtimeAlerts.slice(0, 15)) set.add(`sys-${al.id}`);
+  for (const al of runtimeAlerts.slice(0, 15)) {
+    set.add(`sys-${al.id}-${al.latestVersion}`);
+    if (al.status === 'unread') {
+      await updateRuntimeNotificationStatus(al.id, 'reviewed').catch(() => undefined);
+    }
+  }
   for (const au of audits.slice(0, 12)) set.add(`pipe-evt-${au.id}`);
-  res.json({ ok: true });
+  await persistNotificationReadSet(userKey, set);
+  res.json({ ok: true, unreadCount: 0 });
 });

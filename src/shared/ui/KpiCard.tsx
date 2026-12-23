@@ -44,7 +44,7 @@ export function KpiCard({
         <div className="flex items-center gap-2.5 min-w-0">
           {Icon && (
             <span
-              className={`w-9 h-9 rounded-full inline-flex items-center justify-center shrink-0 transition-transform duration-150 group-hover:scale-105 ${semantic.iconCircle}`}
+              className={`w-9 h-9 rounded-full inline-flex items-center justify-center shrink-0 transition-[transform,box-shadow,filter] duration-200 ease-out group-hover:scale-110 group-hover:-translate-y-0.5 group-hover:brightness-110 group-hover:shadow-[0_10px_18px_-12px_rgba(16,17,22,0.45)] ${semantic.iconCircle}`}
               aria-hidden="true"
             >
               <Icon className={`w-4.5 h-4.5 ${semantic.iconColor}`} strokeWidth={1.8} />

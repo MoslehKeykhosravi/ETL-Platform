@@ -2,33 +2,47 @@ import { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   Database,
-  LayoutGrid,
-  Loader2,
+  GitBranch,
   Pencil,
   PlugZap,
-  Plus,
-  RefreshCw,
-  Search,
   ShieldCheck,
-  Table2,
   Trash2,
 } from 'lucide-react';
 import { apiRequest } from '../../shared/api/client';
 import { DEMO_CONNECTIONS, DEMO_PIPELINES, DEMO_TENANTS } from '../../shared/api/demo-seed';
 import { useApp } from '../../shared/lib/app-context';
+import { downloadTableCsv } from '../../shared/lib/export-table';
 import { formatDateTime, maskSecretReference } from '../../shared/lib/format';
 import { useEntityTags } from '../../shared/lib/use-entity-tags';
-import type { ConnectionDTO, ConnectionType, TenantDTO } from '../../shared/types/platform';
+import type { ConnectionDTO, ConnectionType } from '../../shared/types/platform';
 import { Button } from '../../shared/ui/Button';
 import { ConnectorIcon } from '../../shared/ui/ConnectorIcon';
-import { SegmentedTabs } from '../../shared/ui/DataTable';
+import { CountBadge } from '../../shared/ui/CountBadge';
+import {
+  ActionIconButton,
+  AddActionButton,
+  EditSessionActions,
+  RefreshIconButton,
+  SegmentedTabs,
+  Table,
+  TableBody,
+  TableCell,
+  TableContainer,
+  TableHead,
+  TablePagination,
+  TableState,
+  TableHeaderCell,
+  TableIdCell,
+  TableRow,
+  TableToolbar,
+  type SortDirection,
+} from '../../shared/ui/DataTable';
 import { Dialog } from '../../shared/ui/Dialog';
 import { EmptyState, Field, inputClass } from '../../shared/ui/FormPrimitives';
-import { Panel } from '../../shared/ui/Panel';
-import { SectionHero } from '../../shared/ui/SectionHero';
+import { SectionHero, visibleCountLabel } from '../../shared/ui/SectionHero';
 import { Skeleton } from '../../shared/ui/Skeleton';
 import { StatusLabel } from '../../shared/ui/StatusLabel';
-import { TagFilterBar, TagList, TagPicker } from '../../shared/ui/TagManager';
+import { TagFilterBar } from '../../shared/ui/TagManager';
 
 interface ConnectorOption {
   value: ConnectionType;
@@ -80,6 +94,7 @@ interface ConnectionFormState {
   poolSize: number;
   environment: 'development' | 'test' | 'staging' | 'production';
   owner: string;
+  description: string;
 }
 
 const emptyForm: ConnectionFormState = {
@@ -98,16 +113,28 @@ const emptyForm: ConnectionFormState = {
   poolSize: 5,
   environment: 'production',
   owner: 'Data Engineering',
+  description: '',
 };
 
 export function ConnectionsPage() {
-  const { isLiveMode, globalSearch, setGlobalSearch, notify, t } = useApp();
+  const { isLiveMode, globalSearch, notify, t, can, activeTenantId, accessibleTenants } = useApp();
+  const canWrite = can('connection:write');
+  const canDelete = can('connection:delete');
+  const canTest = can('connection:test');
+  const tenants = isLiveMode
+    ? accessibleTenants.filter((tenant) => activeTenantId === 'all' || tenant.id === activeTenantId)
+    : DEMO_TENANTS;
   const [connections, setConnections] = useState<ConnectionDTO[]>([]);
-  const [tenants, setTenants] = useState<TenantDTO[]>([]);
   const [roleFilter, setRoleFilter] = useState<'all' | 'source' | 'destination' | 'both'>('all');
   const [viewMode, setViewMode] = useState<'table' | 'grid'>('table');
-  const [loading, setLoading] = useState(false);
+  const [localSearch, setLocalSearch] = useState('');
+  const [sortKey, setSortKey] = useState<'id' | 'code' | 'name' | 'status' | 'engine' | 'endpoint' | 'audit'>('id');
+  const [sortDir, setSortDir] = useState<SortDirection>('asc');
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(10);
+  const [loading, setLoading] = useState(true);
   const [createOpen, setCreateOpen] = useState(false);
+  const [viewTarget, setViewTarget] = useState<ConnectionDTO | null>(null);
   const [editTarget, setEditTarget] = useState<ConnectionDTO | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ConnectionDTO | null>(null);
   const [deleteDeps, setDeleteDeps] = useState<Array<{ id: number; code: string; name: string; role: string }>>([]);
@@ -125,20 +152,13 @@ export function ConnectionsPage() {
         ).length,
       }));
       setConnections(demoWithCounts);
-      setTenants(DEMO_TENANTS);
       return;
     }
     setLoading(true);
     try {
-      const [cRes, tRes] = await Promise.all([
-        apiRequest<{ connections: ConnectionDTO[] }>('/connections'),
-        apiRequest<{ tenants: TenantDTO[] }>('/tenants'),
-      ]);
+      const tenantQuery = typeof activeTenantId === 'number' ? `?tenantId=${activeTenantId}` : '';
+      const cRes = await apiRequest<{ connections: ConnectionDTO[] }>(`/connections${tenantQuery}`);
       setConnections(cRes.connections);
-      setTenants(tRes.tenants);
-      if (tRes.tenants[0]) {
-        setForm((prev) => ({ ...prev, tenantId: prev.tenantId || tRes.tenants[0].id }));
-      }
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Failed to load connections.', 'error');
     } finally {
@@ -148,36 +168,74 @@ export function ConnectionsPage() {
 
   useEffect(() => {
     void load();
-  }, [isLiveMode]);
+  }, [isLiveMode, activeTenantId]);
 
   const tagState = useEntityTags(
     'connection',
     connections.map((c) => c.id),
   );
 
-  const filtered = connections.filter((c) => {
-    if (roleFilter !== 'all' && c.role !== roleFilter) return false;
-    if (!tagState.matchesTagFilter(c.id)) return false;
-    const q = globalSearch.trim().toLowerCase();
-    if (!q) return true;
-    return (
-      String(c.id).includes(q) ||
-      c.name.toLowerCase().includes(q) ||
-      c.code.toLowerCase().includes(q) ||
-      c.type.toLowerCase().includes(q) ||
-      c.host.toLowerCase().includes(q) ||
-      (c.description ?? '').toLowerCase().includes(q)
-    );
-  });
+  const toggleSort = (key: typeof sortKey) => {
+    if (sortKey !== key) {
+      setSortKey(key);
+      setSortDir('asc');
+    } else {
+      setSortDir((prev) => (prev === 'asc' ? 'desc' : 'asc'));
+    }
+    setPage(1);
+  };
+
+  const filtered = connections
+    .filter((c) => {
+      if (roleFilter !== 'all' && c.role !== roleFilter) return false;
+      if (!tagState.matchesTagFilter(c.id)) return false;
+      const q = (localSearch || globalSearch).trim().toLowerCase();
+      if (!q) return true;
+      return (
+        String(c.id).includes(q) ||
+        c.name.toLowerCase().includes(q) ||
+        c.code.toLowerCase().includes(q) ||
+        c.type.toLowerCase().includes(q) ||
+        c.host.toLowerCase().includes(q) ||
+        (c.description ?? '').toLowerCase().includes(q)
+      );
+    })
+    .sort((a, b) => {
+      const dir = sortDir === 'desc' ? -1 : 1;
+      if (sortKey === 'id') return (a.id - b.id) * dir;
+      if (sortKey === 'code') return a.code.localeCompare(b.code) * dir;
+      if (sortKey === 'status') return a.status.localeCompare(b.status) * dir;
+      if (sortKey === 'engine') return `${a.type}${a.role}`.localeCompare(`${b.type}${b.role}`) * dir;
+      if (sortKey === 'endpoint') return `${a.host}:${a.port}`.localeCompare(`${b.host}:${b.port}`) * dir;
+      if (sortKey === 'audit') return (a.updatedAt ?? '').localeCompare(b.updatedAt ?? '') * dir;
+      return a.name.localeCompare(b.name) * dir;
+    });
+
+  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+  const safePage = Math.min(page, totalPages);
+  const pageRows = filtered.slice((safePage - 1) * pageSize, safePage * pageSize);
+
+  useEffect(() => {
+    setPage(1);
+  }, [roleFilter, tagState.selectedTagId, localSearch, globalSearch]);
 
   const openCreate = () => {
     setEditTarget(null);
+    setViewTarget(null);
     setDraftTestResult(null);
     setForm({ ...emptyForm, tenantId: tenants[0]?.id ?? 1 });
     setCreateOpen(true);
   };
 
+  const openView = (conn: ConnectionDTO) => {
+    setCreateOpen(false);
+    setEditTarget(null);
+    setViewTarget(conn);
+    setDraftTestResult(null);
+  };
+
   const openEdit = (conn: ConnectionDTO) => {
+    setViewTarget(conn);
     setEditTarget(conn);
     setDraftTestResult(null);
     setForm({
@@ -196,8 +254,16 @@ export function ConnectionsPage() {
       poolSize: conn.poolSize,
       environment: (conn.environment as ConnectionFormState['environment']) || 'production',
       owner: conn.owner,
+      description: conn.description ?? '',
     });
-    setCreateOpen(true);
+    setCreateOpen(false);
+  };
+
+  const cancelEdit = () => {
+    setEditTarget(null);
+    setViewTarget(null);
+    setDraftTestResult(null);
+    setForm(emptyForm);
   };
 
   const requestDelete = async (conn: ConnectionDTO) => {
@@ -268,6 +334,10 @@ export function ConnectionsPage() {
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!form.name.trim()) {
+      notify('Connection name is required.', 'warning');
+      return;
+    }
     const meta = getConnectorMeta(form.type);
 
     if (!isLiveMode) {
@@ -290,6 +360,7 @@ export function ConnectionsPage() {
                   poolSize: Number(form.poolSize),
                   environment: form.environment,
                   owner: form.owner,
+                  description: form.description,
                   updatedBy: 'preview-user',
                   updatedAt: new Date().toISOString(),
                 }
@@ -313,7 +384,7 @@ export function ConnectionsPage() {
             port: meta.isFileOrEmbedded ? 0 : Number(form.port),
             databaseName: '',
             defaultSchema: '',
-            description: '',
+            description: form.description,
             extraParams: {},
             authType: form.authType,
             username: form.username,
@@ -339,6 +410,7 @@ export function ConnectionsPage() {
       }
       setCreateOpen(false);
       setEditTarget(null);
+      setViewTarget(null);
       return;
     }
 
@@ -357,6 +429,7 @@ export function ConnectionsPage() {
           poolSize: Number(form.poolSize),
           environment: form.environment,
           owner: form.owner,
+          description: form.description,
           clearPassword: form.clearPassword,
         };
         if (form.password.trim()) payload.password = form.password;
@@ -396,6 +469,7 @@ export function ConnectionsPage() {
       }
       setCreateOpen(false);
       setEditTarget(null);
+      setViewTarget(null);
       await load();
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Failed to save connection.', 'error');
@@ -444,115 +518,360 @@ export function ConnectionsPage() {
 
   const meta = getConnectorMeta(form.type);
 
+  const renderConnectionFields = (editing: boolean) => (
+    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+      {!editing && (
+        <Field label="Tenant" htmlFor="conn-tenant">
+          <select
+            id="conn-tenant"
+            className={inputClass}
+            value={form.tenantId}
+            onChange={(e) => setForm({ ...form, tenantId: Number(e.target.value) })}
+          >
+            {tenants.map((ten) => (
+              <option key={ten.id} value={ten.id}>
+                {ten.name} ({ten.code})
+              </option>
+            ))}
+          </select>
+        </Field>
+      )}
+      <Field label="Connection Type" htmlFor="conn-type">
+        <select
+          id="conn-type"
+          className={inputClass}
+          value={form.type}
+          onChange={(e) => {
+            const nextType = e.target.value as ConnectionType;
+            const found = getConnectorMeta(nextType);
+            setForm({
+              ...form,
+              type: nextType,
+              port: found.port,
+              authType: found.isFileOrEmbedded ? 'none' : form.authType === 'none' ? 'read_only' : form.authType,
+            });
+          }}
+        >
+          {CONNECTOR_TYPES.map((ct) => (
+            <option key={ct.value} value={ct.value}>
+              {ct.label}
+            </option>
+          ))}
+        </select>
+      </Field>
+      <Field label="Connection Name" htmlFor="conn-name">
+        <input
+          id="conn-name"
+          required
+          className={inputClass}
+          value={form.name}
+          onChange={(e) => setForm({ ...form, name: e.target.value })}
+          placeholder="ERP SQL Server Primary"
+        />
+      </Field>
+      <Field label="Role" htmlFor="conn-role">
+        <select
+          id="conn-role"
+          className={inputClass}
+          value={form.role}
+          onChange={(e) => setForm({ ...form, role: e.target.value as ConnectionFormState['role'] })}
+        >
+          <option value="source">Source</option>
+          <option value="destination">Destination</option>
+          <option value="both">Source &amp; Destination</option>
+        </select>
+      </Field>
+      <Field label="Environment" htmlFor="conn-env">
+        <select
+          id="conn-env"
+          className={inputClass}
+          value={form.environment}
+          onChange={(e) =>
+            setForm({ ...form, environment: e.target.value as ConnectionFormState['environment'] })
+          }
+        >
+          <option value="production">Production</option>
+          <option value="staging">Staging</option>
+          <option value="test">Test</option>
+          <option value="development">Development</option>
+        </select>
+      </Field>
+
+      <Field label={meta.endpointLabel ?? 'Host'} htmlFor="conn-host">
+        <input
+          id="conn-host"
+          required={!meta.isFileOrEmbedded}
+          className={inputClass}
+          dir="ltr"
+          value={form.host}
+          onChange={(e) => setForm({ ...form, host: e.target.value })}
+          placeholder={meta.endpointPlaceholder}
+        />
+      </Field>
+
+      {!meta.isFileOrEmbedded && (
+        <Field label="Port" htmlFor="conn-port">
+          <input
+            id="conn-port"
+            type="number"
+            required
+            className={inputClass}
+            value={form.port}
+            onChange={(e) => setForm({ ...form, port: Number(e.target.value) })}
+          />
+        </Field>
+      )}
+
+      {meta.supportsAuth && (
+        <>
+          <Field label="Authentication Mode" htmlFor="conn-auth">
+            <select
+              id="conn-auth"
+              className={inputClass}
+              value={form.authType}
+              onChange={(e) =>
+                setForm({ ...form, authType: e.target.value as ConnectionFormState['authType'] })
+              }
+            >
+              <option value="read_only">Read-Only Credentials</option>
+              <option value="sql_auth">SQL / Basic Auth</option>
+              <option value="api_key">API Key / Token</option>
+              <option value="oauth2">OAuth 2.0</option>
+              <option value="iam">IAM Role / Service Account</option>
+            </select>
+          </Field>
+          <Field label="Username" htmlFor="conn-user">
+            <input
+              id="conn-user"
+              className={inputClass}
+              dir="ltr"
+              value={form.username}
+              onChange={(e) => setForm({ ...form, username: e.target.value })}
+              placeholder="etl_reader"
+            />
+          </Field>
+          <Field
+            label={editing ? 'Replace Password / Token' : 'Password / Token'}
+            htmlFor="conn-pass"
+            hint={
+              editTarget?.hasSecret
+                ? 'Leave blank to keep the existing encrypted secret unchanged.'
+                : 'Encrypted server-side with AES-256-GCM; never exposed.'
+            }
+          >
+            <input
+              id="conn-pass"
+              type="password"
+              autoComplete="new-password"
+              className={inputClass}
+              value={form.password}
+              onChange={(e) => setForm({ ...form, password: e.target.value, clearPassword: false })}
+              placeholder={editTarget?.hasSecret ? '•••••••• (unchanged)' : ''}
+            />
+          </Field>
+        </>
+      )}
+
+      {meta.supportsSsl && (
+        <div className="flex items-center gap-2 pt-6">
+          <input
+            id="conn-ssl"
+            type="checkbox"
+            checked={form.sslEnabled}
+            onChange={(e) => setForm({ ...form, sslEnabled: e.target.checked })}
+            className="rounded border-slate-300 text-violet-700 focus:ring-violet-600"
+          />
+          <label htmlFor="conn-ssl" className="text-xs font-medium text-slate-700 dark:text-slate-300 inline-flex items-center gap-1.5">
+            <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
+            Require TLS / SSL Encryption
+          </label>
+        </div>
+      )}
+      <Field label="Timeout (seconds)" htmlFor="conn-timeout">
+        <input
+          id="conn-timeout"
+          type="number"
+          min={5}
+          max={300}
+          className={inputClass}
+          value={form.timeoutSeconds}
+          onChange={(e) => setForm({ ...form, timeoutSeconds: Number(e.target.value) })}
+        />
+      </Field>
+      <Field label="Pool Size" htmlFor="conn-pool">
+        <input
+          id="conn-pool"
+          type="number"
+          min={1}
+          max={100}
+          className={inputClass}
+          value={form.poolSize}
+          onChange={(e) => setForm({ ...form, poolSize: Number(e.target.value) })}
+        />
+      </Field>
+      <Field label="Owner" htmlFor="conn-owner">
+        <input
+          id="conn-owner"
+          className={inputClass}
+          value={form.owner}
+          onChange={(e) => setForm({ ...form, owner: e.target.value })}
+        />
+      </Field>
+      <Field label="Description" htmlFor="conn-description">
+        <input
+          id="conn-description"
+          className={inputClass}
+          value={form.description}
+          onChange={(e) => setForm({ ...form, description: e.target.value })}
+        />
+      </Field>
+    </div>
+  );
+
+  const renderActions = (conn: ConnectionDTO) => (
+    <>
+      {canWrite && (
+        <ActionIconButton label={`Edit ${conn.name}`} onClick={() => openEdit(conn)}>
+          <Pencil className="w-3.5 h-3.5" strokeWidth={1.65} />
+        </ActionIconButton>
+      )}
+      {canDelete && (
+        <ActionIconButton tone="danger" label={`Remove ${conn.name}`} onClick={() => void requestDelete(conn)}>
+          <Trash2 className="w-3.5 h-3.5" strokeWidth={1.65} />
+        </ActionIconButton>
+      )}
+    </>
+  );
+
+  const draftTestButton = canTest && (
+    <Button type="button" variant="secondary" disabled={draftTesting} onClick={() => void handleTestDraft()}>
+      <PlugZap className="w-3.5 h-3.5" />
+      {draftTesting ? 'Testing...' : 'Test Connection'}
+    </Button>
+  );
+
+  const renderConnectionFormFooter = (editing: boolean) => (
+    <>
+      {draftTestResult && (
+        <div
+          className={`rounded-lg border px-3 py-2 text-xs ${
+            draftTestResult.status === 'healthy'
+              ? 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-300'
+              : 'border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-300'
+          }`}
+        >
+          {draftTestResult.message}
+        </div>
+      )}
+
+      {!editing && (
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-line-subtle">
+          {draftTestButton}
+          <div className="flex items-center gap-2">
+            <Button
+              variant="secondary"
+              onClick={() => {
+                setCreateOpen(false);
+              }}
+            >
+              {t.common.cancel}
+            </Button>
+            <Button variant="primary" type="submit">
+              Save Connection
+            </Button>
+          </div>
+        </div>
+      )}
+    </>
+  );
+
   return (
     <div className="space-y-5">
       <SectionHero
         eyebrow="DATA INTEGRATIONS"
         title="Connections"
         description="Registered database engines, cloud object storage, and API endpoints with encrypted secret references."
-        countLabel={`${connections.length} connections`}
+        countLabel={visibleCountLabel([{ count: connections.length, singular: 'connection' }])}
         icon={Database}
       />
 
-      <Panel>
-        <div className="p-4 sm:p-5 space-y-4 border-b border-line-subtle">
-          {/* Segmented Filter Bar */}
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <SegmentedTabs
-              ariaLabel="Filter connections by role"
-              value={roleFilter}
-              onChange={(val) => setRoleFilter(val)}
-              options={[
-                { id: 'all', label: 'All connections', count: connections.length },
-                { id: 'source', label: 'Sources', count: connections.filter((c) => c.role === 'source').length },
-                { id: 'destination', label: 'Destinations', count: connections.filter((c) => c.role === 'destination').length },
-                { id: 'both', label: 'Source & Dest', count: connections.filter((c) => c.role === 'both').length },
-              ]}
-            />
-          </div>
-
-          {/* Search & Actions Row */}
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="relative flex-1 min-w-[220px] max-w-md">
-              <Search
-                className="w-4 h-4 text-slate-400 absolute start-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
-                strokeWidth={1.7}
-                aria-hidden="true"
-              />
-              <input
-                type="search"
-                value={globalSearch}
-                onChange={(e) => setGlobalSearch(e.target.value)}
-                placeholder="Search connections..."
-                aria-label="Search connections"
-                className="w-full rounded-full border border-slate-200/90 dark:border-[#1D2230] bg-white dark:bg-[#090B11] ps-10 pe-4 py-2 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-violet-500 focus:ring-2 focus:ring-violet-500/20"
-              />
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              <Button variant="primary" size="sm" onClick={openCreate}>
-                <Plus className="w-3.5 h-3.5" strokeWidth={1.9} />
-                New Connection
-              </Button>
-              <button
-                type="button"
-                onClick={() => void load()}
-                title="Refresh connections"
-                aria-label="Refresh connections"
-                className="w-9 h-9 rounded-full border border-slate-200/90 dark:border-[#1D2230] bg-white dark:bg-[#141824] flex items-center justify-center text-slate-600 dark:text-slate-300 hover:border-violet-300 dark:hover:border-violet-500/50 hover:text-violet-700 dark:hover:text-violet-300 transition-colors cursor-pointer"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} strokeWidth={1.7} />
-              </button>
-
-              {/* Segmented View Toggle with Gradian Violet Active State */}
-              <div
-                role="group"
-                aria-label="Connections layout view"
-                className="inline-flex items-center gap-1 p-1 rounded-[var(--gradian-radius-control)] bg-surface-muted border border-line/80"
-              >
-                <button
-                  type="button"
-                  onClick={() => setViewMode('table')}
-                  aria-pressed={viewMode === 'table'}
-                  title="Table view"
-                  aria-label="Table view"
-                  className={`w-8 h-8 rounded-[9px] flex items-center justify-center transition-all cursor-pointer ${
-                    viewMode === 'table'
-                      ? 'bg-violet-600 text-white shadow-[var(--gradian-shadow-primary)]'
-                      : 'text-ink-muted hover:text-ink hover:bg-surface/70'
-                  }`}
-                >
-                  <Table2 className="w-3.5 h-3.5" strokeWidth={1.75} />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setViewMode('grid')}
-                  aria-pressed={viewMode === 'grid'}
-                  title="Grid view"
-                  aria-label="Grid view"
-                  className={`w-8 h-8 rounded-[9px] flex items-center justify-center transition-all cursor-pointer ${
-                    viewMode === 'grid'
-                      ? 'bg-violet-600 text-white shadow-[var(--gradian-shadow-primary)]'
-                      : 'text-ink-muted hover:text-ink hover:bg-surface/70'
-                  }`}
-                >
-                  <LayoutGrid className="w-3.5 h-3.5" strokeWidth={1.75} />
-                </button>
+      <TableContainer
+        toolbar={
+          <TableToolbar
+            className="!border-0 !rounded-none !shadow-none !bg-transparent !p-0"
+            searchValue={localSearch}
+            onSearchChange={(value) => {
+              setLocalSearch(value);
+              setPage(1);
+            }}
+            searchPlaceholder="Search connections by ID, name, or code..."
+            viewMode={viewMode === 'grid' ? 'grid' : 'list'}
+            onViewModeChange={(mode) => setViewMode(mode === 'grid' ? 'grid' : 'table')}
+            filters={
+              <div className="flex flex-wrap items-center gap-2.5">
+                <SegmentedTabs
+                  ariaLabel="Filter connections by role"
+                  value={roleFilter}
+                  onChange={(val) => setRoleFilter(val)}
+                  options={[
+                    { id: 'all', label: 'All', count: connections.length },
+                    { id: 'source', label: 'Sources', count: connections.filter((c) => c.role === 'source').length },
+                    { id: 'destination', label: 'Destinations', count: connections.filter((c) => c.role === 'destination').length },
+                    { id: 'both', label: 'Both', count: connections.filter((c) => c.role === 'both').length },
+                  ]}
+                />
+                <TagFilterBar
+                  tags={tagState.availableTags}
+                  selectedTagId={tagState.selectedTagId}
+                  onSelect={tagState.setSelectedTagId}
+                />
               </div>
-
-              <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap ps-1">
-                {filtered.length} shown
-              </span>
-            </div>
-          </div>
-
-          <TagFilterBar
-            tags={tagState.availableTags}
-            selectedTagId={tagState.selectedTagId}
-            onSelect={tagState.setSelectedTagId}
+            }
+            actions={
+              <>
+                {canWrite && <AddActionButton icon={Database} label="New Connection" onClick={openCreate} />}
+                <RefreshIconButton
+                  label="Refresh connections"
+                  onClick={() => void load()}
+                  spinning={loading}
+                  disabled={loading}
+                />
+              </>
+            }
           />
-        </div>
-
+        }
+        footer={
+          !loading && connections.length > 0 ? (
+            <TablePagination
+              page={safePage}
+              pageSize={pageSize}
+              totalItems={filtered.length}
+              onPageChange={setPage}
+              onPageSizeChange={(size) => {
+                setPageSize(size);
+                setPage(1);
+              }}
+              exportLabel="Export displayed connections"
+              onExport={() =>
+                downloadTableCsv(
+                  'connections',
+                  ['ID', 'Code', 'Name', 'Type', 'Role', 'Endpoint', 'Status', 'Pipelines'],
+                  pageRows.map((conn) => [
+                    conn.id,
+                    conn.code,
+                    conn.name,
+                    conn.type,
+                    conn.role,
+                    getConnectorMeta(conn.type).isFileOrEmbedded ? conn.host || ':memory:' : `${conn.host}:${conn.port}`,
+                    conn.status,
+                    conn.dependentPipelineCount ?? 0,
+                  ]),
+                )
+              }
+            />
+          ) : undefined
+        }
+      >
         {loading && connections.length === 0 ? (
           <div className="p-5 space-y-3" aria-label="Loading connections">
             {Array.from({ length: 4 }).map((_, idx) => (
@@ -576,24 +895,58 @@ export function ConnectionsPage() {
               </div>
             ))}
           </div>
-        ) : filtered.length === 0 ? (
+        ) : connections.length === 0 ? (
           <EmptyState
-            title="No connections registered"
+            title="No connections yet"
             description="Register a SQL Server, PostgreSQL, MySQL, ClickHouse, DuckDB, or file-storage endpoint. Credentials are encrypted before storage and never exposed."
-            action={
-              <Button variant="primary" onClick={openCreate}>
-                Register Connection
-              </Button>
+            icon={Database}
+            action={canWrite &&
+              <AddActionButton icon={Database} label="New Connection" onClick={openCreate} />
             }
           />
+        ) : filtered.length === 0 ? (
+          viewMode === 'grid' ? (
+            <p className="px-5 py-10 text-center text-xs text-ink-muted">
+              No connections match the current search or filters.
+            </p>
+          ) : (
+            <Table>
+              <TableHead>
+                <tr>
+                  <TableHeaderCell className="w-[76px]" sortDir={sortKey === 'id' ? sortDir : null} onSort={() => toggleSort('id')}>ID</TableHeaderCell>
+                  <TableHeaderCell sortDir={sortKey === 'code' ? sortDir : null} onSort={() => toggleSort('code')}>Code</TableHeaderCell>
+                  <TableHeaderCell sortDir={sortKey === 'name' ? sortDir : null} onSort={() => toggleSort('name')}>Connection</TableHeaderCell>
+                  <TableHeaderCell sortDir={sortKey === 'engine' ? sortDir : null} onSort={() => toggleSort('engine')}>Engine / Role</TableHeaderCell>
+                  <TableHeaderCell sortDir={sortKey === 'endpoint' ? sortDir : null} onSort={() => toggleSort('endpoint')}>Endpoint</TableHeaderCell>
+                  <TableHeaderCell sortDir={sortKey === 'status' ? sortDir : null} onSort={() => toggleSort('status')}>Status</TableHeaderCell>
+                  <TableHeaderCell sortDir={sortKey === 'audit' ? sortDir : null} onSort={() => toggleSort('audit')}>Audit</TableHeaderCell>
+                  {(canWrite || canDelete) && <TableHeaderCell align="end">Actions</TableHeaderCell>}
+                </tr>
+              </TableHead>
+              <TableBody>
+                <TableState colSpan={canWrite || canDelete ? 8 : 7}>
+                  No connections match the current search or filters.
+                </TableState>
+              </TableBody>
+            </Table>
+          )
         ) : viewMode === 'grid' ? (
-          <div className="p-5 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-            {filtered.map((conn) => {
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+            {pageRows.map((conn) => {
               const isFile = getConnectorMeta(conn.type).isFileOrEmbedded;
               return (
                 <div
                   key={conn.id}
-                  className="rounded-2xl border border-slate-200/80 dark:border-[#1D2230] bg-white dark:bg-[#090B11]/60 p-4 space-y-3.5 hover:border-violet-300 dark:hover:border-violet-500/45 transition-all hover:shadow-[0_10px_24px_-12px_rgba(124,58,237,0.18)] flex flex-col justify-between"
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => openView(conn)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      openView(conn);
+                    }
+                  }}
+                  className="rounded-2xl border border-slate-200/80 dark:border-[#1D2230] bg-white dark:bg-[#090B11]/60 p-4 space-y-3.5 hover:border-violet-300 dark:hover:border-violet-500/45 transition-all hover:shadow-[0_10px_24px_-12px_rgba(124,58,237,0.18)] flex flex-col justify-between cursor-pointer"
                 >
                   <div className="flex items-start justify-between gap-3">
                     <div className="flex items-start gap-2.5 min-w-0">
@@ -614,53 +967,25 @@ export function ConnectionsPage() {
                     <p className="font-mono text-slate-600 dark:text-slate-300 truncate" dir="ltr">
                       {isFile ? conn.host || ':memory:' : `${conn.host}:${conn.port}`}
                     </p>
-                    <p className="text-[11px] text-slate-400">
-                      {conn.role} · {conn.tenantName ?? `Tenant #${conn.tenantId}`}
-                      {(conn.dependentPipelineCount ?? 0) > 0 && (
-                        <span className="ms-1.5 text-violet-600 dark:text-violet-400">
-                          · {conn.dependentPipelineCount} linked
-                        </span>
-                      )}
-                    </p>
+                    <div className="flex items-center gap-2 text-[11px] text-slate-400">
+                      <span>
+                        {conn.role} · {conn.tenantName ?? `Tenant #${conn.tenantId}`}
+                      </span>
+                      <CountBadge
+                        icon={GitBranch}
+                        count={conn.dependentPipelineCount ?? 0}
+                        tone="violet"
+                        label="Pipelines"
+                      />
+                    </div>
                   </div>
 
                   <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-[#1D2230]">
                     <span className="text-[11px] font-mono tabular-nums text-slate-400 truncate">
                       {conn.lastTestedAt ? formatDateTime(conn.lastTestedAt) : 'Not tested'}
                     </span>
-                    <div className="inline-flex items-center gap-1.5 shrink-0">
-                      <button
-                        type="button"
-                        aria-label={`Edit ${conn.name}`}
-                        title="Edit connection"
-                        onClick={() => openEdit(conn)}
-                        className="w-8 h-8 rounded-full flex items-center justify-center bg-slate-100 dark:bg-white/8 text-slate-600 hover:text-violet-700 hover:bg-violet-100 dark:text-slate-300 dark:hover:text-violet-200 dark:hover:bg-violet-500/25 transition-colors cursor-pointer"
-                      >
-                        <Pencil className="w-3.5 h-3.5" strokeWidth={1.75} />
-                      </button>
-                      <button
-                        type="button"
-                        aria-label={`Test ${conn.name}`}
-                        title="Test connection"
-                        disabled={testingId === conn.id}
-                        onClick={() => handleTest(conn)}
-                        className="w-8 h-8 rounded-full flex items-center justify-center bg-violet-600 hover:bg-violet-700 text-white shadow-[0_2px_8px_-2px_rgba(124,58,237,0.5)] transition-colors cursor-pointer disabled:opacity-60"
-                      >
-                        {testingId === conn.id ? (
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        ) : (
-                          <PlugZap className="w-3.5 h-3.5" strokeWidth={1.85} />
-                        )}
-                      </button>
-                      <button
-                        type="button"
-                        aria-label={`Delete ${conn.name}`}
-                        title="Delete connection"
-                        onClick={() => void requestDelete(conn)}
-                        className="w-8 h-8 rounded-full flex items-center justify-center bg-slate-100 dark:bg-white/8 text-slate-500 hover:text-rose-600 hover:bg-rose-50 dark:text-slate-400 dark:hover:text-rose-400 dark:hover:bg-rose-950/45 transition-colors cursor-pointer"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" strokeWidth={1.75} />
-                      </button>
+                    <div className="inline-flex items-center gap-1.5 shrink-0" onClick={(e) => e.stopPropagation()}>
+                      {renderActions(conn)}
                     </div>
                   </div>
                 </div>
@@ -668,83 +993,74 @@ export function ConnectionsPage() {
             })}
           </div>
         ) : (
-          <div className="p-4 sm:p-5 min-w-0 max-w-full">
-            <div className="w-full min-w-0 max-w-full rounded-2xl border border-line bg-surface overflow-hidden">
-              <div className="w-full min-w-0 overflow-x-auto">
-                <table className="w-full min-w-[920px] table-fixed text-[length:var(--gradian-fs-table-body)] border-collapse">
-                  <colgroup>
-                    <col className="w-[72px]" />
-                    <col className="w-[23%]" />
-                    <col className="w-[14%]" />
-                    <col className="w-[15%]" />
-                    <col className="w-[13%]" />
-                    <col className="w-[13%]" />
-                    <col className="w-[12%]" />
-                    <col className="w-[116px]" />
-                  </colgroup>
-                  <thead className="bg-surface-subtle border-b border-line text-[length:var(--gradian-fs-table-head)] font-semibold uppercase tracking-[0.04em] text-ink-muted">
+                <Table>
+                  <TableHead>
                     <tr>
-                      <th className="text-start font-semibold h-[var(--gradian-table-head-h)] px-3 ps-4 border-e border-line-subtle/80 whitespace-nowrap">
+                      <TableHeaderCell
+                        className="w-[76px]"
+                        sortDir={sortKey === 'id' ? sortDir : null}
+                        onSort={() => toggleSort('id')}
+                      >
                         ID
-                      </th>
-                      <th className="text-start font-semibold h-[var(--gradian-table-head-h)] px-3.5 border-e border-line-subtle/80 whitespace-nowrap">
+                      </TableHeaderCell>
+                      <TableHeaderCell sortDir={sortKey === 'code' ? sortDir : null} onSort={() => toggleSort('code')}>
+                        Code
+                      </TableHeaderCell>
+                      <TableHeaderCell sortDir={sortKey === 'name' ? sortDir : null} onSort={() => toggleSort('name')}>
                         Connection
-                      </th>
-                      <th className="text-start font-semibold h-[var(--gradian-table-head-h)] px-3 border-e border-line-subtle/80 whitespace-nowrap">
+                      </TableHeaderCell>
+                      <TableHeaderCell sortDir={sortKey === 'engine' ? sortDir : null} onSort={() => toggleSort('engine')}>
                         Engine / Role
-                      </th>
-                      <th className="text-start font-semibold h-[var(--gradian-table-head-h)] px-3 border-e border-line-subtle/80 whitespace-nowrap">
+                      </TableHeaderCell>
+                      <TableHeaderCell sortDir={sortKey === 'endpoint' ? sortDir : null} onSort={() => toggleSort('endpoint')}>
                         Endpoint
-                      </th>
-                      <th className="text-start font-semibold h-[var(--gradian-table-head-h)] px-3 border-e border-line-subtle/80 whitespace-nowrap">
-                        Tags
-                      </th>
-                      <th className="text-start font-semibold h-[var(--gradian-table-head-h)] px-3 border-e border-line-subtle/80 whitespace-nowrap">
-                        Status &amp; Test
-                      </th>
-                      <th className="text-start font-semibold h-[var(--gradian-table-head-h)] px-3 border-e border-line-subtle/80 whitespace-nowrap">
+                      </TableHeaderCell>
+                      <TableHeaderCell sortDir={sortKey === 'status' ? sortDir : null} onSort={() => toggleSort('status')}>
+                        Status
+                      </TableHeaderCell>
+                      <TableHeaderCell sortDir={sortKey === 'audit' ? sortDir : null} onSort={() => toggleSort('audit')}>
                         Audit
-                      </th>
-                      <th className="text-end font-semibold h-[var(--gradian-table-head-h)] px-3.5 pe-4 whitespace-nowrap">
-                        Actions
-                      </th>
+                      </TableHeaderCell>
+                      {(canWrite || canDelete) && <TableHeaderCell align="end">Actions</TableHeaderCell>}
                     </tr>
-                  </thead>
-                  <tbody className="divide-y divide-line-subtle">
-                    {filtered.map((conn) => {
+                  </TableHead>
+                  <TableBody>
+                    {pageRows.map((conn) => {
                       const isFile = getConnectorMeta(conn.type).isFileOrEmbedded;
                       const endpointText = isFile ? conn.host || ':memory:' : `${conn.host}:${conn.port}`;
                       const secretText = maskSecretReference(conn.secretRefKey);
                       const tenantText = conn.tenantName ?? `Tenant #${conn.tenantId}`;
-                      const connTags = tagState.getTagsFor(conn.id);
                       return (
-                        <tr
+                        <TableRow
                           key={conn.id}
-                          className="hover:bg-surface-hover transition-colors duration-150"
+                          interactive
+                          selected={viewTarget?.id === conn.id}
+                          onClick={() => openView(conn)}
                         >
-                          <td className="px-3 ps-4 py-2.5 border-e border-line-subtle/60 align-middle font-mono text-[length:var(--gradian-fs-meta)] text-ink-muted tabular-nums whitespace-nowrap">
-                            #{conn.id}
-                          </td>
-                          <td className="px-3.5 py-2.5 border-e border-line-subtle/60 align-middle">
+                          <TableIdCell id={conn.id} />
+                          <TableCell mono className="whitespace-nowrap">
+                            {conn.code}
+                          </TableCell>
+                          <TableCell>
                             <div className="flex items-center gap-2.5 min-w-0">
                               <ConnectorIcon type={conn.type} className="w-7 h-7 shrink-0" />
                               <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-2 min-w-0">
+                                  <p className="font-semibold text-ink truncate" title={conn.name}>
+                                    {conn.name}
+                                  </p>
+                                  <CountBadge
+                                    icon={GitBranch}
+                                    count={conn.dependentPipelineCount ?? 0}
+                                    tone="violet"
+                                    label="Pipelines"
+                                  />
+                                </div>
                                 <p
-                                  className="font-semibold text-ink truncate"
-                                  title={conn.name}
+                                  className="text-[length:var(--gradian-fs-badge)] text-ink-muted truncate mt-0.5"
+                                  title={tenantText}
                                 >
-                                  {conn.name}
-                                </p>
-                                <p
-                                  className="text-[length:var(--gradian-fs-badge)] text-ink-muted font-mono truncate mt-0.5"
-                                  title={`${conn.code} · ${tenantText}`}
-                                >
-                                  {conn.code} · {tenantText}
-                                  {(conn.dependentPipelineCount ?? 0) > 0 && (
-                                    <span className="ms-1.5 text-violet-600 dark:text-violet-400 font-sans">
-                                      · {conn.dependentPipelineCount} linked
-                                    </span>
-                                  )}
+                                  {tenantText}
                                 </p>
                                 {conn.description && (
                                   <p
@@ -756,8 +1072,8 @@ export function ConnectionsPage() {
                                 )}
                               </div>
                             </div>
-                          </td>
-                          <td className="px-3 py-2.5 border-e border-line-subtle/60 align-middle">
+                          </TableCell>
+                          <TableCell>
                             <p className="text-[length:var(--gradian-fs-meta)] text-ink-secondary truncate" title={`${conn.type.toUpperCase()} · ${conn.role}`}>
                               <span className="uppercase font-medium">{conn.type}</span> · {conn.role}
                             </p>
@@ -767,8 +1083,8 @@ export function ConnectionsPage() {
                             >
                               {secretText}
                             </p>
-                          </td>
-                          <td className="px-3 py-2.5 border-e border-line-subtle/60 align-middle">
+                          </TableCell>
+                          <TableCell>
                             <p
                               className="font-mono text-[length:var(--gradian-fs-meta)] text-ink-secondary truncate"
                               dir="ltr"
@@ -776,28 +1092,8 @@ export function ConnectionsPage() {
                             >
                               {endpointText}
                             </p>
-                          </td>
-                          <td className="px-3 py-2.5 border-e border-line-subtle/60 align-middle">
-                            <div className="flex items-center gap-1 min-w-0">
-                              <TagList
-                                tags={connTags}
-                                maxVisible={2}
-                                emptyLabel=""
-                                onRemove={(tg) => void tagState.unassignTag(tg.id, 'connection', conn.id)}
-                              />
-                              <TagPicker
-                                entityType="connection"
-                                entityId={conn.id}
-                                availableTags={tagState.availableTags}
-                                assignedTags={connTags}
-                                onAssign={tagState.assignTag}
-                                onUnassign={tagState.unassignTag}
-                                onCreateTag={tagState.createTag}
-                                align="start"
-                              />
-                            </div>
-                          </td>
-                          <td className="px-3 py-2.5 border-e border-line-subtle/60 align-middle">
+                          </TableCell>
+                          <TableCell>
                             <div className="min-w-0">
                               <StatusLabel status={conn.status} />
                               <p
@@ -808,8 +1104,8 @@ export function ConnectionsPage() {
                                 {conn.latencyMs != null ? ` · ${conn.latencyMs}ms` : ''}
                               </p>
                             </div>
-                          </td>
-                          <td className="px-3 py-2.5 border-e border-line-subtle/60 align-middle text-[length:var(--gradian-fs-badge)] text-ink-muted">
+                          </TableCell>
+                          <TableCell className="text-[length:var(--gradian-fs-badge)] text-ink-muted">
                             <p className="truncate" title={`Created ${formatDateTime(conn.createdAt)}`}>
                               <span className="text-ink-subtle">New:</span>{' '}
                               <span className="font-mono tabular-nums">{formatDateTime(conn.createdAt)}</span>
@@ -823,285 +1119,164 @@ export function ConnectionsPage() {
                                 by {conn.updatedBy}
                               </p>
                             )}
-                          </td>
-                          <td className="px-3 pe-4 py-2.5 text-end align-middle">
-                            <div className="inline-flex items-center justify-end gap-1 shrink-0">
-                              <button
-                                type="button"
-                                aria-label={`Edit ${conn.name}`}
-                                title="Edit connection"
-                                onClick={() => openEdit(conn)}
-                                className="w-7 h-7 rounded-full flex items-center justify-center bg-surface-muted text-ink-muted hover:text-accent-ink hover:bg-accent-soft transition-colors cursor-pointer shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500/30"
-                              >
-                                <Pencil className="w-3.5 h-3.5" strokeWidth={1.65} />
-                              </button>
-                              <button
-                                type="button"
-                                aria-label={`Test ${conn.name}`}
-                                title="Test connection"
-                                disabled={testingId === conn.id}
-                                onClick={() => handleTest(conn)}
-                                className="w-7 h-7 rounded-full flex items-center justify-center bg-violet-600 hover:bg-violet-700 text-white shadow-[0_2px_8px_-2px_rgba(124,58,237,0.45)] transition-colors cursor-pointer disabled:opacity-60 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500/40"
-                              >
-                                {testingId === conn.id ? (
-                                  <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={1.75} />
-                                ) : (
-                                  <PlugZap className="w-3.5 h-3.5" strokeWidth={1.75} />
-                                )}
-                              </button>
-                              <button
-                                type="button"
-                                aria-label={`Delete ${conn.name}`}
-                                title="Delete connection"
-                                onClick={() => void requestDelete(conn)}
-                                className="w-7 h-7 rounded-full flex items-center justify-center bg-surface-muted text-ink-muted hover:text-rose-600 hover:bg-rose-50 dark:hover:text-rose-400 dark:hover:bg-rose-950/45 transition-colors cursor-pointer shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500/30"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" strokeWidth={1.65} />
-                              </button>
-                            </div>
-                          </td>
-                        </tr>
+                          </TableCell>
+                          {(canWrite || canDelete) && (
+                            <TableCell align="end">
+                              <div className="inline-flex items-center justify-end gap-1 shrink-0" onClick={(e) => e.stopPropagation()}>
+                                {renderActions(conn)}
+                              </div>
+                            </TableCell>
+                          )}
+                        </TableRow>
                       );
                     })}
-                  </tbody>
-                </table>
+                  </TableBody>
+                </Table>
+        )}
+      </TableContainer>
+
+      <Dialog
+        open={Boolean(viewTarget)}
+        title={viewTarget ? viewTarget.name : ''}
+        description={viewTarget ? `Connection ID: #${viewTarget.id} · Code: ${viewTarget.code}` : ''}
+        onClose={cancelEdit}
+        maxWidthClass="max-w-2xl"
+        footer={
+          viewTarget && editTarget && canWrite ? (
+            <div className="flex w-full items-center justify-between gap-2">
+              {draftTestButton}
+              <EditSessionActions saving={false} onCancel={cancelEdit} form="connection-edit-form" />
+            </div>
+          ) : viewTarget ? (
+            <div className="flex flex-wrap justify-end gap-2">
+              <Button variant="secondary" onClick={cancelEdit}>
+                Close
+              </Button>
+              {canTest && (
+                <Button
+                  variant="secondary"
+                  disabled={testingId === viewTarget.id}
+                  onClick={() => void handleTest(viewTarget)}
+                >
+                  {testingId === viewTarget.id ? 'Testing...' : 'Test Connection'}
+                </Button>
+              )}
+              {canWrite && (
+                <Button variant="secondary" onClick={() => openEdit(viewTarget)}>
+                  Edit Connection
+                </Button>
+              )}
+            </div>
+          ) : null
+        }
+      >
+        {viewTarget && editTarget && canWrite ? (
+          <form id="connection-edit-form" onSubmit={handleSave} className="space-y-4">
+            {renderConnectionFields(true)}
+            {draftTestResult && (
+              <div
+                className={`rounded-lg border px-3 py-2 text-xs ${
+                  draftTestResult.status === 'healthy'
+                    ? 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-300'
+                    : 'border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-300'
+                }`}
+              >
+                {draftTestResult.message}
               </div>
-              <div className="flex items-center justify-between px-4 py-2 border-t border-line-subtle bg-surface-subtle/60 text-[length:var(--gradian-fs-meta)] text-ink-muted">
-                <span className="tabular-nums">
-                  {filtered.length === 0 ? '0' : `1–${filtered.length}`} of {connections.length} connections
-                </span>
-                <span className="text-[length:var(--gradian-fs-badge)] text-ink-subtle">
-                  Encrypted credentials hidden
-                </span>
+            )}
+          </form>
+        ) : viewTarget ? (
+          <div className="space-y-4">
+            {viewTarget.description ? (
+              <p className="text-xs text-slate-600 dark:text-slate-300 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/50 p-3">
+                {viewTarget.description}
+              </p>
+            ) : null}
+            <div className="grid grid-cols-2 gap-3 text-xs">
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3">
+                <p className="text-slate-500">Engine / Role</p>
+                <p className="mt-1 font-medium text-slate-900 dark:text-slate-100 uppercase">
+                  {viewTarget.type} · {viewTarget.role}
+                </p>
+              </div>
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3">
+                <p className="text-slate-500">Status</p>
+                <div className="mt-1">
+                  <StatusLabel status={viewTarget.status} />
+                </div>
+              </div>
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3">
+                <p className="text-slate-500">Endpoint</p>
+                <p className="mt-1 font-mono text-slate-900 dark:text-slate-100" dir="ltr">
+                  {getConnectorMeta(viewTarget.type).isFileOrEmbedded
+                    ? viewTarget.host || ':memory:'
+                    : `${viewTarget.host}:${viewTarget.port}`}
+                </p>
+              </div>
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3">
+                <p className="text-slate-500">Environment / Owner</p>
+                <p className="mt-1 font-medium capitalize text-slate-900 dark:text-slate-100">
+                  {viewTarget.environment} · {viewTarget.owner}
+                </p>
+              </div>
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3">
+                <p className="text-slate-500">Authentication</p>
+                <p className="mt-1 font-medium text-slate-900 dark:text-slate-100">
+                  {viewTarget.authType} · {viewTarget.username || '—'}
+                </p>
+              </div>
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3">
+                <p className="text-slate-500">TLS / Timeout / Pool</p>
+                <p className="mt-1 font-mono text-slate-900 dark:text-slate-100">
+                  {viewTarget.sslEnabled ? 'TLS on' : 'TLS off'} · {viewTarget.timeoutSeconds}s · {viewTarget.poolSize}
+                </p>
+              </div>
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3">
+                <p className="text-slate-500">Secret Reference</p>
+                <p className="mt-1 font-mono text-slate-900 dark:text-slate-100">
+                  {maskSecretReference(viewTarget.secretRefKey)}
+                </p>
+              </div>
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3">
+                <p className="text-slate-500">Linked Pipelines</p>
+                <div className="mt-1">
+                  <CountBadge
+                    icon={GitBranch}
+                    count={viewTarget.dependentPipelineCount ?? 0}
+                    tone="violet"
+                    label="Pipelines"
+                  />
+                </div>
+              </div>
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3 col-span-2">
+                <p className="text-slate-500">Last Test</p>
+                <p className="mt-1 font-mono text-slate-900 dark:text-slate-100">
+                  {viewTarget.lastTestedAt ? formatDateTime(viewTarget.lastTestedAt) : 'Not tested'}
+                  {viewTarget.lastTestMessage ? ` · ${viewTarget.lastTestMessage}` : ''}
+                </p>
               </div>
             </div>
           </div>
-        )}
-      </Panel>
+        ) : null}
+      </Dialog>
 
       <Dialog
-        open={createOpen}
-        title={editTarget ? `Edit Connection — ${editTarget.code}` : 'Register Database Connection'}
-        description={
-          editTarget
-            ? 'Updates keep the same connection ID so all linked pipelines stay intact. Stored passwords are never displayed.'
-            : 'Configure the connection endpoint and credentials only. Select databases, schemas, and tables inside pipeline nodes.'
-        }
+        open={canWrite && createOpen}
+        title="Register Database Connection"
+        description="Configure the connection endpoint and credentials only. Select databases, schemas, and tables inside pipeline nodes."
         onClose={() => {
           setCreateOpen(false);
-          setEditTarget(null);
         }}
         maxWidthClass="max-w-2xl"
       >
         <form onSubmit={handleSave} className="space-y-4">
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            {!editTarget && (
-              <Field label="Tenant" htmlFor="conn-tenant">
-                <select
-                  id="conn-tenant"
-                  className={inputClass}
-                  value={form.tenantId}
-                  onChange={(e) => setForm({ ...form, tenantId: Number(e.target.value) })}
-                >
-                  {tenants.map((ten) => (
-                    <option key={ten.id} value={ten.id}>
-                      {ten.name} ({ten.code})
-                    </option>
-                  ))}
-                </select>
-              </Field>
-            )}
-            <Field label="Connection Type" htmlFor="conn-type">
-              <select
-                id="conn-type"
-                className={inputClass}
-                value={form.type}
-                onChange={(e) => {
-                  const nextType = e.target.value as ConnectionType;
-                  const found = getConnectorMeta(nextType);
-                  setForm({
-                    ...form,
-                    type: nextType,
-                    port: found.port,
-                    authType: found.isFileOrEmbedded ? 'none' : form.authType === 'none' ? 'read_only' : form.authType,
-                  });
-                }}
-              >
-                {CONNECTOR_TYPES.map((ct) => (
-                  <option key={ct.value} value={ct.value}>
-                    {ct.label}
-                  </option>
-                ))}
-              </select>
-            </Field>
-            <Field label="Connection Name" htmlFor="conn-name">
-              <input
-                id="conn-name"
-                required
-                className={inputClass}
-                value={form.name}
-                onChange={(e) => setForm({ ...form, name: e.target.value })}
-                placeholder="ERP SQL Server Primary"
-              />
-            </Field>
-            <Field label="Role" htmlFor="conn-role">
-              <select
-                id="conn-role"
-                className={inputClass}
-                value={form.role}
-                onChange={(e) => setForm({ ...form, role: e.target.value as ConnectionFormState['role'] })}
-              >
-                <option value="source">Source</option>
-                <option value="destination">Destination</option>
-                <option value="both">Source &amp; Destination</option>
-              </select>
-            </Field>
-            <Field label="Environment" htmlFor="conn-env">
-              <select
-                id="conn-env"
-                className={inputClass}
-                value={form.environment}
-                onChange={(e) =>
-                  setForm({ ...form, environment: e.target.value as ConnectionFormState['environment'] })
-                }
-              >
-                <option value="production">Production</option>
-                <option value="staging">Staging</option>
-                <option value="test">Test</option>
-                <option value="development">Development</option>
-              </select>
-            </Field>
-
-            <Field label={meta.endpointLabel ?? 'Host'} htmlFor="conn-host">
-              <input
-                id="conn-host"
-                required={!meta.isFileOrEmbedded}
-                className={inputClass}
-                dir="ltr"
-                value={form.host}
-                onChange={(e) => setForm({ ...form, host: e.target.value })}
-                placeholder={meta.endpointPlaceholder}
-              />
-            </Field>
-
-            {!meta.isFileOrEmbedded && (
-              <Field label="Port" htmlFor="conn-port">
-                <input
-                  id="conn-port"
-                  type="number"
-                  required
-                  className={inputClass}
-                  value={form.port}
-                  onChange={(e) => setForm({ ...form, port: Number(e.target.value) })}
-                />
-              </Field>
-            )}
-
-            {meta.supportsAuth && (
-              <>
-                <Field label="Authentication Mode" htmlFor="conn-auth">
-                  <select
-                    id="conn-auth"
-                    className={inputClass}
-                    value={form.authType}
-                    onChange={(e) =>
-                      setForm({ ...form, authType: e.target.value as ConnectionFormState['authType'] })
-                    }
-                  >
-                    <option value="read_only">Read-Only Credentials</option>
-                    <option value="sql_auth">SQL / Basic Auth</option>
-                    <option value="api_key">API Key / Token</option>
-                    <option value="oauth2">OAuth 2.0</option>
-                    <option value="iam">IAM Role / Service Account</option>
-                  </select>
-                </Field>
-                <Field label="Username" htmlFor="conn-user">
-                  <input
-                    id="conn-user"
-                    className={inputClass}
-                    dir="ltr"
-                    value={form.username}
-                    onChange={(e) => setForm({ ...form, username: e.target.value })}
-                    placeholder="etl_reader"
-                  />
-                </Field>
-                <Field
-                  label={editTarget ? 'Replace Password / Token' : 'Password / Token'}
-                  htmlFor="conn-pass"
-                  hint={
-                    editTarget?.hasSecret
-                      ? 'Leave blank to keep the existing encrypted secret unchanged.'
-                      : 'Encrypted server-side with AES-256-GCM; never exposed.'
-                  }
-                >
-                  <input
-                    id="conn-pass"
-                    type="password"
-                    autoComplete="new-password"
-                    className={inputClass}
-                    value={form.password}
-                    onChange={(e) => setForm({ ...form, password: e.target.value, clearPassword: false })}
-                    placeholder={editTarget?.hasSecret ? '•••••••• (unchanged)' : ''}
-                  />
-                </Field>
-              </>
-            )}
-
-            {meta.supportsSsl && (
-              <div className="flex items-center gap-2 pt-6">
-                <input
-                  id="conn-ssl"
-                  type="checkbox"
-                  checked={form.sslEnabled}
-                  onChange={(e) => setForm({ ...form, sslEnabled: e.target.checked })}
-                  className="rounded border-slate-300 text-violet-700 focus:ring-violet-600"
-                />
-                <label htmlFor="conn-ssl" className="text-xs font-medium text-slate-700 dark:text-slate-300 inline-flex items-center gap-1.5">
-                  <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
-                  Require TLS / SSL Encryption
-                </label>
-              </div>
-            )}
-
-          </div>
-
-          {draftTestResult && (
-            <div
-              className={`rounded-lg border px-3 py-2 text-xs ${
-                draftTestResult.status === 'healthy'
-                  ? 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-300'
-                  : 'border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-300'
-              }`}
-            >
-              {draftTestResult.message}
-            </div>
-          )}
-
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
-            <Button type="button" variant="secondary" disabled={draftTesting} onClick={() => void handleTestDraft()}>
-              <PlugZap className="w-3.5 h-3.5" />
-              {draftTesting ? 'Testing...' : 'Test Connection'}
-            </Button>
-            <div className="flex items-center gap-2">
-              <Button
-                variant="secondary"
-                onClick={() => {
-                  setCreateOpen(false);
-                  setEditTarget(null);
-                }}
-              >
-                {t.common.cancel}
-              </Button>
-              <Button variant="primary" type="submit">
-                {editTarget ? 'Save Changes' : 'Save Connection'}
-              </Button>
-            </div>
-          </div>
+          {renderConnectionFields(false)}
+          {renderConnectionFormFooter(false)}
         </form>
       </Dialog>
 
       <Dialog
-        open={Boolean(deleteTarget)}
+        open={canDelete && Boolean(deleteTarget)}
         title="Delete Connection"
         description={`Remove "${deleteTarget?.name}" (${deleteTarget?.code})?`}
         onClose={() => {

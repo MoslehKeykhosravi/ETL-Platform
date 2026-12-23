@@ -1,6 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import { dictionaries, getDirection, type Translations } from '../config/i18n';
-import type { RouteId } from '../config/navigation';
+import { ROUTE_PERMISSIONS, type RouteId } from '../config/navigation';
 import type {
   AuthProviderType,
   Locale,
@@ -16,6 +16,7 @@ import {
   authFetch,
   clearSessionToken,
   getSessionToken,
+  setActiveTenantHeader,
   setSessionToken,
   setUnauthorizedHandler,
 } from './auth-token';
@@ -78,6 +79,9 @@ interface AppContextValue {
   isPlatformAdmin: boolean;
   isTenantAdmin: boolean;
   activeRole: UserRole;
+  permissions: string[];
+  can: (permission: string) => boolean;
+  canAccessRoute: (route: RouteId) => boolean;
   memberships: TenantMembershipDTO[];
   accessibleTenants: TenantDTO[];
   activeTenantId: number | 'all' | null;
@@ -88,12 +92,7 @@ interface AppContextValue {
   refreshAuthStatus: () => Promise<void>;
   isLiveMode: boolean;
   infrastructure: ServiceHealthItem[];
-  signInWithPassword: (
-    username: string,
-    password: string,
-    rememberMe?: boolean,
-    provider?: AuthProviderType,
-  ) => Promise<void>;
+  signInWithPassword: (username: string, password: string) => Promise<void>;
   setupInitialAdmin: (
     username: string,
     password: string,
@@ -160,6 +159,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const clearClientSession = useCallback(() => {
     clearSessionToken();
+    setActiveTenantHeader(null);
     setUser(null);
     setIsPlatformAdmin(false);
     setMemberships([]);
@@ -194,14 +194,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const list = Array.isArray(tenantsBody.tenants) ? tenantsBody.tenants : [];
       setAccessibleTenants(list);
       setActiveTenantIdState((prev) => {
+        let next: number | 'all' | null;
         if (nextAdmin) {
-          if (prev === 'all') return 'all';
-          if (typeof prev === 'number' && list.some((t) => t.id === prev)) return prev;
-          return 'all';
-        }
-        if (list.length === 1) return list[0].id;
-        if (typeof prev === 'number' && list.some((t) => t.id === prev)) return prev;
-        return list[0]?.id ?? null;
+          if (prev === 'all') next = 'all';
+          else if (typeof prev === 'number' && list.some((t) => t.id === prev)) next = prev;
+          else next = 'all';
+        } else if (list.length === 1) next = list[0].id;
+        else if (typeof prev === 'number' && list.some((t) => t.id === prev)) next = prev;
+        else next = list[0]?.id ?? null;
+        setActiveTenantHeader(next);
+        return next;
       });
     } catch {
       setAccessibleTenants([]);
@@ -290,20 +292,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   );
 
   const signInWithPassword = useCallback(
-    async (
-      username: string,
-      password: string,
-      rememberMe = false,
-      provider: AuthProviderType = 'local',
-    ) => {
+    async (username: string, password: string) => {
       const res = await fetch('/api/v1/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           username: username.trim(),
           password,
-          rememberMe,
-          provider,
         }),
       });
       const body = (await res.json().catch(() => ({}))) as Partial<SessionResponse>;
@@ -354,10 +349,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     (id: number | 'all' | null) => {
       if (id === 'all' && !isPlatformAdmin) return;
       if (typeof id === 'number' && !isPlatformAdmin && !accessibleTenants.some((t) => t.id === id)) return;
+      setActiveTenantHeader(id);
       setActiveTenantIdState(id);
     },
     [isPlatformAdmin, accessibleTenants],
   );
+
+  useEffect(() => {
+    setActiveTenantHeader(activeTenantId);
+  }, [activeTenantId]);
 
   const activeMembership =
     typeof activeTenantId === 'number'
@@ -369,6 +369,19 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const isTenantAdmin =
     !isPlatformAdmin &&
     (user?.role === 'tenant_admin' || memberships.some((m) => m.role === 'tenant_admin'));
+  const permissions = isPlatformAdmin
+    ? (user?.permissions ?? [])
+    : typeof activeTenantId === 'number'
+      ? (memberships.find((membership) => membership.tenantId === activeTenantId)?.permissions ?? [])
+      : memberships.length
+        ? Array.from(new Set(memberships.flatMap((membership) => membership.permissions ?? [])))
+        : (user?.permissions ?? []);
+  const can = (permission: string) => permission === 'workspace:read' || permissions.includes(permission);
+  const canAccessRoute = (route: RouteId) => {
+    const required = ROUTE_PERMISSIONS[route];
+    if (!required) return true;
+    return (Array.isArray(required) ? required : [required]).some((permission) => can(permission));
+  };
 
   const value: AppContextValue = {
     locale,
@@ -403,6 +416,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     isPlatformAdmin,
     isTenantAdmin,
     activeRole,
+    permissions,
+    can,
+    canAccessRoute,
     memberships,
     accessibleTenants,
     activeTenantId,

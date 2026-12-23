@@ -17,10 +17,8 @@ import { requireAuth, type AuthRequest } from '../../middleware/auth.ts';
 import {
   buildTenantScopeCondition,
   canAccessTenant,
-  resolveTenantScopeForUser,
-  type TenantScopeFilter,
 } from '../middleware/tenant-scope.ts';
-import { hasPermission, type PermissionAction } from '../domain/etl-logic.ts';
+import { authorize } from '../middleware/access.ts';
 import {
   compareSchemas,
   evaluateBackpressure,
@@ -28,8 +26,7 @@ import {
   runPromotionPreflight,
   validatePluginCompatibility,
 } from '../domain/phase11-engine.ts';
-import { upsertUserFromToken, writeAuditLog } from '../repositories/platform-repo.ts';
-import type { UserRole } from '../../shared/types/platform.ts';
+import { writeAuditLog } from '../repositories/platform-repo.ts';
 import type { PluginDescriptorDTO, SchemaColumnSpec } from '../../shared/types/phase11.ts';
 import { DEMO_PLUGINS } from '../../shared/api/demo-seed-phase11.ts';
 
@@ -47,31 +44,6 @@ function parseOptionalId(value: unknown): number | undefined {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
 }
 
-async function authorize(req: AuthRequest, res: Response, action: PermissionAction) {
-  if (!req.user?.uid) {
-    sendError(res, 401, 'Unauthorized: Missing authentication context.');
-    return null;
-  }
-  const email = req.user.email ?? '';
-  const user = await upsertUserFromToken({
-    uid: req.user.uid,
-    username: req.user.username,
-    authProvider: req.user.authProvider,
-    email,
-    displayName: req.user.name || req.user.username || 'Operator',
-  });
-  if (user.status && user.status !== 'active') {
-    sendError(res, 403, 'Forbidden: Your account has been disabled. Contact an administrator.');
-    return null;
-  }
-  const role = user.role as UserRole;
-  if (!hasPermission(role, action)) {
-    sendError(res, 403, `Role "${role}" does not have permission for "${action}".`);
-    return null;
-  }
-  const tenantScope: TenantScopeFilter = await resolveTenantScopeForUser(user.id, role);
-  return { ...user, tenantScope };
-}
 
 function denyTenant(res: Response) {
   sendError(res, 403, 'Forbidden: You do not have access to this tenant.');
@@ -202,7 +174,7 @@ phase11Router.post('/phase11/executions/:id/resume', async (req: AuthRequest, re
     const lastSafe = cps.find((c) => c.status === 'committed' || c.status === 'verified') ?? null;
     await writeAuditLog({
       tenantId: exec.tenantId,
-      actorEmail: actor.email,
+      actorEmail: actor.user.email,
       action: 'execution.resume_requested',
       resourceType: 'execution',
       resourceId: String(execId),
@@ -316,7 +288,7 @@ phase11Router.post('/phase11/schema-evolution/:id/approve', async (req: AuthRequ
       .set({
         status: parsed.data.decision,
         mappingsJson: parsed.data.mappings,
-        approvedBy: actor.email,
+        approvedBy: actor.user.email,
         approvedAt: new Date(),
       })
       .where(eq(schemaEvolutionVersions.id, id))
@@ -324,7 +296,7 @@ phase11Router.post('/phase11/schema-evolution/:id/approve', async (req: AuthRequ
     if (!updated) return sendError(res, 404, 'Schema evolution record not found.');
     await writeAuditLog({
       tenantId: updated.tenantId,
-      actorEmail: actor.email,
+      actorEmail: actor.user.email,
       action: `schema_evolution.${parsed.data.decision}`,
       resourceType: 'dataset',
       resourceId: updated.datasetName,
@@ -385,16 +357,16 @@ phase11Router.put('/phase11/quotas/:tenantId', async (req: AuthRequest, res) => 
     const [saved] = existing
       ? await db
           .update(tenantResourceQuotas)
-          .set({ ...parsed.data, updatedBy: actor.email, updatedAt: new Date() })
+          .set({ ...parsed.data, updatedBy: actor.user.email, updatedAt: new Date() })
           .where(eq(tenantResourceQuotas.tenantId, tenantId))
           .returning()
       : await db
           .insert(tenantResourceQuotas)
-          .values({ tenantId, ...parsed.data, updatedBy: actor.email })
+          .values({ tenantId, ...parsed.data, updatedBy: actor.user.email })
           .returning();
     await writeAuditLog({
       tenantId,
-      actorEmail: actor.email,
+      actorEmail: actor.user.email,
       action: 'quota.updated',
       resourceType: 'tenant',
       resourceId: String(tenantId),
@@ -510,7 +482,7 @@ phase11Router.post('/phase11/benchmarks', async (req: AuthRequest, res) => {
         fileSizeKb: parsed.data.fileSizeKb,
         rejectedRows: parsed.data.rejectedRows,
         notes: parsed.data.notes,
-        createdBy: actor.email,
+        createdBy: actor.user.email,
       })
       .returning();
     res.status(201).json({

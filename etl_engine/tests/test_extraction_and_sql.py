@@ -167,13 +167,25 @@ class TestExtractionAndSql(unittest.TestCase):
         with self.assertRaises(PermanentConfigurationError):
             unconfigured.connect()
 
-        # Missing driver raises DependencyUnavailableError when no stub injected.
+        # When no stub is injected, missing drivers raise DependencyUnavailableError.
+        # A prepared runtime with the MSSQL ADBC driver installed must attempt a real
+        # connection and fail closed without leaking the URI.
         no_driver = SqlServerAdbcConnector(
             SqlServerAdbcConfig(uri_env="TEST_MSSQL_URI"),
             env_getter=lambda _k: "sqlserver://example/db",
         )
-        with self.assertRaises(DependencyUnavailableError):
-            no_driver.connect()
+        try:
+            no_driver._load_dbapi()
+            driver_available = True
+        except DependencyUnavailableError:
+            driver_available = False
+        if driver_available:
+            with self.assertRaises(PermanentConfigurationError) as ctx:
+                no_driver.connect()
+            self.assertNotIn("sqlserver://example/db", str(ctx.exception))
+        else:
+            with self.assertRaises(DependencyUnavailableError):
+                no_driver.connect()
 
     def test_declarative_transform_validation_and_quarantine(self):
         with self.assertRaises(PermanentConfigurationError):

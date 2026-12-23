@@ -11,7 +11,7 @@ import {
   FolderSearch,
   GitBranch,
   RotateCcw,
-  ShieldCheck,
+  BadgeCheck,
   Upload,
 } from 'lucide-react';
 import {
@@ -27,8 +27,10 @@ import {
 } from 'recharts';
 import { apiRequest } from '../../shared/api/client';
 import { useApp } from '../../shared/lib/app-context';
+import { downloadTableCsv } from '../../shared/lib/export-table';
 import { formatCompactNumber, formatDateTime, formatDuration, formatNumber } from '../../shared/lib/format';
-import type { DashboardSummaryDTO, PipelineDTO } from '../../shared/types/platform';
+import { useTableState } from '../../shared/lib/use-table-state';
+import type { DashboardSummaryDTO, ExecutionDTO, PipelineDTO } from '../../shared/types/platform';
 import { Button } from '../../shared/ui/Button';
 import {
   Table,
@@ -37,8 +39,14 @@ import {
   TableHead,
   TableHeaderCell,
   TableIdCell,
+  TableContainer,
+  TablePagination,
   TableRow,
+  TableScroll,
+  TableState,
+  TableToolbar,
 } from '../../shared/ui/DataTable';
+import { IconBadge } from '../../shared/ui/IconBadge';
 import { KpiCard } from '../../shared/ui/KpiCard';
 import { Panel } from '../../shared/ui/Panel';
 import { SelectDropdown } from '../../shared/ui/SelectDropdown';
@@ -136,6 +144,24 @@ export function DashboardPage() {
   );
 
   const recentExecutions = liveSummary?.recentExecutions ?? [];
+  const recentExecutionsTable = useTableState<
+    ExecutionDTO,
+    'id' | 'execution' | 'pipeline' | 'status' | 'rows' | 'duration'
+  >({
+    rows: recentExecutions,
+    searchText: (exe) =>
+      `${exe.id} ${exe.executionCode} ${exe.pipelineName ?? ''} ${exe.pipelineCode ?? ''} ${exe.pipelineId} ${exe.status}`,
+    sortValue: (exe, key) => {
+      if (key === 'id') return exe.id;
+      if (key === 'execution') return exe.executionCode;
+      if (key === 'pipeline') return exe.pipelineName ?? exe.pipelineCode ?? String(exe.pipelineId);
+      if (key === 'status') return exe.status;
+      if (key === 'rows') return exe.rowsLoaded;
+      return exe.durationMs ?? 0;
+    },
+    initialSort: 'id',
+    initialDir: 'desc',
+  });
   const recentChanges = liveSummary?.recentSchemaChanges ?? [];
   const recentAudit = liveSummary?.recentAudit ?? [];
   const infraRows = liveSummary?.infrastructure ?? infrastructure;
@@ -170,9 +196,13 @@ export function DashboardPage() {
           <div className="lg:col-span-7 xl:col-span-8 space-y-5 min-w-0">
             <div className="space-y-2">
               <p className="text-[11px] font-medium uppercase tracking-[0.2em] text-white/55 tabular-nums">
-                {locale === 'fa' ? 'فضای کاری شما' : 'YOUR WORKSPACE'} ·{' '}
-                {formatNumber(kpis.totalPipelines, locale)} {locale === 'fa' ? 'پایپ‌لاین' : 'pipelines'} ·{' '}
-                {formatNumber(kpis.totalConnections, locale)} {locale === 'fa' ? 'اتصال' : 'connections'}
+                {locale === 'fa' ? 'فضای کاری شما' : 'YOUR WORKSPACE'}
+                {kpis.totalPipelines > 0
+                  ? ` · ${formatNumber(kpis.totalPipelines, locale)} ${locale === 'fa' ? 'پایپ‌لاین' : 'pipelines'}`
+                  : ''}
+                {kpis.totalConnections > 0
+                  ? ` · ${formatNumber(kpis.totalConnections, locale)} ${locale === 'fa' ? 'اتصال' : 'connections'}`
+                  : ''}
               </p>
               <h2 className="text-2xl sm:text-3xl font-semibold tracking-tight text-white leading-tight">
                 {locale === 'fa' ? `خوش آمدید، ${firstName}` : `Welcome back, ${firstName}`}
@@ -189,7 +219,7 @@ export function DashboardPage() {
                 onClick={() => navigate('pipelines')}
                 className="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-white/10 hover:bg-white/18 border border-white/12 text-xs font-medium text-white transition-colors cursor-pointer whitespace-nowrap"
               >
-                <GitBranch className="w-3.5 h-3.5 text-emerald-300" strokeWidth={1.7} />
+                <IconBadge icon={GitBranch} tone="green" size="xs" onDark interactive />
                 <span>{t.nav.pipelines}</span>
               </button>
               <button
@@ -197,7 +227,7 @@ export function DashboardPage() {
                 onClick={() => navigate('connections')}
                 className="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-white/10 hover:bg-white/18 border border-white/12 text-xs font-medium text-white transition-colors cursor-pointer whitespace-nowrap"
               >
-                <Database className="w-3.5 h-3.5 text-violet-300" strokeWidth={1.7} />
+                <IconBadge icon={Database} tone="violet" size="xs" onDark interactive />
                 <span>{t.nav.connections}</span>
               </button>
               <button
@@ -205,7 +235,7 @@ export function DashboardPage() {
                 onClick={() => navigate('catalog')}
                 className="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-white/10 hover:bg-white/18 border border-white/12 text-xs font-medium text-white transition-colors cursor-pointer whitespace-nowrap"
               >
-                <FolderSearch className="w-3.5 h-3.5 text-cyan-300" strokeWidth={1.7} />
+                <IconBadge icon={FolderSearch} tone="cyan" size="xs" onDark interactive />
                 <span>{t.nav.catalog}</span>
               </button>
               <button
@@ -213,7 +243,7 @@ export function DashboardPage() {
                 onClick={() => navigate('executions')}
                 className="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-white/10 hover:bg-white/18 border border-white/12 text-xs font-medium text-white transition-colors cursor-pointer whitespace-nowrap"
               >
-                <Activity className="w-3.5 h-3.5 text-amber-300" strokeWidth={1.7} />
+                <IconBadge icon={Activity} tone="amber" size="xs" onDark interactive />
                 <span>{t.nav.executions}</span>
               </button>
             </div>
@@ -273,7 +303,7 @@ export function DashboardPage() {
           onClick={() => navigate('executions')}
           className="lg:col-span-4 gradian-card-glow-amber border border-line/85 rounded-[var(--gradian-radius-card)] p-5 soft-surface-card soft-surface-card-hover text-start flex flex-col justify-between gap-4 cursor-pointer group hover:border-amber-300/80 dark:hover:border-amber-500/40"
         >
-          <div className={`w-10 h-10 rounded-full flex items-center justify-center ${SEMANTIC_TONES.amber.iconCircle} ${SEMANTIC_TONES.amber.iconColor}`}>
+          <div className={`w-10 h-10 rounded-full flex items-center justify-center transition-[transform,box-shadow] duration-200 ease-out group-hover:scale-110 group-hover:-translate-y-0.5 group-hover:shadow-[0_10px_18px_-12px_rgba(16,17,22,0.45)] ${SEMANTIC_TONES.amber.iconCircle} ${SEMANTIC_TONES.amber.iconColor}`}>
             <Activity className="w-[18px] h-[18px]" strokeWidth={1.75} aria-hidden="true" />
           </div>
           <div className="space-y-1">
@@ -317,7 +347,7 @@ export function DashboardPage() {
             {[
               { id: 'pipelines' as const, label: t.nav.pipelines, meta: `${formatNumber(kpis.totalPipelines, locale)} total`, icon: GitBranch, tone: SEMANTIC_TONES.violet },
               { id: 'connections' as const, label: t.nav.connections, meta: `${formatNumber(kpis.healthyConnections, locale)} healthy`, icon: Database, tone: SEMANTIC_TONES.blue },
-              { id: 'quality' as const, label: t.nav.quality, meta: `${formatCompactNumber(kpis.recordsRejected, locale)} rejected`, icon: ShieldCheck, tone: SEMANTIC_TONES.teal },
+              { id: 'quality' as const, label: t.nav.quality, meta: `${formatCompactNumber(kpis.recordsRejected, locale)} rejected`, icon: BadgeCheck, tone: SEMANTIC_TONES.teal },
               { id: 'catalog' as const, label: t.nav.catalog, meta: `${formatNumber(recentChanges.length, locale)} drift items`, icon: FolderSearch, tone: SEMANTIC_TONES.cyan },
             ].map((item) => {
               const Icon = item.icon;
@@ -329,7 +359,7 @@ export function DashboardPage() {
                   className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-[14px] border border-line-subtle bg-surface-subtle hover:bg-surface-hover hover:border-[var(--gradian-primary-border)] transition-all duration-150 cursor-pointer group text-start"
                 >
                   <div className="flex items-center gap-3 min-w-0">
-                    <span className={`w-9 h-9 rounded-full flex items-center justify-center shrink-0 ${item.tone.iconCircle}`}>
+                    <span className={`w-9 h-9 rounded-full flex items-center justify-center shrink-0 transition-[transform,box-shadow] duration-200 ease-out group-hover:scale-110 group-hover:-translate-y-0.5 group-hover:shadow-[0_10px_18px_-12px_rgba(16,17,22,0.45)] ${item.tone.iconCircle}`}>
                       <Icon className={`w-4 h-4 ${item.tone.iconColor}`} strokeWidth={1.8} aria-hidden="true" />
                     </span>
                     <div className="min-w-0 leading-tight">
@@ -447,7 +477,7 @@ export function DashboardPage() {
             detail={`${formatNumber(kpis.activePipelines, locale)} published / scheduled`}
             icon={GitBranch}
             tone="violet"
-            onClick={() => navigate('designer')}
+            onClick={() => navigate('pipelines')}
           />
           <KpiCard
             label={t.dashboard.kpiExecutions}
@@ -598,54 +628,125 @@ export function DashboardPage() {
 
       <div className="grid grid-cols-1 xl:grid-cols-3 gap-6">
         <Panel title={t.dashboard.recentExecutions} className="xl:col-span-2">
-          <div className="w-full min-w-0 overflow-x-auto">
-            <Table>
-              <TableHead>
-                <tr>
-                  <TableHeaderCell className="w-[76px]">ID</TableHeaderCell>
-                  <TableHeaderCell>Execution</TableHeaderCell>
-                  <TableHeaderCell>Pipeline</TableHeaderCell>
-                  <TableHeaderCell>Status</TableHeaderCell>
-                  <TableHeaderCell align="end">Rows Loaded</TableHeaderCell>
-                  <TableHeaderCell align="end">Duration</TableHeaderCell>
-                </tr>
-              </TableHead>
-              <TableBody>
-                {recentExecutions.length === 0 ? (
+          <TableContainer
+            className="!border-0 !shadow-none !bg-transparent"
+            toolbar={
+              <TableToolbar
+                className="!border-0 !rounded-none !shadow-none !bg-transparent !p-0 !px-5 !pt-4 !pb-0"
+                searchValue={recentExecutionsTable.search}
+                onSearchChange={recentExecutionsTable.onSearchChange}
+                searchPlaceholder="Search recent executions..."
+              />
+            }
+            footer={
+              recentExecutions.length > 0 ? (
+                <TablePagination
+                  page={recentExecutionsTable.page}
+                  pageSize={recentExecutionsTable.pageSize}
+                  totalItems={recentExecutionsTable.filtered.length}
+                  onPageChange={recentExecutionsTable.setPage}
+                  onPageSizeChange={recentExecutionsTable.setPageSize}
+                  exportLabel="Export displayed executions"
+                  onExport={() =>
+                    downloadTableCsv(
+                      'dashboard-recent-executions',
+                      ['ID', 'Execution', 'Pipeline', 'Status', 'Rows Loaded', 'Duration'],
+                      recentExecutionsTable.pageRows.map((exe) => [
+                        exe.id,
+                        exe.executionCode,
+                        exe.pipelineName ?? exe.pipelineCode ?? `#${exe.pipelineId}`,
+                        exe.status,
+                        exe.rowsLoaded,
+                        exe.durationMs,
+                      ]),
+                    )
+                  }
+                />
+              ) : undefined
+            }
+          >
+            <TableScroll>
+              <Table>
+                <TableHead>
                   <tr>
-                    <td colSpan={6} className="px-5 py-10 text-center text-xs text-ink-muted">
-                      No executions recorded in PostgreSQL yet for this filter.
-                    </td>
-                  </tr>
-                ) : (
-                  recentExecutions.map((exe) => (
-                    <TableRow
-                      key={exe.id}
-                      interactive
-                      onClick={() => navigate('executions')}
+                    <TableHeaderCell
+                      className="w-[76px]"
+                      sortDir={recentExecutionsTable.sortKey === 'id' ? recentExecutionsTable.sortDir : null}
+                      onSort={() => recentExecutionsTable.toggleSort('id')}
                     >
-                      <TableIdCell id={exe.id} />
-                      <TableCell mono className="text-ink whitespace-nowrap">
-                        {exe.executionCode}
-                      </TableCell>
-                      <TableCell className="truncate max-w-[200px]">
-                        {exe.pipelineName ?? exe.pipelineCode ?? `#${exe.pipelineId}`}
-                      </TableCell>
-                      <TableCell>
-                        <StatusLabel status={exe.status} />
-                      </TableCell>
-                      <TableCell align="end" mono>
-                        {formatNumber(exe.rowsLoaded, locale)}
-                      </TableCell>
-                      <TableCell align="end" mono className="text-ink-muted">
-                        {formatDuration(exe.durationMs)}
-                      </TableCell>
-                    </TableRow>
-                  ))
-                )}
-              </TableBody>
-            </Table>
-          </div>
+                      ID
+                    </TableHeaderCell>
+                    <TableHeaderCell
+                      sortDir={recentExecutionsTable.sortKey === 'execution' ? recentExecutionsTable.sortDir : null}
+                      onSort={() => recentExecutionsTable.toggleSort('execution')}
+                    >
+                      Execution
+                    </TableHeaderCell>
+                    <TableHeaderCell
+                      sortDir={recentExecutionsTable.sortKey === 'pipeline' ? recentExecutionsTable.sortDir : null}
+                      onSort={() => recentExecutionsTable.toggleSort('pipeline')}
+                    >
+                      Pipeline
+                    </TableHeaderCell>
+                    <TableHeaderCell
+                      sortDir={recentExecutionsTable.sortKey === 'status' ? recentExecutionsTable.sortDir : null}
+                      onSort={() => recentExecutionsTable.toggleSort('status')}
+                    >
+                      Status
+                    </TableHeaderCell>
+                    <TableHeaderCell
+                      align="end"
+                      sortDir={recentExecutionsTable.sortKey === 'rows' ? recentExecutionsTable.sortDir : null}
+                      onSort={() => recentExecutionsTable.toggleSort('rows')}
+                    >
+                      Rows Loaded
+                    </TableHeaderCell>
+                    <TableHeaderCell
+                      align="end"
+                      sortDir={recentExecutionsTable.sortKey === 'duration' ? recentExecutionsTable.sortDir : null}
+                      onSort={() => recentExecutionsTable.toggleSort('duration')}
+                    >
+                      Duration
+                    </TableHeaderCell>
+                  </tr>
+                </TableHead>
+                <TableBody>
+                  {recentExecutions.length === 0 ? (
+                    <TableState colSpan={6}>
+                      No executions recorded in PostgreSQL yet for this filter.
+                    </TableState>
+                  ) : recentExecutionsTable.pageRows.length === 0 ? (
+                    <TableState colSpan={6}>No executions match this search.</TableState>
+                  ) : (
+                    recentExecutionsTable.pageRows.map((exe) => (
+                      <TableRow
+                        key={exe.id}
+                        interactive
+                        onClick={() => navigate('executions')}
+                      >
+                        <TableIdCell id={exe.id} />
+                        <TableCell mono className="text-ink whitespace-nowrap">
+                          {exe.executionCode}
+                        </TableCell>
+                        <TableCell className="truncate max-w-[200px]">
+                          {exe.pipelineName ?? exe.pipelineCode ?? `#${exe.pipelineId}`}
+                        </TableCell>
+                        <TableCell>
+                          <StatusLabel status={exe.status} />
+                        </TableCell>
+                        <TableCell align="end" mono>
+                          {formatNumber(exe.rowsLoaded, locale)}
+                        </TableCell>
+                        <TableCell align="end" mono className="text-ink-muted">
+                          {formatDuration(exe.durationMs)}
+                        </TableCell>
+                      </TableRow>
+                    ))
+                  )}
+                </TableBody>
+              </Table>
+            </TableScroll>
+          </TableContainer>
         </Panel>
 
         <Panel

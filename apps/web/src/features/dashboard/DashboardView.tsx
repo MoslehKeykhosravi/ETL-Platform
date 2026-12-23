@@ -37,7 +37,7 @@ export function DashboardView() {
     <div className="space-y-6">
       <PageHeader
         eyebrow="Control Plane Telemetry"
-        title="Operational Dashboard"
+        title="Operational Overview"
         description="Live tenant-scoped metrics computed directly from PostgreSQL operational tables via GET /api/v1/dashboard/summary. Freshness reports real elapsed minutes since the latest succeeded run."
         actions={
           firebaseUser ? (

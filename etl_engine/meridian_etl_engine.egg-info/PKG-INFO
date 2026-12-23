@@ -1,0 +1,40 @@
+Metadata-Version: 2.4
+Name: meridian-etl-engine
+Version: 0.1.0
+Summary: Decoupled Python Data Plane ETL engine (FastAPI, ADBC, Polars, PyArrow, Parquet, ClickHouse)
+Requires-Python: >=3.11
+Requires-Dist: fastapi>=0.115.0
+Requires-Dist: uvicorn[standard]>=0.32.0
+Requires-Dist: pydantic>=2.9.0
+Requires-Dist: pydantic-settings>=2.6.0
+Requires-Dist: polars>=1.12.0
+Requires-Dist: pyarrow>=18.0.0
+Requires-Dist: adbc-driver-manager>=1.2.0
+Requires-Dist: clickhouse-connect>=0.8.0
+Requires-Dist: cryptography>=42.0.0
+Requires-Dist: httpx>=0.27.0
+Provides-Extra: dev
+Requires-Dist: pytest>=8.3.0; extra == "dev"
+Provides-Extra: duckdb
+Requires-Dist: duckdb>=1.1.0; extra == "duckdb"
+Provides-Extra: sqlserver-pyodbc
+Requires-Dist: pyodbc>=5.1.0; extra == "sqlserver-pyodbc"
+Provides-Extra: sqlserver-adbc
+Requires-Dist: adbc-driver-manager>=1.2.0; extra == "sqlserver-adbc"
+Provides-Extra: postgres
+Requires-Dist: psycopg[binary]>=3.2.0; extra == "postgres"
+Requires-Dist: adbc-driver-postgresql>=1.2.0; extra == "postgres"
+Provides-Extra: mysql
+Requires-Dist: pymysql>=1.1.0; extra == "mysql"
+Provides-Extra: pandas
+Requires-Dist: pandas>=2.2.0; extra == "pandas"
+Provides-Extra: excel
+Requires-Dist: openpyxl>=3.1.0; extra == "excel"
+Provides-Extra: all-connectors
+Requires-Dist: duckdb>=1.1.0; extra == "all-connectors"
+Requires-Dist: pyodbc>=5.1.0; extra == "all-connectors"
+Requires-Dist: psycopg[binary]>=3.2.0; extra == "all-connectors"
+Requires-Dist: pymysql>=1.1.0; extra == "all-connectors"
+Requires-Dist: pandas>=2.2.0; extra == "all-connectors"
+Requires-Dist: openpyxl>=3.1.0; extra == "all-connectors"
+Requires-Dist: adbc-driver-postgresql>=1.2.0; extra == "all-connectors"

@@ -2,12 +2,12 @@ import { useEffect, useRef, useState } from 'react';
 import {
   Building2,
   ChevronDown,
-  Languages,
   LogOut,
   Settings,
   User,
 } from 'lucide-react';
 import { useApp } from '../../shared/lib/app-context';
+import { LanguageSelector } from '../../shared/ui/LanguageSelector';
 
 interface UserAccountMenuProps {
   /** 'header' renders a compact pill opening downward; 'sidebar' renders the full card opening upward */
@@ -34,6 +34,7 @@ export function UserAccountMenu({ variant, compact = false, onAction }: UserAcco
     profile,
     activeRole,
     isPlatformAdmin,
+    canAccessRoute,
     accessibleTenants,
     activeTenantId,
     locale,
@@ -264,7 +265,7 @@ export function UserAccountMenu({ variant, compact = false, onAction }: UserAcco
           ref={menuRef}
           role="menu"
           aria-label={t.userMenu.myProfile}
-          className={`absolute z-[var(--gradian-z-modal)] rounded-[var(--gradian-radius-popover)] border border-line bg-surface shadow-[var(--gradian-shadow-popover)] overflow-hidden meridian-popover-enter ${popoverPositionClass}`}
+          className={`absolute z-[var(--gradian-z-modal)] rounded-[var(--gradian-radius-popover)] border border-line bg-surface shadow-[var(--gradian-shadow-popover)] overflow-visible meridian-popover-enter ${popoverPositionClass}`}
         >
           {/* User Identity Header */}
           <div className="p-3.5 border-b border-line-subtle bg-surface-subtle/50">
@@ -311,47 +312,16 @@ export function UserAccountMenu({ variant, compact = false, onAction }: UserAcco
             </div>
           </div>
 
-          {/* Horizontal Language Selector (theme toggle remains in global header) */}
-          <div className="p-2.5 border-b border-line-subtle">
-            <div className="flex items-center justify-between gap-2">
-              <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-ink-muted shrink-0">
-                <Languages className="w-3.5 h-3.5 text-ink-subtle" strokeWidth={1.65} aria-hidden="true" />
-                <span>{t.userMenu.language}</span>
-              </span>
-              <div
-                role="group"
-                aria-label={t.userMenu.language}
-                className="inline-flex items-center rounded-lg border border-line bg-surface-subtle p-0.5 gap-0.5"
-              >
-                <button
-                  type="button"
-                  role="menuitem"
-                  aria-pressed={locale === 'en'}
-                  onClick={() => setLocale('en')}
-                  className={`h-6.5 px-2.5 rounded-md text-[11px] font-medium transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500/30 ${
-                    locale === 'en'
-                      ? 'bg-surface text-accent-ink shadow-xs border border-[var(--gradian-primary-border)]/70'
-                      : 'text-ink-secondary hover:text-ink hover:bg-surface/60 border border-transparent'
-                  }`}
-                >
-                  English
-                </button>
-                <span className="h-3.5 w-px bg-line shrink-0" aria-hidden="true" />
-                <button
-                  type="button"
-                  role="menuitem"
-                  aria-pressed={locale === 'fa'}
-                  onClick={() => setLocale('fa')}
-                  className={`h-6.5 px-2.5 rounded-md text-[11px] font-medium transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500/30 ${
-                    locale === 'fa'
-                      ? 'bg-surface text-accent-ink shadow-xs border border-[var(--gradian-primary-border)]/70'
-                      : 'text-ink-secondary hover:text-ink hover:bg-surface/60 border border-transparent'
-                  }`}
-                >
-                  فارسی
-                </button>
-              </div>
-            </div>
+          {/* Vertical language dropdown matching the login selector */}
+          <div className="p-1.5 border-b border-line-subtle">
+            <LanguageSelector
+              locale={locale}
+              onChange={setLocale}
+              variant="row"
+              placement="down"
+              align="start"
+              label={t.userMenu.language}
+            />
           </div>
 
           {/* Navigation Actions */}
@@ -373,7 +343,7 @@ export function UserAccountMenu({ variant, compact = false, onAction }: UserAcco
               </div>
             </button>
 
-            {isPlatformAdmin && (
+            {canAccessRoute('settings') && (
               <button
                 type="button"
                 role="menuitem"

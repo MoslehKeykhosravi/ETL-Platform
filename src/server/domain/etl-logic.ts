@@ -1,3 +1,5 @@
+import { DEFAULT_ROLES, type PermissionAction } from './permissions.ts';
+export type { PermissionAction } from './permissions.ts';
 import type { ExtractionStrategy, LoadStrategy, UserRole } from '../../shared/types/platform';
 
 export interface StrategyDocumentation {
@@ -143,63 +145,8 @@ export function canCommitWatermark(params: {
   return { allowed: true, reason: 'Safe to commit watermark.' };
 }
 
-export type PermissionAction =
-  | 'workspace:read'
-  | 'tenant:manage'
-  | 'user:manage'
-  | 'connection:write'
-  | 'connection:test'
-  | 'pipeline:write'
-  | 'pipeline:publish'
-  | 'execution:trigger'
-  | 'execution:cancel'
-  | 'quality:write'
-  | 'audit:read'
-  | 'settings:manage';
-
-const ROLE_PERMISSIONS: Record<UserRole, PermissionAction[]> = {
-  platform_admin: [
-    'workspace:read',
-    'tenant:manage',
-    'user:manage',
-    'connection:write',
-    'connection:test',
-    'pipeline:write',
-    'pipeline:publish',
-    'execution:trigger',
-    'execution:cancel',
-    'quality:write',
-    'audit:read',
-    'settings:manage',
-  ],
-  tenant_admin: [
-    'workspace:read',
-    'user:manage',
-    'connection:write',
-    'connection:test',
-    'pipeline:write',
-    'pipeline:publish',
-    'execution:trigger',
-    'execution:cancel',
-    'quality:write',
-    'audit:read',
-  ],
-  data_engineer: [
-    'workspace:read',
-    'connection:write',
-    'connection:test',
-    'pipeline:write',
-    'pipeline:publish',
-    'execution:trigger',
-    'execution:cancel',
-    'quality:write',
-  ],
-  operator: ['workspace:read', 'connection:test', 'execution:trigger', 'execution:cancel'],
-  data_analyst: ['workspace:read'],
-  data_steward: ['workspace:read', 'quality:write', 'audit:read'],
-  auditor: ['workspace:read', 'audit:read'],
-};
-
+/** Default policy for offline domain checks. Live requests use middleware/access. */
 export function hasPermission(role: UserRole, action: PermissionAction): boolean {
-  return ROLE_PERMISSIONS[role]?.includes(action) ?? false;
+  const definition = DEFAULT_ROLES.find(r => r.id === role);
+  return !!definition && (action === 'workspace:read' || definition.permissions.includes(action));
 }

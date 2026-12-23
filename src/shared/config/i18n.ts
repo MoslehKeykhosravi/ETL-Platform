@@ -34,6 +34,7 @@ export interface Translations {
     contracts: string;
     versions: string;
     iam: string;
+    roles: string;
     security: string;
     infrastructure: string;
     runtime: string;
@@ -118,13 +119,13 @@ const en: Translations = {
     administration: 'Administration',
   },
   nav: {
-    dashboard: 'Dashboard',
+    dashboard: 'Overview',
     meridian_ai: 'Meridian AI',
     tenants: 'Tenants',
     connections: 'Connections',
     catalog: 'Data Sources & Catalog',
     pipelines: 'Pipelines',
-    designer: 'Pipelines',
+    designer: 'Pipeline Designer',
     transformations: 'Transformations',
     schedules: 'Schedules',
     executions: 'Executions',
@@ -136,6 +137,7 @@ const en: Translations = {
     contracts: 'Data Contracts',
     versions: 'Version Control',
     iam: 'Users',
+    roles: 'Roles',
     security: 'Security & Audit',
     infrastructure: 'Infrastructure',
     runtime: 'Runtime & Components',
@@ -220,13 +222,13 @@ const fa: Translations = {
     administration: 'مدیریت سیستم',
   },
   nav: {
-    dashboard: 'داشبورد',
+    dashboard: 'نمای کلی',
     meridian_ai: 'هوش مصنوعی مریدین',
     tenants: 'مستاجران',
     connections: 'اتصالات',
     catalog: 'منابع و کاتالوگ داده',
     pipelines: 'پایپ‌لاین‌ها',
-    designer: 'پایپ‌لاین‌ها',
+    designer: 'طراح پایپ‌لاین',
     transformations: 'تبدیل‌های داده',
     schedules: 'زمان‌بندی‌ها',
     executions: 'اجراها',
@@ -238,6 +240,7 @@ const fa: Translations = {
     contracts: 'قراردادهای داده',
     versions: 'کنترل نسخه',
     iam: 'کاربران',
+    roles: 'نقش‌ها',
     security: 'امنیت و ممیزی',
     infrastructure: 'زیرساخت',
     runtime: 'موتورها و کامپوننت‌ها',

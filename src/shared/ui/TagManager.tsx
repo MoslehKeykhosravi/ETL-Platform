@@ -285,7 +285,8 @@ export function TagPicker({
                 onClick={handleCreate}
                 className="w-full h-7.5 px-2.5 rounded-lg bg-violet-600 hover:bg-violet-700 text-white text-xs font-medium flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 transition-colors"
               >
-                <Plus className="w-3.5 h-3.5" strokeWidth={2} />
+                <Plus className="w-3.5 h-3.5" strokeWidth={1.9} />
+                <TagIcon className="w-3.5 h-3.5" strokeWidth={1.7} />
                 <span className="truncate">Create &ldquo;{query.trim()}&rdquo;</span>
               </button>
             </div>

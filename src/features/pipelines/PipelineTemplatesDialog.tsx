@@ -58,15 +58,18 @@ export function PipelineTemplatesDialog({
             >
               <div className="space-y-2.5">
                 <div className="flex items-start justify-between gap-2">
-                  <div>
+                  <div className="flex items-start gap-2.5 min-w-0">
+                    <Layers className="w-4 h-4 text-slate-400 shrink-0 mt-0.5" />
+                    <div className="min-w-0">
                     <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                       {tpl.name}
                     </p>
                     <p className="text-[11px] font-medium text-violet-700 dark:text-violet-300 mt-0.5">
                       {tpl.category}
                     </p>
+                    </div>
                   </div>
-                  <Layers className="w-4 h-4 text-slate-400 shrink-0 mt-0.5" />
+                  <Sparkles className="w-4 h-4 text-violet-400 shrink-0 mt-0.5" />
                 </div>
 
                 <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">

@@ -72,6 +72,7 @@ export interface RuntimeNotificationDTO {
   id: number;
   componentId: string;
   packageName: string;
+  displayName?: string;
   installedVersion: string | null;
   latestVersion: string;
   releaseDate: string | null;

@@ -11,7 +11,7 @@ interface PanelProps {
 export function Panel({ title, subtitle, action, children, className = '' }: PanelProps) {
   return (
     <section
-      className={`bg-surface border border-line/85 rounded-[var(--gradian-radius-card)] soft-surface-card overflow-hidden ${className}`}
+      className={`min-w-0 max-w-full bg-surface border border-line/85 rounded-[var(--gradian-radius-card)] soft-surface-card overflow-hidden isolate ${className}`}
     >
       {(title || action) && (
         <div className="flex items-center justify-between gap-4 px-5 py-3.5 border-b border-line-subtle">

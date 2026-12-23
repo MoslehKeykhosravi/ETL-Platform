@@ -3,7 +3,6 @@ import {
   AlertTriangle,
   FunctionSquare,
   Loader2,
-  Plus,
   RefreshCw,
   Trash2,
 } from 'lucide-react';
@@ -12,7 +11,7 @@ import type {
   StoredProcedureParameterBinding,
   StoredProcedureParameterDTO,
 } from '../../shared/types/platform';
-import { Button } from '../../shared/ui/Button';
+import { AddActionButton } from '../../shared/ui/DataTable';
 import { inputClass } from '../../shared/ui/FormPrimitives';
 import type { DesignerFlowNode } from './designer-nodes';
 
@@ -431,15 +430,12 @@ export function StoredProcedureParamsEditor({
             />
             Null
           </label>
-          <Button
-            size="sm"
-            variant="secondary"
+          <AddActionButton
+            icon={FunctionSquare}
+            label="Add parameter"
             disabled={!newName.trim()}
             onClick={handleAddManual}
-          >
-            <Plus className="w-3 h-3" />
-            Add
-          </Button>
+          />
         </div>
       </div>
     </section>

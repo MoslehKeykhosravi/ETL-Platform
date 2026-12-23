@@ -1,37 +1,67 @@
 import { useEffect, useState } from 'react';
-import { Plus, RefreshCw, ShieldCheck } from 'lucide-react';
+import { BadgeCheck } from 'lucide-react';
 import { apiRequest } from '../../shared/api/client';
 import { DEMO_QUALITY_RULES, DEMO_TENANTS } from '../../shared/api/demo-seed';
 import { useApp } from '../../shared/lib/app-context';
-import type { QualityRuleDTO, TenantDTO } from '../../shared/types/platform';
+import { downloadTableCsv } from '../../shared/lib/export-table';
+import { useTableState } from '../../shared/lib/use-table-state';
+import type { QualityRuleDTO } from '../../shared/types/platform';
 import { Button } from '../../shared/ui/Button';
 import {
+  AddActionButton,
+  RefreshIconButton,
   SegmentedTabs,
   Table,
   TableBody,
   TableCell,
   TableContainer,
+  TableEntityGrid,
+  TableEntityGridCard,
   TableHead,
   TableHeaderCell,
   TableIdCell,
+  TablePagination,
   TableRow,
+  TableState,
   TableToolbar,
 } from '../../shared/ui/DataTable';
 import { Dialog } from '../../shared/ui/Dialog';
 import { EmptyState, Field, inputClass } from '../../shared/ui/FormPrimitives';
-import { SectionHero } from '../../shared/ui/SectionHero';
+import { SectionHero, visibleCountLabel } from '../../shared/ui/SectionHero';
 import { StatusLabel } from '../../shared/ui/StatusLabel';
 import { QuarantinePage } from './QuarantinePage';
 import { QualityReportsSection } from './QualityReportsSection';
 
 export function QualityPage() {
-  const { isLiveMode, notify, t } = useApp();
+  const { isLiveMode, notify, t, can, activeTenantId, accessibleTenants } = useApp();
+  const canWrite = can('quality:write');
+  const tenants = isLiveMode
+    ? accessibleTenants.filter((tenant) => activeTenantId === 'all' || tenant.id === activeTenantId)
+    : DEMO_TENANTS;
   const [activeTab, setActiveTab] = useState<'rules' | 'quarantine' | 'reports'>('rules');
   const [rules, setRules] = useState<QualityRuleDTO[]>(() => (isLiveMode ? [] : DEMO_QUALITY_RULES));
-  const [tenants, setTenants] = useState<TenantDTO[]>(() => (isLiveMode ? [] : DEMO_TENANTS));
   const [open, setOpen] = useState(false);
+  const [viewMode, setViewMode] = useState<'table' | 'grid'>('table');
+  const rulesTable = useTableState<
+    QualityRuleDTO,
+    'id' | 'code' | 'name' | 'dimension' | 'target' | 'failure' | 'status'
+  >({
+    rows: rules,
+    searchText: (rule) =>
+      `${rule.id} ${rule.pipelineCode ?? ''} ${rule.name} ${rule.dimension} ${rule.ruleType} ${rule.targetTable} ${rule.targetColumn ?? ''} ${rule.expression} ${rule.failureAction} ${rule.lastStatus}`,
+    sortValue: (rule, key) => {
+      if (key === 'id') return rule.id;
+      if (key === 'code') return rule.pipelineCode ?? '';
+      if (key === 'dimension') return `${rule.dimension}${rule.ruleType}`;
+      if (key === 'target') return rule.targetTable;
+      if (key === 'failure') return rule.failureAction;
+      if (key === 'status') return rule.lastStatus;
+      return rule.name;
+    },
+    initialSort: 'id',
+  });
   const [form, setForm] = useState({
-    tenantId: 1,
+    tenantId: tenants[0]?.id ?? 1,
     name: '',
     dimension: 'completeness',
     ruleType: 'not_null',
@@ -44,17 +74,12 @@ export function QualityPage() {
   const load = async () => {
     if (!isLiveMode) {
       setRules(DEMO_QUALITY_RULES);
-      setTenants(DEMO_TENANTS);
       return;
     }
     try {
-      const [rRes, tRes] = await Promise.all([
-        apiRequest<{ rules: QualityRuleDTO[] }>('/quality-rules'),
-        apiRequest<{ tenants: TenantDTO[] }>('/tenants'),
-      ]);
+      const tenantQuery = typeof activeTenantId === 'number' ? `?tenantId=${activeTenantId}` : '';
+      const rRes = await apiRequest<{ rules: QualityRuleDTO[] }>(`/quality-rules${tenantQuery}`);
       setRules(rRes.rules);
-      setTenants(tRes.tenants);
-      if (tRes.tenants[0]) setForm((prev) => ({ ...prev, tenantId: tRes.tenants[0].id }));
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Failed to load rules.', 'error');
     }
@@ -62,7 +87,7 @@ export function QualityPage() {
 
   useEffect(() => {
     void load();
-  }, [isLiveMode]);
+  }, [isLiveMode, activeTenantId]);
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -90,8 +115,8 @@ export function QualityPage() {
         eyebrow="DATA QUALITY"
         title={t.nav.quality}
         description="Completeness, uniqueness, validity, freshness checks, and quarantine failure actions."
-        countLabel={`${rules.length} rules`}
-        icon={ShieldCheck}
+        countLabel={visibleCountLabel([{ count: rules.length, singular: 'rule' }])}
+        icon={BadgeCheck}
       />
 
       <SegmentedTabs
@@ -115,49 +140,95 @@ export function QualityPage() {
             <TableToolbar
               className="!border-0 !rounded-none !shadow-none !bg-transparent !p-0"
               title="Validation Rules"
-              subtitle="Completeness, uniqueness, validity, and freshness policies."
+              searchValue={rulesTable.search}
+              onSearchChange={rulesTable.onSearchChange}
+              searchPlaceholder="Search validation rules..."
+              viewMode={viewMode === 'grid' ? 'grid' : 'list'}
+              onViewModeChange={(mode) => setViewMode(mode === 'grid' ? 'grid' : 'table')}
               actions={
                 <>
-                  <Button size="sm" variant="secondary" onClick={() => void load()}>
-                    <RefreshCw className="w-3.5 h-3.5" />
-                    Refresh
-                  </Button>
-                  <Button size="sm" variant="primary" onClick={() => setOpen(true)}>
-                    <Plus className="w-3.5 h-3.5" />
-                    New Rule
-                  </Button>
+                  {canWrite && <AddActionButton icon={BadgeCheck} label="New Rule" onClick={() => setOpen(true)} />}
+                  <RefreshIconButton label="Refresh quality rules" onClick={() => void load()} />
                 </>
               }
             />
+          }
+          footer={
+            rules.length > 0 ? (
+              <TablePagination
+                page={rulesTable.page}
+                pageSize={rulesTable.pageSize}
+                totalItems={rulesTable.filtered.length}
+                onPageChange={rulesTable.setPage}
+                onPageSizeChange={rulesTable.setPageSize}
+                exportLabel="Export displayed quality rules"
+                onExport={() =>
+                  downloadTableCsv(
+                    'quality-rules',
+                    ['ID', 'Code', 'Rule', 'Dimension', 'Target', 'On Failure', 'Last Result'],
+                    rulesTable.pageRows.map((rule) => [
+                      rule.id,
+                      rule.pipelineCode ?? '',
+                      rule.name,
+                      rule.dimension,
+                      `${rule.targetTable}${rule.targetColumn ? `.${rule.targetColumn}` : ''}`,
+                      rule.failureAction,
+                      rule.lastStatus,
+                    ]),
+                  )
+                }
+              />
+            ) : undefined
           }
         >
           {rules.length === 0 ? (
             <EmptyState
               title="No data quality rules defined yet"
               description="Add completeness, uniqueness, or validity rules to guard downstream datasets."
-              icon={ShieldCheck}
-              action={
-                <Button size="sm" variant="primary" onClick={() => setOpen(true)}>
-                  New Rule
-                </Button>
+              icon={BadgeCheck}
+              action={canWrite &&
+                <AddActionButton icon={BadgeCheck} label="New Rule" onClick={() => setOpen(true)} />
               }
             />
+          ) : viewMode === 'grid' ? (
+            <TableEntityGrid>
+              {rulesTable.pageRows.map((r) => (
+                <TableEntityGridCard
+                  key={r.id}
+                  title={r.name}
+                  subtitle={`#${r.id} · ${r.pipelineCode || '—'}`}
+                  status={<StatusLabel status={r.lastStatus} />}
+                  meta={
+                    <>
+                      <p className="capitalize text-ink-secondary">{r.dimension.replace(/_/g, ' ')}</p>
+                      <p className="font-mono text-ink-muted truncate">{r.targetTable}{r.targetColumn ? `.${r.targetColumn}` : ''}</p>
+                    </>
+                  }
+                />
+              ))}
+            </TableEntityGrid>
           ) : (
             <Table>
               <TableHead>
                 <tr>
-                  <TableHeaderCell className="w-[76px]">ID</TableHeaderCell>
-                  <TableHeaderCell>Rule</TableHeaderCell>
-                  <TableHeaderCell>Dimension / Type</TableHeaderCell>
-                  <TableHeaderCell>Target</TableHeaderCell>
-                  <TableHeaderCell>On Failure</TableHeaderCell>
-                  <TableHeaderCell align="end">Last Result</TableHeaderCell>
+                  <TableHeaderCell className="w-[76px]" sortDir={rulesTable.sortKey === 'id' ? rulesTable.sortDir : null} onSort={() => rulesTable.toggleSort('id')}>ID</TableHeaderCell>
+                  <TableHeaderCell sortDir={rulesTable.sortKey === 'code' ? rulesTable.sortDir : null} onSort={() => rulesTable.toggleSort('code')}>Code</TableHeaderCell>
+                  <TableHeaderCell sortDir={rulesTable.sortKey === 'name' ? rulesTable.sortDir : null} onSort={() => rulesTable.toggleSort('name')}>Rule</TableHeaderCell>
+                  <TableHeaderCell sortDir={rulesTable.sortKey === 'dimension' ? rulesTable.sortDir : null} onSort={() => rulesTable.toggleSort('dimension')}>Dimension / Type</TableHeaderCell>
+                  <TableHeaderCell sortDir={rulesTable.sortKey === 'target' ? rulesTable.sortDir : null} onSort={() => rulesTable.toggleSort('target')}>Target</TableHeaderCell>
+                  <TableHeaderCell sortDir={rulesTable.sortKey === 'failure' ? rulesTable.sortDir : null} onSort={() => rulesTable.toggleSort('failure')}>On Failure</TableHeaderCell>
+                  <TableHeaderCell align="end" sortDir={rulesTable.sortKey === 'status' ? rulesTable.sortDir : null} onSort={() => rulesTable.toggleSort('status')}>Last Result</TableHeaderCell>
                 </tr>
               </TableHead>
               <TableBody>
-                {rules.map((r) => (
+                {rulesTable.pageRows.length === 0 ? (
+                  <TableState colSpan={7}>No validation rules match this search.</TableState>
+                ) : rulesTable.pageRows.map((r) => (
                   <TableRow key={r.id}>
                     <TableIdCell id={r.id} />
+                    <TableCell mono className="whitespace-nowrap">
+                      {r.pipelineCode || '—'}
+                    </TableCell>
                     <TableCell className="max-w-[260px]">
                       <p className="text-[13px] font-medium text-ink truncate">{r.name}</p>
                       <p className="text-[11px] font-mono text-ink-muted mt-0.5 truncate">{r.expression}</p>
@@ -183,7 +254,7 @@ export function QualityPage() {
         </TableContainer>
       )}
 
-      <Dialog open={open} title="Create Data Quality Rule" onClose={() => setOpen(false)}>
+      <Dialog open={canWrite && open} title="Create Data Quality Rule" onClose={() => setOpen(false)}>
         <form onSubmit={handleCreate} className="space-y-4">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <Field label="Tenant" htmlFor="qr-tenant">

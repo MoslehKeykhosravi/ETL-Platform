@@ -2,11 +2,9 @@ import crypto from 'node:crypto';
 import { Router, type Response } from 'express';
 import { z } from 'zod';
 import { requireAuth, type AuthRequest } from '../../middleware/auth.ts';
-import { hasPermission, type PermissionAction } from '../domain/etl-logic.ts';
+import { authorize } from '../middleware/access.ts';
 import {
   canAccessTenant,
-  resolveTenantScopeForUser,
-  type TenantScopeFilter,
 } from '../middleware/tenant-scope.ts';
 import {
   createPipeline,
@@ -18,7 +16,6 @@ import {
   listMetadataAssets,
   listPipelines,
   listWorkers,
-  upsertUserFromToken,
   writeAuditLog,
 } from '../repositories/platform-repo.ts';
 import { getPipelineGraph, savePipelineGraph } from '../repositories/enterprise-repo.ts';
@@ -48,7 +45,6 @@ import {
   getAiProviderStatus,
   sanitizeForAiPrompt,
 } from '../infrastructure/ai-provider.ts';
-import type { UserRole } from '../../shared/types/platform.ts';
 
 export const aiRouter = Router();
 aiRouter.use(requireAuth);
@@ -80,30 +76,6 @@ function sendErr(res: Response, status: number, message: string, code?: string) 
   res.status(status).json({ error: message, ...(code ? { code } : {}) });
 }
 
-async function authorizeAi(req: AuthRequest, res: Response, action: PermissionAction) {
-  if (!req.user?.uid) {
-    sendErr(res, 401, 'Unauthorized: Missing authentication context.');
-    return null;
-  }
-  const user = await upsertUserFromToken({
-    uid: req.user.uid,
-    username: req.user.username,
-    authProvider: req.user.authProvider,
-    email: req.user.email ?? '',
-    displayName: typeof req.user.name === 'string' ? req.user.name : req.user.username,
-  });
-  if (user.status && user.status !== 'active') {
-    sendErr(res, 403, 'Forbidden: Your account has been disabled.');
-    return null;
-  }
-  const role = user.role as UserRole;
-  if (!hasPermission(role, action)) {
-    sendErr(res, 403, `Forbidden: Role "${role}" lacks "${action}" permission.`);
-    return null;
-  }
-  const tenantScope: TenantScopeFilter = await resolveTenantScopeForUser(user.id, role);
-  return { user, role, tenantScope };
-}
 
 function getTenantKey(tenantId?: number): string {
   return tenantId ? `t:${tenantId}` : 't:all';
@@ -122,7 +94,7 @@ function parseOptionalInt(v: unknown): number | undefined {
 
 aiRouter.get('/ai/status', async (req: AuthRequest, res) => {
   try {
-    const actor = await authorizeAi(req, res, 'workspace:read');
+    const actor = await authorize(req, res, 'ai:use');
     if (!actor) return;
     res.json({
       ...getAiProviderStatus(),
@@ -136,7 +108,7 @@ aiRouter.get('/ai/status', async (req: AuthRequest, res) => {
 
 aiRouter.get('/ai/context', async (req: AuthRequest, res) => {
   try {
-    const actor = await authorizeAi(req, res, 'workspace:read');
+    const actor = await authorize(req, res, 'ai:use');
     if (!actor) return;
     const tenantId = parseOptionalInt(req.query.tenantId);
     const pipelineId = parseOptionalInt(req.query.pipelineId);
@@ -192,7 +164,7 @@ aiRouter.get('/ai/context', async (req: AuthRequest, res) => {
 
 aiRouter.get('/ai/conversations', async (req: AuthRequest, res) => {
   try {
-    const actor = await authorizeAi(req, res, 'workspace:read');
+    const actor = await authorize(req, res, 'ai:use');
     if (!actor) return;
     const tenantId = parseOptionalInt(req.query.tenantId);
     if (tenantId !== undefined && !canAccessTenant(actor.tenantScope, tenantId)) {
@@ -217,7 +189,7 @@ aiRouter.get('/ai/conversations', async (req: AuthRequest, res) => {
 
 aiRouter.get('/ai/conversations/:id', async (req: AuthRequest, res) => {
   try {
-    const actor = await authorizeAi(req, res, 'workspace:read');
+    const actor = await authorize(req, res, 'ai:use');
     if (!actor) return;
     const convo = conversationsStore.get(String(req.params.id));
     if (!convo || convo.userId !== actor.user.id) {
@@ -232,7 +204,7 @@ aiRouter.get('/ai/conversations/:id', async (req: AuthRequest, res) => {
 
 aiRouter.delete('/ai/conversations/:id', async (req: AuthRequest, res) => {
   try {
-    const actor = await authorizeAi(req, res, 'workspace:read');
+    const actor = await authorize(req, res, 'ai:use');
     if (!actor) return;
     const id = String(req.params.id);
     const convo = conversationsStore.get(id);
@@ -280,7 +252,7 @@ const sqlAnalyzeSchema = z.object({
 
 aiRouter.post('/ai/sql/analyze', async (req: AuthRequest, res) => {
   try {
-    const actor = await authorizeAi(req, res, 'workspace:read');
+    const actor = await authorize(req, res, 'ai:use', 'connection:read');
     if (!actor) return;
     const parsed = sqlAnalyzeSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -374,7 +346,7 @@ const createAiPipelineSchema = z.object({
 
 aiRouter.post('/ai/pipelines/create', async (req: AuthRequest, res) => {
   try {
-    const actor = await authorizeAi(req, res, 'pipeline:write');
+    const actor = await authorize(req, res, 'ai:use', 'pipeline:create', 'connection:read');
     if (!actor) return;
     const parsed = createAiPipelineSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -476,7 +448,7 @@ const applyDiffSchema = z.object({
 
 aiRouter.post('/ai/pipelines/:id/apply-diff', async (req: AuthRequest, res) => {
   try {
-    const actor = await authorizeAi(req, res, 'pipeline:write');
+    const actor = await authorize(req, res, 'ai:use', 'pipeline:write', 'pipeline:read');
     if (!actor) return;
     const pipelineId = parseOptionalInt(req.params.id);
     if (!pipelineId) {
@@ -568,7 +540,7 @@ const spPlanSchema = z.object({
 
 aiRouter.post('/ai/stored-procedure/plan', async (req: AuthRequest, res) => {
   try {
-    const actor = await authorizeAi(req, res, 'workspace:read');
+    const actor = await authorize(req, res, 'ai:use', 'connection:read');
     if (!actor) return;
     const parsed = spPlanSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -616,7 +588,7 @@ const chatSchema = z.object({
 
 aiRouter.post('/ai/chat', async (req: AuthRequest, res) => {
   try {
-    const actor = await authorizeAi(req, res, 'workspace:read');
+    const actor = await authorize(req, res, 'ai:use');
     if (!actor) return;
     const parsed = chatSchema.safeParse(req.body);
     if (!parsed.success) {

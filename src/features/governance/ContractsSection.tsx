@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useState } from 'react';
-import { CheckCircle2, Plus, RefreshCw, Trash2, XCircle, AlertTriangle } from 'lucide-react';
+import { CheckCircle2, FileCheck, RefreshCw, Trash2, XCircle, AlertTriangle } from 'lucide-react';
 import { apiRequest } from '../../shared/api/client';
 import { DEMO_ASSETS, DEMO_DATA_CONTRACTS, DEMO_EXECUTIONS, DEMO_SCHEMA_CHANGES } from '../../shared/api/demo-seed';
 import { useApp } from '../../shared/lib/app-context';
+import { downloadTableCsv } from '../../shared/lib/export-table';
 import { formatDateTime } from '../../shared/lib/format';
+import { useTableState } from '../../shared/lib/use-table-state';
 import {
   evaluateDataContract,
   type ContractEnforcementMode,
@@ -15,10 +17,17 @@ import {
   TableBody,
   TableCell,
   TableContainer,
+  TableEntityGrid,
+  TableEntityGridCard,
   TableHead,
   TableHeaderCell,
   TableIdCell,
   TableRow,
+  ActionIconButton,
+  AddActionButton,
+  RefreshIconButton,
+  TablePagination,
+  TableState,
   TableToolbar,
 } from '../../shared/ui/DataTable';
 import { Dialog } from '../../shared/ui/Dialog';
@@ -27,7 +36,8 @@ import { Panel } from '../../shared/ui/Panel';
 import { StatusLabel } from '../../shared/ui/StatusLabel';
 
 export function ContractsSection() {
-  const { isLiveMode, locale, notify, t } = useApp();
+  const { isLiveMode, locale, notify, t, can } = useApp();
+  const canWrite = can('quality:write');
   const [contracts, setContracts] = useState<DataContractDTO[]>(() =>
     isLiveMode ? [] : DEMO_DATA_CONTRACTS,
   );
@@ -37,6 +47,7 @@ export function ContractsSection() {
   const [dialogOpen, setDialogOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [evaluatingId, setEvaluatingId] = useState<string | null>(null);
+  const [viewMode, setViewMode] = useState<'table' | 'grid'>('table');
   const [formError, setFormError] = useState<string | null>(null);
   const [form, setForm] = useState({
     name: '',
@@ -181,6 +192,24 @@ export function ContractsSection() {
     }
   };
 
+  const contractsTable = useTableState<
+    DataContractDTO,
+    'id' | 'name' | 'enforcement' | 'freshness' | 'status'
+  >({
+    rows: contracts,
+    searchText: (c) =>
+      `${c.id} ${c.name} ${c.targetTable} ${c.owner} ${c.producerTeam} ${c.consumerTeam} ${c.enforcementMode} ${c.lastEvaluation?.status ?? ''}`,
+    sortValue: (c, key) => {
+      if (key === 'id') return c.id;
+      if (key === 'name') return c.name;
+      if (key === 'enforcement') return c.enforcementMode;
+      if (key === 'freshness') return c.maxFreshnessMinutes;
+      return c.lastEvaluation?.score ?? -1;
+    },
+    initialSort: 'name',
+    initialDir: 'asc',
+  });
+
   const selected = contracts.find((c) => c.id === selectedId) ?? contracts[0] ?? null;
   const passingCount = contracts.filter((c) => c.lastEvaluation?.status === 'passing').length;
   const warningCount = contracts.filter((c) => c.lastEvaluation?.status === 'warning').length;
@@ -197,10 +226,6 @@ export function ContractsSection() {
             Producer/consumer schema expectations, freshness SLAs, row-volume floors, and pipeline enforcement policies.
           </p>
         </div>
-        <Button variant="primary" onClick={() => setDialogOpen(true)}>
-          <Plus className="w-3.5 h-3.5" />
-          New Contract
-        </Button>
       </div>
 
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
@@ -238,7 +263,45 @@ export function ContractsSection() {
               className="!border-0 !rounded-none !shadow-none !bg-transparent !p-0"
               title="Data Contracts Registry"
               subtitle="Schema expectations, freshness SLAs, and enforcement modes."
+              searchValue={contractsTable.search}
+              onSearchChange={contractsTable.onSearchChange}
+              searchPlaceholder="Search contracts..."
+              viewMode={viewMode === 'grid' ? 'grid' : 'list'}
+              onViewModeChange={(mode) => setViewMode(mode === 'grid' ? 'grid' : 'table')}
+              actions={
+                <>
+                  {canWrite && <AddActionButton icon={FileCheck} label="New Contract" onClick={() => setDialogOpen(true)} />}
+                  <RefreshIconButton label="Refresh contracts" onClick={() => void load()} />
+                </>
+              }
             />
+          }
+          footer={
+            contracts.length > 0 ? (
+              <TablePagination
+                page={contractsTable.page}
+                pageSize={contractsTable.pageSize}
+                totalItems={contractsTable.filtered.length}
+                onPageChange={contractsTable.setPage}
+                onPageSizeChange={contractsTable.setPageSize}
+                exportLabel="Export displayed contracts"
+                onExport={() =>
+                  downloadTableCsv(
+                    'contracts',
+                    ['ID', 'Name', 'Table', 'Enforcement', 'Freshness', 'Status', 'Score'],
+                    contractsTable.pageRows.map((c) => [
+                      c.id,
+                      c.name,
+                      c.targetTable,
+                      c.enforcementMode,
+                      c.maxFreshnessMinutes,
+                      c.lastEvaluation?.status ?? '',
+                      c.lastEvaluation?.score ?? '',
+                    ]),
+                  )
+                }
+              />
+            ) : undefined
           }
         >
           {contracts.length === 0 ? (
@@ -246,26 +309,75 @@ export function ContractsSection() {
               title="No data contracts registered"
               description="Define producer/consumer expectations to guard downstream analytics."
               action={
-                <Button variant="primary" onClick={() => setDialogOpen(true)}>
-                  <Plus className="w-3.5 h-3.5" />
-                  New Contract
-                </Button>
+                canWrite ? <AddActionButton icon={FileCheck} label="New Contract" onClick={() => setDialogOpen(true)} /> : undefined
               }
             />
+          ) : viewMode === 'grid' ? (
+            <TableEntityGrid>
+              {contractsTable.pageRows.length === 0 ? (
+                <p className="col-span-full px-5 py-10 text-center text-xs text-ink-muted">
+                  No contracts match this search.
+                </p>
+              ) : (
+              contractsTable.pageRows.map((c) => (
+                <TableEntityGridCard
+                  key={c.id}
+                  selected={selected?.id === c.id}
+                  onClick={() => setSelectedId(c.id)}
+                  title={c.name}
+                  subtitle={c.targetTable}
+                  status={<StatusLabel status={c.lastEvaluation?.status ?? 'pending'} />}
+                  meta={
+                    <p className="text-ink-muted capitalize">
+                      {c.enforcementMode.replace(/_/g, ' ')} · {c.maxFreshnessMinutes}m
+                    </p>
+                  }
+                />
+              )))}
+            </TableEntityGrid>
           ) : (
             <Table>
               <TableHead>
                 <tr>
-                  <TableHeaderCell className="w-[120px]">ID</TableHeaderCell>
-                  <TableHeaderCell>Contract / Table</TableHeaderCell>
-                  <TableHeaderCell>Enforcement</TableHeaderCell>
-                  <TableHeaderCell>Freshness SLA</TableHeaderCell>
-                  <TableHeaderCell>Status / Score</TableHeaderCell>
+                  <TableHeaderCell
+                    className="w-[120px]"
+                    sortDir={contractsTable.sortKey === 'id' ? contractsTable.sortDir : null}
+                    onSort={() => contractsTable.toggleSort('id')}
+                  >
+                    ID
+                  </TableHeaderCell>
+                  <TableHeaderCell
+                    sortDir={contractsTable.sortKey === 'name' ? contractsTable.sortDir : null}
+                    onSort={() => contractsTable.toggleSort('name')}
+                  >
+                    Contract / Table
+                  </TableHeaderCell>
+                  <TableHeaderCell
+                    sortDir={contractsTable.sortKey === 'enforcement' ? contractsTable.sortDir : null}
+                    onSort={() => contractsTable.toggleSort('enforcement')}
+                  >
+                    Enforcement
+                  </TableHeaderCell>
+                  <TableHeaderCell
+                    sortDir={contractsTable.sortKey === 'freshness' ? contractsTable.sortDir : null}
+                    onSort={() => contractsTable.toggleSort('freshness')}
+                  >
+                    Freshness SLA
+                  </TableHeaderCell>
+                  <TableHeaderCell
+                    sortDir={contractsTable.sortKey === 'status' ? contractsTable.sortDir : null}
+                    onSort={() => contractsTable.toggleSort('status')}
+                  >
+                    Status / Score
+                  </TableHeaderCell>
                   <TableHeaderCell align="end">Actions</TableHeaderCell>
                 </tr>
               </TableHead>
               <TableBody>
-                {contracts.map((c) => {
+                {contractsTable.pageRows.length === 0 ? (
+                  <TableState colSpan={6}>No contracts match this search.</TableState>
+                ) : (
+                contractsTable.pageRows.map((c) => {
                   const active = selected?.id === c.id;
                   return (
                     <TableRow
@@ -295,28 +407,29 @@ export function ContractsSection() {
                       </TableCell>
                       <TableCell align="end" className="whitespace-nowrap">
                         <div className="inline-flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
-                          <Button
-                            variant="secondary"
-                            size="sm"
-                            disabled={evaluatingId === c.id}
-                            onClick={() => handleEvaluate(c)}
-                          >
-                            <RefreshCw className={`w-3 h-3 ${evaluatingId === c.id ? 'animate-spin' : ''}`} />
-                            Evaluate
-                          </Button>
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            aria-label={`Delete ${c.name}`}
-                            onClick={() => handleDelete(c)}
-                          >
-                            <Trash2 className="w-3.5 h-3.5 text-red-600 dark:text-red-400" />
-                          </Button>
+                          {canWrite && (
+                            <>
+                              <ActionIconButton
+                                label={evaluatingId === c.id ? 'Evaluating contract' : `Evaluate ${c.name}`}
+                                disabled={evaluatingId === c.id}
+                                onClick={() => handleEvaluate(c)}
+                              >
+                                <RefreshCw className={`w-3.5 h-3.5 ${evaluatingId === c.id ? 'animate-spin' : ''}`} />
+                              </ActionIconButton>
+                              <ActionIconButton
+                                tone="danger"
+                                label={`Remove ${c.name}`}
+                                onClick={() => handleDelete(c)}
+                              >
+                                <Trash2 className="w-3.5 h-3.5" strokeWidth={1.65} />
+                              </ActionIconButton>
+                            </>
+                          )}
                         </div>
                       </TableCell>
                     </TableRow>
                   );
-                })}
+                }))}
               </TableBody>
             </Table>
           )}

@@ -7,6 +7,8 @@ import {
   type DiffImpact,
 } from '../../shared/lib/pipeline-phase3';
 import { useApp } from '../../shared/lib/app-context';
+import { downloadTableCsv } from '../../shared/lib/export-table';
+import { useTableState } from '../../shared/lib/use-table-state';
 import type { PipelineVersionDTO } from '../../shared/types/platform';
 import { Button } from '../../shared/ui/Button';
 import {
@@ -17,7 +19,10 @@ import {
   TableHead,
   TableHeaderCell,
   TableIdCell,
+  TablePagination,
   TableRow,
+  TableState,
+  TableToolbar,
 } from '../../shared/ui/DataTable';
 
 interface VersionDiffViewerProps {
@@ -75,6 +80,24 @@ export function VersionDiffViewer({
   const summary = useMemo(() => summarizeVersionDiff(allEntries), [allEntries]);
   const visibleEntries = changesOnly ? allEntries.filter((e) => e.status !== 'unchanged') : allEntries;
 
+  const diffTable = useTableState<
+    (typeof visibleEntries)[number],
+    'id' | 'field' | 'base' | 'target' | 'impact'
+  >({
+    rows: visibleEntries,
+    searchText: (entry) =>
+      `${entry.field} ${entry.label} ${formatDiffValue(entry.before)} ${formatDiffValue(entry.after)} ${entry.status} ${entry.impact}`,
+    sortValue: (entry, key) => {
+      if (key === 'id') return entry.field;
+      if (key === 'field') return entry.label;
+      if (key === 'base') return formatDiffValue(entry.before);
+      if (key === 'target') return formatDiffValue(entry.after);
+      if (key === 'impact') return entry.impact;
+      return entry.field;
+    },
+    initialSort: 'field',
+  });
+
   if (sorted.length < 2) {
     return (
       <div className="rounded-lg border border-dashed border-slate-300 dark:border-slate-700 p-4 text-xs text-slate-500 dark:text-slate-400">
@@ -82,6 +105,9 @@ export function VersionDiffViewer({
       </div>
     );
   }
+
+  const baseLabel = `v${baseVersion?.versionNumber}`;
+  const targetLabel = `v${targetVersion?.versionNumber}`;
 
   return (
     <div className="space-y-3">
@@ -204,33 +230,88 @@ export function VersionDiffViewer({
           </div>
         </div>
       ) : (
-        <TableContainer>
+        <TableContainer
+          toolbar={
+            <TableToolbar
+              className="!border-0 !rounded-none !shadow-none !bg-transparent !p-0"
+              searchValue={diffTable.search}
+              onSearchChange={diffTable.onSearchChange}
+              searchPlaceholder="Search diff fields..."
+            />
+          }
+          footer={
+            <TablePagination
+              page={diffTable.page}
+              pageSize={diffTable.pageSize}
+              totalItems={diffTable.filtered.length}
+              onPageChange={diffTable.setPage}
+              onPageSizeChange={diffTable.setPageSize}
+              exportLabel="Export displayed version diff"
+              onExport={() =>
+                downloadTableCsv(
+                  'pipeline-version-diff',
+                  ['ID', 'Field', baseLabel, targetLabel, 'Impact'],
+                  diffTable.pageRows.map((entry, idx) => [
+                    idx + 1,
+                    entry.field,
+                    formatDiffValue(entry.before),
+                    formatDiffValue(entry.after),
+                    entry.impact,
+                  ]),
+                )
+              }
+            />
+          }
+        >
           <Table>
             <TableHead>
               <tr>
-                <TableHeaderCell className="w-[68px]">ID</TableHeaderCell>
-                <TableHeaderCell>Field</TableHeaderCell>
-                <TableHeaderCell>v{baseVersion?.versionNumber}</TableHeaderCell>
-                <TableHeaderCell>v{targetVersion?.versionNumber}</TableHeaderCell>
-                <TableHeaderCell align="end">Impact</TableHeaderCell>
+                <TableHeaderCell
+                  className="w-[68px]"
+                  sortDir={diffTable.sortKey === 'id' ? diffTable.sortDir : null}
+                  onSort={() => diffTable.toggleSort('id')}
+                >
+                  ID
+                </TableHeaderCell>
+                <TableHeaderCell
+                  sortDir={diffTable.sortKey === 'field' ? diffTable.sortDir : null}
+                  onSort={() => diffTable.toggleSort('field')}
+                >
+                  Field
+                </TableHeaderCell>
+                <TableHeaderCell
+                  sortDir={diffTable.sortKey === 'base' ? diffTable.sortDir : null}
+                  onSort={() => diffTable.toggleSort('base')}
+                >
+                  {baseLabel}
+                </TableHeaderCell>
+                <TableHeaderCell
+                  sortDir={diffTable.sortKey === 'target' ? diffTable.sortDir : null}
+                  onSort={() => diffTable.toggleSort('target')}
+                >
+                  {targetLabel}
+                </TableHeaderCell>
+                <TableHeaderCell
+                  align="end"
+                  sortDir={diffTable.sortKey === 'impact' ? diffTable.sortDir : null}
+                  onSort={() => diffTable.toggleSort('impact')}
+                >
+                  Impact
+                </TableHeaderCell>
               </tr>
             </TableHead>
             <TableBody>
-              {visibleEntries.length === 0 ? (
-                <tr>
-                  <td colSpan={5} className="px-3 py-6 text-center text-ink-muted">
-                    No differences detected between v{baseVersion?.versionNumber} and v{targetVersion?.versionNumber}.
-                  </td>
-                </tr>
+              {diffTable.pageRows.length === 0 ? (
+                <TableState colSpan={5}>
+                  No differences detected between v{baseVersion?.versionNumber} and v{targetVersion?.versionNumber}.
+                </TableState>
               ) : (
-                visibleEntries.map((entry, idx) => {
+                diffTable.pageRows.map((entry, idx) => {
                   const rowChanged = entry.status !== 'unchanged';
+                  const displayId = (diffTable.page - 1) * diffTable.pageSize + idx + 1;
                   return (
-                    <TableRow
-                      key={entry.field}
-                      className={rowChanged ? '' : 'opacity-65'}
-                    >
-                      <TableIdCell id={idx + 1} />
+                    <TableRow key={entry.field} className={rowChanged ? '' : 'opacity-65'}>
+                      <TableIdCell id={displayId} />
                       <TableCell className="font-medium text-ink whitespace-nowrap">
                         {entry.label}
                         <span className="block font-mono text-[10px] font-normal text-ink-subtle">

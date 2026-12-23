@@ -46,7 +46,7 @@ export const NAV_GROUPS: NavGroupConfig[] = [
     labelFa: 'نمای کلی',
     items: [
       { id: 'overview', labelEn: 'System Readiness', labelFa: 'آمادگی سیستم', href: '/overview', iconKey: 'server', phase: '1B' },
-      { id: 'dashboard', labelEn: 'Dashboard', labelFa: 'داشبورد', href: '/dashboard', iconKey: 'layout-dashboard', phase: '1D' },
+      { id: 'dashboard', labelEn: 'Overview', labelFa: 'نمای کلی', href: '/dashboard', iconKey: 'layout-dashboard', phase: '1D' },
     ],
   },
   {
@@ -58,7 +58,6 @@ export const NAV_GROUPS: NavGroupConfig[] = [
       { id: 'connections', labelEn: 'Connections', labelFa: 'اتصال‌ها', href: '/connections', iconKey: 'plug', phase: '1D' },
       { id: 'catalog', labelEn: 'Data Catalog', labelFa: 'کاتالوگ داده', href: '/catalog', iconKey: 'database', phase: '1D' },
       { id: 'pipelines', labelEn: 'Pipelines', labelFa: 'پایپ‌لاین‌ها', href: '/pipelines', iconKey: 'git-merge', phase: '1D' },
-      { id: 'pipeline-designer', labelEn: 'Pipeline Designer', labelFa: 'طراح بصری پایپ‌لاین', href: '/pipelines/designer', iconKey: 'workflow', phase: '1F' },
       { id: 'transformations', labelEn: 'Transformations', labelFa: 'تبدیل‌ها', href: '/transformations', iconKey: 'file-code-2', phase: '1E' },
     ],
   },

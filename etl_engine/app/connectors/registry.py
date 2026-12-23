@@ -34,7 +34,7 @@ CONNECTOR_SPECS: dict[str, ConnectorSpec] = {
         supports_incremental=True,
         supports_parallel=True,
         supports_destination=True,
-        required_packages=("adbc-driver-postgresql",),
+        required_packages=("psycopg",),
     ),
     "mysql": ConnectorSpec(
         connector_type="mysql",
@@ -43,7 +43,7 @@ CONNECTOR_SPECS: dict[str, ConnectorSpec] = {
         supports_incremental=True,
         supports_parallel=False,
         supports_destination=True,
-        required_packages=(),
+        required_packages=("pymysql",),
     ),
     "clickhouse": ConnectorSpec(
         connector_type="clickhouse",
@@ -52,7 +52,7 @@ CONNECTOR_SPECS: dict[str, ConnectorSpec] = {
         supports_incremental=True,
         supports_parallel=True,
         supports_destination=True,
-        required_packages=(),
+        required_packages=("clickhouse-connect",),
     ),
     "duckdb": ConnectorSpec(
         connector_type="duckdb",
@@ -97,7 +97,7 @@ CONNECTOR_SPECS: dict[str, ConnectorSpec] = {
         supports_incremental=False,
         supports_parallel=False,
         supports_destination=False,
-        required_packages=(),
+        required_packages=("openpyxl",),
     ),
 }
 

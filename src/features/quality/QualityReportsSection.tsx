@@ -17,7 +17,7 @@ interface QualityReportData {
 }
 
 export function QualityReportsSection() {
-  const { isLiveMode, locale } = useApp();
+  const { isLiveMode, locale, activeTenantId } = useApp();
   const [report, setReport] = useState<QualityReportData>({
     totalQuarantined: DEMO_QUARANTINED_RECORDS.length,
     openQuarantined: DEMO_QUARANTINED_RECORDS.filter((r) => r.status !== 'resolved').length,
@@ -35,10 +35,11 @@ export function QualityReportsSection() {
 
   useEffect(() => {
     if (!isLiveMode) return;
-    apiRequest<{ report: QualityReportData }>('/data-quality/reports')
+    const tenantQuery = typeof activeTenantId === 'number' ? `?tenantId=${activeTenantId}` : '';
+    apiRequest<{ report: QualityReportData }>(`/data-quality/reports${tenantQuery}`)
       .then((res) => setReport(res.report))
       .catch(() => undefined);
-  }, [isLiveMode]);
+  }, [isLiveMode, activeTenantId]);
 
   return (
     <div className="space-y-6">

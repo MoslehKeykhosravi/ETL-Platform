@@ -14,6 +14,7 @@ import {
   AlertTriangle,
   ArrowUpRight,
   CheckCircle2,
+  GitBranch,
   GitCompareArrows,
   Layers,
   Loader2,
@@ -403,7 +404,10 @@ export function PipelinePreviewCard({
                 {creating ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={1.75} />
                 ) : (
-                  <Plus className="w-3.5 h-3.5" strokeWidth={1.75} />
+                  <>
+                    <Plus className="w-3.5 h-3.5" strokeWidth={1.75} />
+                    <GitBranch className="w-3.5 h-3.5" strokeWidth={1.7} />
+                  </>
                 )}
                 {isFa ? 'ایجاد پایپ‌لاین' : 'Create Pipeline'}
               </Button>

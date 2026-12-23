@@ -13,6 +13,7 @@ import {
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 import {
+  ArrowLeft,
   BrainCircuit,
   CalendarClock,
   CheckCircle2,
@@ -21,10 +22,10 @@ import {
   Copy,
   Database,
   Eye,
+  GitBranch,
   History,
   LayoutGrid,
   Play,
-  Plus,
   Redo2,
   Save,
   Search,
@@ -48,11 +49,14 @@ import {
 } from '../../server/domain/dag-engine';
 import { apiRequest } from '../../shared/api/client';
 import { useApp } from '../../shared/lib/app-context';
-import type { ConnectionDTO, DiscoveryObjectType, PipelineDTO } from '../../shared/types/platform';
+import { formatDateTime } from '../../shared/lib/format';
+import type { ConnectionDTO, DiscoveryObjectType, ExecutionDTO, PipelineDTO, PipelineVersionDTO } from '../../shared/types/platform';
+import { Timeline, type TimelineItem } from '../../shared/ui/Timeline';
+import { CreatePipelineDialog } from '../pipelines/CreatePipelineDialog';
 import { Button } from '../../shared/ui/Button';
+import { ActionIconButton, AddActionButton } from '../../shared/ui/DataTable';
 import { ObjectTypeIcon } from '../../shared/ui/ConnectorIcon';
 import { Dialog } from '../../shared/ui/Dialog';
-import { Field, inputClass } from '../../shared/ui/FormPrimitives';
 import { PIPELINE_ROLE_TONES, SEMANTIC_TONES } from '../../shared/ui/semantic-colors';
 import { StatusLabel } from '../../shared/ui/StatusLabel';
 import {
@@ -137,13 +141,18 @@ export function PipelineDesignerPage() {
   const {
     notify,
     navigate,
-    accessibleTenants,
+    locale,
     activeTenantId,
-    isPlatformAdmin,
     pendingDesignerPipelineId,
     clearPendingDesignerPipelineId,
     openMeridianAi,
+    can,
+    canAccessRoute,
   } = useApp();
+  const canWrite = can('pipeline:write');
+  const canRun = can('execution:trigger');
+  const canSchedule = can('schedule:write') || can('schedule:read');
+  const canUseAi = canAccessRoute('meridian_ai');
   const [pipelines, setPipelines] = useState<PipelineDTO[]>([]);
   const [connections, setConnections] = useState<ConnectionDTO[]>([]);
   const [selectedPipelineId, setSelectedPipelineId] = useState<number | null>(null);
@@ -159,14 +168,10 @@ export function PipelineDesignerPage() {
   const [previewOpen, setPreviewOpen] = useState(false);
   const [addSourceOpen, setAddSourceOpen] = useState(false);
   const [newPipelineOpen, setNewPipelineOpen] = useState(false);
-  const [creatingPipeline, setCreatingPipeline] = useState(false);
-  const [newPipelineForm, setNewPipelineForm] = useState({
-    name: '',
-    description: '',
-    pipelineType: 'incremental',
-    environment: 'production',
-    tenantId: '' as string,
-  });
+  const [timelineOpen, setTimelineOpen] = useState(true);
+  const [versions, setVersions] = useState<PipelineVersionDTO[]>([]);
+  const [executions, setExecutions] = useState<ExecutionDTO[]>([]);
+  const [lastSavedAt, setLastSavedAt] = useState<string | null>(null);
   const [undoStack, setUndoStack] = useState<Array<{ nodes: DesignerFlowNode[]; edges: Edge[] }>>([]);
   const [redoStack, setRedoStack] = useState<Array<{ nodes: DesignerFlowNode[]; edges: Edge[] }>>([]);
   const clipboardRef = useRef<DesignerFlowNode | null>(null);
@@ -174,6 +179,61 @@ export function PipelineDesignerPage() {
 
   const selectedPipeline = pipelines.find((p) => p.id === selectedPipelineId) ?? null;
   const selectedNode = nodes.find((n) => n.id === selectedNodeId) ?? null;
+  const designerTimeline = useMemo<TimelineItem[]>(() => {
+    if (!selectedPipeline) {
+      return [{
+        id: 'empty',
+        title: 'No pipeline selected',
+        detail: 'Create or select a pipeline to review designer activity.',
+        icon: GitBranch,
+        tone: 'slate',
+        status: 'idle',
+      }];
+    }
+    const items: TimelineItem[] = [
+      {
+        id: 'opened',
+        title: 'Pipeline workspace opened',
+        detail: `${selectedPipeline.name} · ${selectedPipeline.status}`,
+        timestamp: formatDateTime(selectedPipeline.updatedAt || selectedPipeline.createdAt),
+        icon: GitBranch,
+        tone: 'violet',
+        status: 'done',
+      },
+      {
+        id: 'graph',
+        title: 'Graph composition',
+        detail: `${nodes.length} nodes · ${edges.length} edges`,
+        timestamp: lastSavedAt ? formatDateTime(lastSavedAt) : undefined,
+        icon: LayoutGrid,
+        tone: 'blue',
+        status: nodes.length ? 'done' : 'active',
+      },
+    ];
+    for (const version of versions.slice(0, 4)) {
+      items.push({
+        id: `version-${version.id}`,
+        title: `Version v${version.versionNumber}`,
+        detail: version.changeSummary,
+        timestamp: formatDateTime(version.publishedAt ?? version.createdAt),
+        icon: History,
+        tone: 'indigo',
+        status: 'done',
+      });
+    }
+    for (const execution of executions.slice(0, 4)) {
+      items.push({
+        id: `execution-${execution.id}`,
+        title: `Execution ${execution.executionCode}`,
+        detail: `${execution.status.replace(/_/g, ' ')} · ${execution.rowsLoaded} rows loaded`,
+        timestamp: formatDateTime(execution.finishedAt ?? execution.startedAt),
+        icon: Play,
+        tone: execution.status === 'failed' ? 'red' : execution.status === 'succeeded' ? 'green' : 'amber',
+        status: execution.status === 'failed' ? 'error' : execution.status === 'running' || execution.status === 'queued' ? 'active' : 'done',
+      });
+    }
+    return items;
+  }, [selectedPipeline, nodes.length, edges.length, lastSavedAt, versions, executions]);
 
   const pushHistory = useCallback(() => {
     setUndoStack((prev) => [...prev.slice(-24), { nodes, edges }]);
@@ -250,12 +310,24 @@ export function PipelineDesignerPage() {
   }, [loadContext, pendingDesignerPipelineId, clearPendingDesignerPipelineId]);
 
   useEffect(() => {
-    if (typeof activeTenantId === 'number') {
-      setNewPipelineForm((prev) => ({ ...prev, tenantId: String(activeTenantId) }));
-    } else if (accessibleTenants[0] && !newPipelineForm.tenantId) {
-      setNewPipelineForm((prev) => ({ ...prev, tenantId: String(accessibleTenants[0].id) }));
+    if (!selectedPipelineId) {
+      setVersions([]);
+      setExecutions([]);
+      return;
     }
-  }, [activeTenantId, accessibleTenants, newPipelineForm.tenantId]);
+    let cancelled = false;
+    void Promise.all([
+      apiRequest<{ versions: PipelineVersionDTO[] }>(`/pipeline-versions?pipelineId=${selectedPipelineId}`).catch(() => ({ versions: [] as PipelineVersionDTO[] })),
+      apiRequest<{ executions: ExecutionDTO[] }>(`/executions?pipelineId=${selectedPipelineId}`).catch(() => ({ executions: [] as ExecutionDTO[] })),
+    ]).then(([versionRes, executionRes]) => {
+      if (cancelled) return;
+      setVersions(versionRes.versions);
+      setExecutions(executionRes.executions);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedPipelineId, lastSavedAt, execStatus]);
 
   const onConnect = useCallback(
     (conn: Connection) => {
@@ -504,6 +576,7 @@ export function PipelineDesignerPage() {
           viewport: rfInstance.current?.getViewport(),
         }),
       });
+      setLastSavedAt(new Date().toISOString());
       notify(`Saved DAG graph (${res.valid ? 'valid' : 'with warnings/errors'}).`, 'success');
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Failed to save graph.', 'error');
@@ -523,36 +596,6 @@ export function PipelineDesignerPage() {
       notify('Execution queued for Python Data Plane worker.', 'success');
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Failed to trigger run.', 'error');
-    }
-  };
-
-  const handleCreatePipeline = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const tenantId = Number(newPipelineForm.tenantId || activeTenantId || accessibleTenants[0]?.id);
-    if (!tenantId) {
-      notify('Select a tenant for the new pipeline.', 'warning');
-      return;
-    }
-    setCreatingPipeline(true);
-    try {
-      const res = await apiRequest<{ pipeline: PipelineDTO }>('/pipelines', {
-        method: 'POST',
-        body: JSON.stringify({
-          tenantId,
-          name: newPipelineForm.name.trim(),
-          description: newPipelineForm.description.trim(),
-          pipelineType: newPipelineForm.pipelineType,
-          environment: newPipelineForm.environment,
-        }),
-      });
-      notify(`Pipeline "${res.pipeline.name}" (${res.pipeline.code}) created.`, 'success');
-      setNewPipelineOpen(false);
-      setNewPipelineForm((prev) => ({ ...prev, name: '', description: '' }));
-      await loadContext(res.pipeline.id);
-    } catch (err) {
-      notify(err instanceof Error ? err.message : 'Failed to create pipeline.', 'error');
-    } finally {
-      setCreatingPipeline(false);
     }
   };
 
@@ -637,8 +680,14 @@ export function PipelineDesignerPage() {
   return (
     <div className="flex flex-col h-[calc(100vh-140px)] min-h-[600px] rounded-[var(--gradian-radius-card)] border border-line bg-surface soft-surface-card overflow-hidden">
       {/* Top Toolbar */}
-      <div className="px-3 py-2 border-b border-line flex flex-wrap xl:flex-nowrap items-center justify-between gap-2 bg-surface-subtle">
-        <div className="flex items-center gap-2 min-w-0 shrink">
+      <div className="px-3 py-2 border-b border-line flex flex-wrap items-center justify-between gap-2 bg-surface-subtle">
+        <div className="flex items-center gap-2 min-w-0 shrink-0">
+          <ActionIconButton
+            label={locale === 'fa' ? 'بازگشت به پایپ‌لاین‌ها' : 'Back to pipelines'}
+            onClick={() => navigate('pipelines')}
+          >
+            <ArrowLeft className="w-4 h-4 rtl:rotate-180" strokeWidth={1.7} />
+          </ActionIconButton>
           <select
             aria-label="Select pipeline"
             className="h-[var(--gradian-control-h-sm)] rounded-[var(--gradian-radius-sm)] border border-line bg-surface px-2.5 text-[length:var(--gradian-fs-input)] font-semibold text-ink max-w-[220px] truncate focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500/30"
@@ -661,15 +710,12 @@ export function PipelineDesignerPage() {
               ))
             )}
           </select>
-          <Button
-            size="sm"
-            variant="secondary"
+          <AddActionButton
+            icon={GitBranch}
+            label="New Pipeline"
             onClick={() => setNewPipelineOpen(true)}
-            className="px-2.5 whitespace-nowrap"
-          >
-            <Plus className="w-3.5 h-3.5" strokeWidth={1.65} />
-            New Pipeline
-          </Button>
+            className="shrink-0"
+          />
           {selectedPipeline && (
             <span className="shrink-0 whitespace-nowrap flex items-center gap-1.5">
               <span className="hidden 2xl:inline font-mono text-[length:var(--gradian-fs-meta)] text-ink-muted">
@@ -681,24 +727,24 @@ export function PipelineDesignerPage() {
         </div>
 
         <div className="flex flex-wrap xl:flex-nowrap items-center gap-1 shrink-0">
-          <Button
-            size="sm"
-            variant="outlineAccent"
-            onClick={() => openMeridianAi({ pipelineId: selectedPipelineId })}
-            className="px-2.5 whitespace-nowrap"
-          >
-            <BrainCircuit className="w-3.5 h-3.5" strokeWidth={1.65} />
-            Meridian AI
-          </Button>
-          <Button
-            size="sm"
-            variant="secondary"
-            onClick={() => setAddSourceOpen(true)}
-            className="px-2.5 whitespace-nowrap"
-          >
-            <Database className="w-3.5 h-3.5" strokeWidth={1.65} />
-            Add Source
-          </Button>
+          {canUseAi && (
+            <Button
+              size="sm"
+              variant="outlineAccent"
+              onClick={() => openMeridianAi({ pipelineId: selectedPipelineId })}
+              className="px-2.5 whitespace-nowrap"
+            >
+              <BrainCircuit className="w-3.5 h-3.5" strokeWidth={1.65} />
+              Meridian AI
+            </Button>
+          )}
+          {canWrite && (
+            <AddActionButton
+              icon={Database}
+              label="Add Source"
+              onClick={() => setAddSourceOpen(true)}
+            />
+          )}
           <Button size="sm" variant="ghost" onClick={handleUndo} disabled={undoStack.length === 0} title="Undo (Ctrl+Z)" className="px-2">
             <Undo2 className="w-3.5 h-3.5" strokeWidth={1.65} />
           </Button>
@@ -721,18 +767,28 @@ export function PipelineDesignerPage() {
             <History className="w-3.5 h-3.5" strokeWidth={1.65} />
             Versions
           </Button>
-          <Button size="sm" variant="secondary" onClick={() => setScheduleOpen(true)} disabled={!selectedPipelineId} className="px-2.5 whitespace-nowrap">
-            <CalendarClock className="w-3.5 h-3.5" strokeWidth={1.65} />
-            Schedule
+          {canSchedule && (
+            <Button size="sm" variant="secondary" onClick={() => setScheduleOpen(true)} disabled={!selectedPipelineId} className="px-2.5 whitespace-nowrap">
+              <CalendarClock className="w-3.5 h-3.5" strokeWidth={1.65} />
+              Schedule
+            </Button>
+          )}
+          <Button size="sm" variant="secondary" onClick={() => setTimelineOpen((open) => !open)} className="px-2.5 whitespace-nowrap">
+            <History className="w-3.5 h-3.5" strokeWidth={1.65} />
+            Timeline
           </Button>
-          <Button size="sm" variant="secondary" onClick={() => void handleSave()} disabled={!selectedPipelineId} className="px-2.5 whitespace-nowrap">
-            <Save className="w-3.5 h-3.5" strokeWidth={1.65} />
-            Save
-          </Button>
-          <Button size="sm" variant="primary" onClick={() => void handleRun()} disabled={!selectedPipelineId} className="px-3 whitespace-nowrap">
-            <Play className="w-3.5 h-3.5" strokeWidth={1.65} />
-            Run
-          </Button>
+          {canWrite && (
+            <Button size="sm" variant="secondary" onClick={() => void handleSave()} disabled={!selectedPipelineId} className="px-2.5 whitespace-nowrap">
+              <Save className="w-3.5 h-3.5" strokeWidth={1.65} />
+              Save
+            </Button>
+          )}
+          {canRun && (
+            <Button size="sm" variant="primary" onClick={() => void handleRun()} disabled={!selectedPipelineId} className="px-3 whitespace-nowrap">
+              <Play className="w-3.5 h-3.5" strokeWidth={1.65} />
+              Run
+            </Button>
+          )}
         </div>
       </div>
 
@@ -767,6 +823,16 @@ export function PipelineDesignerPage() {
           </span>
         </div>
       </div>
+
+      {timelineOpen && (
+        <div className="px-4 py-3 border-b border-line-subtle bg-surface max-h-44 overflow-y-auto">
+          <Timeline
+            items={designerTimeline}
+            orientation="vertical"
+            size="sm"
+          />
+        </div>
+      )}
 
       {/* Main 3-pane Workspace */}
       <div className="flex-1 flex min-h-0">
@@ -888,10 +954,7 @@ export function PipelineDesignerPage() {
                   </p>
                 </div>
                 {selectedPipeline && (
-                  <Button size="sm" variant="primary" onClick={() => setAddSourceOpen(true)}>
-                    <Database className="w-3.5 h-3.5" strokeWidth={1.65} />
-                    Add Source
-                  </Button>
+                  <AddActionButton icon={Database} label="Add Source" onClick={() => setAddSourceOpen(true)} />
                 )}
               </div>
             </div>
@@ -962,94 +1025,11 @@ export function PipelineDesignerPage() {
         </div>
       </Dialog>
 
-      {/* New Pipeline Modal */}
-      <Dialog
+      <CreatePipelineDialog
         open={newPipelineOpen}
-        title="Create New Pipeline"
-        description="Define a pipeline workspace and start designing its DAG immediately."
         onClose={() => setNewPipelineOpen(false)}
-        maxWidthClass="max-w-lg"
-      >
-        <form onSubmit={handleCreatePipeline} className="space-y-4">
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div className="sm:col-span-2">
-              <Field label="Pipeline Name" htmlFor="new-pipe-name">
-                <input
-                  id="new-pipe-name"
-                  required
-                  className={inputClass}
-                  value={newPipelineForm.name}
-                  onChange={(e) => setNewPipelineForm({ ...newPipelineForm, name: e.target.value })}
-                  placeholder="ERP Sales Orders Sync"
-                />
-              </Field>
-            </div>
-            {(isPlatformAdmin || accessibleTenants.length > 1) && (
-              <Field label="Tenant" htmlFor="new-pipe-tenant">
-                <select
-                  id="new-pipe-tenant"
-                  required
-                  className={inputClass}
-                  value={newPipelineForm.tenantId}
-                  onChange={(e) => setNewPipelineForm({ ...newPipelineForm, tenantId: e.target.value })}
-                >
-                  <option value="">Select tenant...</option>
-                  {accessibleTenants.map((ten) => (
-                    <option key={ten.id} value={ten.id}>
-                      {ten.name} ({ten.code})
-                    </option>
-                  ))}
-                </select>
-              </Field>
-            )}
-            <Field label="Pipeline Type" htmlFor="new-pipe-type">
-              <select
-                id="new-pipe-type"
-                className={inputClass}
-                value={newPipelineForm.pipelineType}
-                onChange={(e) => setNewPipelineForm({ ...newPipelineForm, pipelineType: e.target.value })}
-              >
-                <option value="full">Full / Batch</option>
-                <option value="incremental">Incremental</option>
-                <option value="cdc">CDC</option>
-                <option value="snapshot">Snapshot</option>
-                <option value="transformation">Transformation</option>
-              </select>
-            </Field>
-            <Field label="Environment" htmlFor="new-pipe-env">
-              <select
-                id="new-pipe-env"
-                className={inputClass}
-                value={newPipelineForm.environment}
-                onChange={(e) => setNewPipelineForm({ ...newPipelineForm, environment: e.target.value })}
-              >
-                <option value="production">Production</option>
-                <option value="staging">Staging</option>
-                <option value="test">Test</option>
-                <option value="development">Development</option>
-              </select>
-            </Field>
-          </div>
-          <Field label="Description" htmlFor="new-pipe-desc">
-            <textarea
-              id="new-pipe-desc"
-              rows={2}
-              className={inputClass}
-              value={newPipelineForm.description}
-              onChange={(e) => setNewPipelineForm({ ...newPipelineForm, description: e.target.value })}
-              placeholder="Extracts orders and customers from SQL Server and loads analytics warehouse."
-            />
-          </Field>
-          <div className="flex justify-end gap-2 pt-2">
-            <Button variant="secondary" onClick={() => setNewPipelineOpen(false)}>
-              Cancel
-            </Button>
-            <Button variant="primary" type="submit" disabled={creatingPipeline}>
-              {creatingPipeline ? 'Creating...' : 'Create Pipeline'}
-            </Button>
-          </div>
-        </form>
-      </Dialog>
+        onCreated={(pipeline) => loadContext(pipeline.id)}
+      />
 
       <ScheduleModal
         open={scheduleOpen}

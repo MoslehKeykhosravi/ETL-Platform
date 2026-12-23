@@ -18,8 +18,9 @@ import {
   Settings,
   ShieldAlert,
   ShieldCheck,
-  Sparkles,
+  BadgeCheck,
   Users,
+  UserCog,
   Workflow,
 } from 'lucide-react';
 import type { Translations } from './i18n';
@@ -28,10 +29,36 @@ export type RouteId = keyof Translations['nav'];
 
 export type NavAccessScope = 'all' | 'tenant_or_platform_admin' | 'platform_admin';
 
+export const ROUTE_PERMISSIONS: Partial<Record<RouteId, string | readonly string[]>> = {
+  dashboard: 'dashboard:read',
+  meridian_ai: 'ai:use',
+  tenants: 'tenant:manage',
+  connections: 'connection:read',
+  catalog: 'catalog:read',
+  pipelines: 'pipeline:read',
+  designer: 'pipeline:read',
+  transformations: 'pipeline:read',
+  schedules: 'schedule:read',
+  executions: 'execution:read',
+  quality: 'quality:read',
+  quarantine: 'quality:read',
+  monitoring: ['logs:read', 'audit:read', 'runtime:read'],
+  lineage: 'catalog:read',
+  contracts: 'quality:read',
+  versions: 'pipeline:read',
+  iam: 'user:manage',
+  roles: 'role:manage',
+  security: 'audit:read',
+  infrastructure: 'infrastructure:read',
+  runtime: 'runtime:read',
+  settings: 'settings:manage',
+};
+
 export interface NavItem {
   id: RouteId;
   icon: LucideIcon;
   access?: NavAccessScope;
+  children?: NavItem[];
 }
 
 export interface NavGroup {
@@ -52,7 +79,11 @@ export const NAV_GROUPS: NavGroup[] = [
     items: [
       { id: 'connections', icon: Plug },
       { id: 'catalog', icon: Database },
-      { id: 'designer', icon: Workflow },
+      {
+        id: 'pipelines',
+        icon: GitMerge,
+        children: [{ id: 'designer', icon: Workflow }],
+      },
       { id: 'transformations', icon: FileCode2 },
     ],
   },
@@ -61,7 +92,7 @@ export const NAV_GROUPS: NavGroup[] = [
     items: [
       { id: 'schedules', icon: CalendarClock },
       { id: 'executions', icon: PlayCircle },
-      { id: 'quality', icon: Sparkles },
+      { id: 'quality', icon: BadgeCheck },
       { id: 'quarantine', icon: ShieldAlert },
       { id: 'monitoring', icon: Activity },
       { id: 'notifications', icon: Bell },
@@ -79,29 +110,34 @@ export const NAV_GROUPS: NavGroup[] = [
     key: 'administration',
     items: [
       { id: 'tenants', icon: Building2, access: 'platform_admin' },
-      { id: 'iam', icon: Users, access: 'tenant_or_platform_admin' },
-      { id: 'security', icon: ShieldCheck, access: 'platform_admin' },
-      { id: 'infrastructure', icon: Server, access: 'platform_admin' },
-      { id: 'runtime', icon: Cpu, access: 'platform_admin' },
-      { id: 'settings', icon: Settings, access: 'platform_admin' },
+      { id: 'iam', icon: Users },
+      { id: 'roles', icon: UserCog },
+      { id: 'security', icon: ShieldCheck },
+      { id: 'infrastructure', icon: Server },
+      { id: 'runtime', icon: Cpu },
+      { id: 'settings', icon: Settings },
     ],
   },
 ];
 
-export const ROUTE_ACCESS_MAP: Partial<Record<RouteId, NavAccessScope>> = {
-  tenants: 'platform_admin',
-  iam: 'tenant_or_platform_admin',
-  security: 'platform_admin',
-  infrastructure: 'platform_admin',
-  runtime: 'platform_admin',
-  settings: 'platform_admin',
-};
+export const ROUTE_ACCESS_MAP: Partial<Record<RouteId, NavAccessScope>> = {};
+
+export function flattenNavItems(items: NavItem[]): NavItem[] {
+  return items.flatMap((item) => [item, ...(item.children ? flattenNavItems(item.children) : [])]);
+}
+
+export function findNavItem(route: RouteId): NavItem | undefined {
+  for (const group of NAV_GROUPS) {
+    const match = flattenNavItems(group.items).find((item) => item.id === route);
+    if (match) return match;
+  }
+  return undefined;
+}
 
 export function findGroupForRoute(route: RouteId): keyof Translations['groups'] {
-  if (route === 'pipelines') return 'integration';
   if (route === 'profile') return 'overview';
   for (const group of NAV_GROUPS) {
-    if (group.items.some((item) => item.id === route)) return group.key;
+    if (flattenNavItems(group.items).some((item) => item.id === route)) return group.key;
   }
   return 'overview';
 }

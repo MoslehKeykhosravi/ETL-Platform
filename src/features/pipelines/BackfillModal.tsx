@@ -3,6 +3,8 @@ import { AlertTriangle, CalendarRange, Layers } from 'lucide-react';
 import { apiRequest } from '../../shared/api/client';
 import { buildBackfillWindows, type BackfillGranularity } from '../../shared/lib/pipeline-phase3';
 import { useApp } from '../../shared/lib/app-context';
+import { downloadTableCsv } from '../../shared/lib/export-table';
+import { useTableState } from '../../shared/lib/use-table-state';
 import type { PipelineDTO } from '../../shared/types/platform';
 import { Button } from '../../shared/ui/Button';
 import {
@@ -13,7 +15,10 @@ import {
   TableHead,
   TableHeaderCell,
   TableIdCell,
+  TablePagination,
   TableRow,
+  TableState,
+  TableToolbar,
 } from '../../shared/ui/DataTable';
 import { Dialog } from '../../shared/ui/Dialog';
 import { Field, inputClass } from '../../shared/ui/FormPrimitives';
@@ -78,6 +83,22 @@ export function BackfillModal({
       }),
     [windowStart, windowEnd, granularity],
   );
+
+  const chunkTable = useTableState<
+    (typeof plan.chunks)[number],
+    'id' | 'start' | 'end' | 'partition'
+  >({
+    rows: plan.valid ? plan.chunks : [],
+    searchText: (chunk) => `${chunk.index} ${chunk.windowStart} ${chunk.windowEnd} ${chunk.partitionKey}`,
+    sortValue: (chunk, key) => {
+      if (key === 'id') return chunk.index;
+      if (key === 'start') return chunk.windowStart;
+      if (key === 'end') return chunk.windowEnd;
+      return chunk.partitionKey;
+    },
+    initialSort: 'id',
+    pageSize: 8,
+  });
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -238,31 +259,88 @@ export function BackfillModal({
                 {replaceExistingWindow ? 'time_window_replace' : 'append'}
               </span>
             </div>
-            <TableContainer className="max-h-48 overflow-y-auto">
+            <TableContainer
+              toolbar={
+                <TableToolbar
+                  className="!border-0 !rounded-none !shadow-none !bg-transparent !p-0"
+                  searchValue={chunkTable.search}
+                  onSearchChange={chunkTable.onSearchChange}
+                  searchPlaceholder="Search backfill windows..."
+                />
+              }
+              footer={
+                <TablePagination
+                  page={chunkTable.page}
+                  pageSize={chunkTable.pageSize}
+                  totalItems={chunkTable.filtered.length}
+                  onPageChange={chunkTable.setPage}
+                  onPageSizeChange={chunkTable.setPageSize}
+                  exportLabel="Export displayed backfill plan"
+                  onExport={() =>
+                    downloadTableCsv(
+                      'backfill-plan',
+                      ['ID', 'Window Start', 'Window End', 'Partition'],
+                      chunkTable.pageRows.map((chunk) => [
+                        chunk.index,
+                        chunk.windowStart,
+                        chunk.windowEnd,
+                        chunk.partitionKey,
+                      ]),
+                    )
+                  }
+                />
+              }
+            >
               <Table>
                 <TableHead>
                   <tr>
-                    <TableHeaderCell className="w-[72px]">ID</TableHeaderCell>
-                    <TableHeaderCell>Window Start</TableHeaderCell>
-                    <TableHeaderCell>Window End</TableHeaderCell>
-                    <TableHeaderCell align="end">Partition</TableHeaderCell>
+                    <TableHeaderCell
+                      className="w-[72px]"
+                      sortDir={chunkTable.sortKey === 'id' ? chunkTable.sortDir : null}
+                      onSort={() => chunkTable.toggleSort('id')}
+                    >
+                      ID
+                    </TableHeaderCell>
+                    <TableHeaderCell
+                      sortDir={chunkTable.sortKey === 'start' ? chunkTable.sortDir : null}
+                      onSort={() => chunkTable.toggleSort('start')}
+                    >
+                      Window Start
+                    </TableHeaderCell>
+                    <TableHeaderCell
+                      sortDir={chunkTable.sortKey === 'end' ? chunkTable.sortDir : null}
+                      onSort={() => chunkTable.toggleSort('end')}
+                    >
+                      Window End
+                    </TableHeaderCell>
+                    <TableHeaderCell
+                      align="end"
+                      sortDir={chunkTable.sortKey === 'partition' ? chunkTable.sortDir : null}
+                      onSort={() => chunkTable.toggleSort('partition')}
+                    >
+                      Partition
+                    </TableHeaderCell>
                   </tr>
                 </TableHead>
                 <TableBody>
-                  {plan.chunks.map((chunk) => (
-                    <TableRow key={chunk.index}>
-                      <TableIdCell id={chunk.index} />
-                      <TableCell mono className="whitespace-nowrap">
-                        <span dir="ltr">{chunk.windowStart}</span>
-                      </TableCell>
-                      <TableCell mono className="whitespace-nowrap">
-                        <span dir="ltr">{chunk.windowEnd}</span>
-                      </TableCell>
-                      <TableCell mono align="end" className="text-violet-700 dark:text-violet-300 whitespace-nowrap">
-                        {chunk.partitionKey}
-                      </TableCell>
-                    </TableRow>
-                  ))}
+                  {chunkTable.pageRows.length === 0 ? (
+                    <TableState colSpan={4}>No backfill windows match this search.</TableState>
+                  ) : (
+                    chunkTable.pageRows.map((chunk) => (
+                      <TableRow key={chunk.index}>
+                        <TableIdCell id={chunk.index} />
+                        <TableCell mono className="whitespace-nowrap">
+                          <span dir="ltr">{chunk.windowStart}</span>
+                        </TableCell>
+                        <TableCell mono className="whitespace-nowrap">
+                          <span dir="ltr">{chunk.windowEnd}</span>
+                        </TableCell>
+                        <TableCell mono align="end" className="text-violet-700 dark:text-violet-300 whitespace-nowrap">
+                          {chunk.partitionKey}
+                        </TableCell>
+                      </TableRow>
+                    ))
+                  )}
                 </TableBody>
               </Table>
             </TableContainer>

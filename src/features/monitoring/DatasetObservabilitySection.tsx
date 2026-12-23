@@ -3,17 +3,23 @@ import { Activity } from 'lucide-react';
 import { apiRequest } from '../../shared/api/client';
 import { DEMO_OBSERVABILITY_METRICS } from '../../shared/api/demo-seed-phase11';
 import { useApp } from '../../shared/lib/app-context';
+import { downloadTableCsv } from '../../shared/lib/export-table';
 import { formatDateTime } from '../../shared/lib/format';
+import { useTableState } from '../../shared/lib/use-table-state';
 import type { ObservabilityMetricDTO } from '../../shared/types/phase11';
 import {
   Table,
   TableBody,
   TableCell,
   TableContainer,
+  TableEntityGrid,
+  TableEntityGridCard,
   TableHead,
   TableHeaderCell,
   TableIdCell,
   TableRow,
+  TablePagination,
+  TableState,
   TableToolbar,
 } from '../../shared/ui/DataTable';
 import { EmptyState } from '../../shared/ui/FormPrimitives';
@@ -25,6 +31,7 @@ export function DatasetObservabilitySection() {
     isLiveMode ? [] : DEMO_OBSERVABILITY_METRICS,
   );
   const [loading, setLoading] = useState<boolean>(isLiveMode);
+  const [viewMode, setViewMode] = useState<'table' | 'grid'>('table');
 
   const load = useCallback(async () => {
     if (!isLiveMode) {
@@ -53,6 +60,26 @@ export function DatasetObservabilitySection() {
       ? Math.round(metrics.reduce((sum, m) => sum + m.throughputRowsPerSec, 0) / metrics.length)
       : 0;
   const maxFreshness = metrics.reduce((max, m) => Math.max(max, m.freshnessMinutes), 0);
+
+  const metricsTable = useTableState<
+    ObservabilityMetricDTO,
+    'id' | 'dataset' | 'rows' | 'nulls' | 'freshness' | 'status' | 'recorded'
+  >({
+    rows: metrics,
+    searchText: (m) =>
+      `${m.id} ${m.datasetName} ${m.anomalyReason} ${m.severity} ${m.anomalyFlag}`,
+    sortValue: (m, key) => {
+      if (key === 'id') return m.id;
+      if (key === 'dataset') return m.datasetName;
+      if (key === 'rows') return m.rowCount;
+      if (key === 'nulls') return m.nullPct;
+      if (key === 'freshness') return m.freshnessMinutes;
+      if (key === 'status') return m.anomalyFlag ? m.severity : 'ok';
+      return m.recordedAt;
+    },
+    initialSort: 'recorded',
+    initialDir: 'desc',
+  });
 
   return (
     <div className="space-y-4">
@@ -89,8 +116,39 @@ export function DatasetObservabilitySection() {
             className="!border-0 !rounded-none !shadow-none !bg-transparent !p-0"
             title="Automated Dataset Monitoring & Baseline Comparison"
             subtitle="Compares current run volume, nulls, duplicates, freshness, and schema changes against historical medians."
+            searchValue={metricsTable.search}
+            onSearchChange={metricsTable.onSearchChange}
+            searchPlaceholder="Search datasets..."
+            viewMode={viewMode === 'grid' ? 'grid' : 'list'}
+            onViewModeChange={(mode) => setViewMode(mode === 'grid' ? 'grid' : 'table')}
             actions={<Activity className="w-4 h-4 text-ink-subtle" />}
           />
+        }
+        footer={
+          !loading && metrics.length > 0 ? (
+            <TablePagination
+              page={metricsTable.page}
+              pageSize={metricsTable.pageSize}
+              totalItems={metricsTable.filtered.length}
+              onPageChange={metricsTable.setPage}
+              onPageSizeChange={metricsTable.setPageSize}
+              exportLabel="Export displayed observability metrics"
+              onExport={() =>
+                downloadTableCsv(
+                  'dataset-observability',
+                  ['ID', 'Dataset', 'Rows', 'Freshness', 'Anomaly', 'Recorded'],
+                  metricsTable.pageRows.map((m) => [
+                    m.id,
+                    m.datasetName,
+                    m.rowCount,
+                    m.freshnessMinutes,
+                    m.anomalyFlag ? m.anomalyReason : '—',
+                    m.recordedAt,
+                  ]),
+                )
+              }
+            />
+          ) : undefined
         }
       >
         {loading ? (
@@ -101,21 +159,81 @@ export function DatasetObservabilitySection() {
             description="Dataset freshness, null, and volume metrics appear after pipeline runs."
             icon={Activity}
           />
+        ) : viewMode === 'grid' ? (
+          <TableEntityGrid>
+            {metricsTable.pageRows.length === 0 ? (
+              <p className="col-span-full px-5 py-10 text-center text-xs text-ink-muted">
+                No datasets match this search.
+              </p>
+            ) : (
+            metricsTable.pageRows.map((m) => (
+              <TableEntityGridCard
+                key={m.id}
+                title={m.datasetName}
+                subtitle={`#${m.id} · ${m.freshnessMinutes}m freshness`}
+                status={<StatusLabel status={m.anomalyFlag ? m.severity : 'succeeded'} />}
+                meta={<p className="text-ink-muted tabular-nums">{m.rowCount.toLocaleString()} rows</p>}
+              />
+            )))}
+          </TableEntityGrid>
         ) : (
           <Table>
             <TableHead>
               <tr>
-                <TableHeaderCell className="w-[76px]">ID</TableHeaderCell>
-                <TableHeaderCell>Dataset</TableHeaderCell>
-                <TableHeaderCell align="end">Rows vs Baseline</TableHeaderCell>
-                <TableHeaderCell align="end">Null / Dup / Rej</TableHeaderCell>
-                <TableHeaderCell align="end">Freshness</TableHeaderCell>
-                <TableHeaderCell>Status &amp; Alert</TableHeaderCell>
-                <TableHeaderCell align="end">Recorded</TableHeaderCell>
+                <TableHeaderCell
+                  className="w-[76px]"
+                  sortDir={metricsTable.sortKey === 'id' ? metricsTable.sortDir : null}
+                  onSort={() => metricsTable.toggleSort('id')}
+                >
+                  ID
+                </TableHeaderCell>
+                <TableHeaderCell
+                  sortDir={metricsTable.sortKey === 'dataset' ? metricsTable.sortDir : null}
+                  onSort={() => metricsTable.toggleSort('dataset')}
+                >
+                  Dataset
+                </TableHeaderCell>
+                <TableHeaderCell
+                  align="end"
+                  sortDir={metricsTable.sortKey === 'rows' ? metricsTable.sortDir : null}
+                  onSort={() => metricsTable.toggleSort('rows')}
+                >
+                  Rows vs Baseline
+                </TableHeaderCell>
+                <TableHeaderCell
+                  align="end"
+                  sortDir={metricsTable.sortKey === 'nulls' ? metricsTable.sortDir : null}
+                  onSort={() => metricsTable.toggleSort('nulls')}
+                >
+                  Null / Dup / Rej
+                </TableHeaderCell>
+                <TableHeaderCell
+                  align="end"
+                  sortDir={metricsTable.sortKey === 'freshness' ? metricsTable.sortDir : null}
+                  onSort={() => metricsTable.toggleSort('freshness')}
+                >
+                  Freshness
+                </TableHeaderCell>
+                <TableHeaderCell
+                  sortDir={metricsTable.sortKey === 'status' ? metricsTable.sortDir : null}
+                  onSort={() => metricsTable.toggleSort('status')}
+                >
+                  Status &amp; Alert
+                </TableHeaderCell>
+                <TableHeaderCell
+                  align="end"
+                  sortDir={metricsTable.sortKey === 'recorded' ? metricsTable.sortDir : null}
+                  onSort={() => metricsTable.toggleSort('recorded')}
+                >
+                  Recorded
+                </TableHeaderCell>
               </tr>
             </TableHead>
             <TableBody>
-              {metrics.map((m) => (
+              {metricsTable.pageRows.length === 0 ? (
+                <TableState colSpan={7}>No datasets match this search.</TableState>
+              ) : (
+              metricsTable.pageRows.map((m) => (
                 <TableRow key={m.id}>
                   <TableIdCell id={m.id} />
                   <TableCell className="max-w-[240px]">
@@ -148,7 +266,7 @@ export function DatasetObservabilitySection() {
                     {formatDateTime(m.recordedAt, locale)}
                   </TableCell>
                 </TableRow>
-              ))}
+              )))}
             </TableBody>
           </Table>
         )}

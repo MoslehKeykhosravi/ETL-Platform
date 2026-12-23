@@ -239,8 +239,8 @@ export function GitIntegrationSection({ pipelines }: { pipelines: PipelineDTO[] 
                   onSave={() => void handleSave()}
                   onCancel={handleCancelEdit}
                   saving={saving}
-                  saveLabel="Save Git configuration"
-                  cancelLabel="Cancel editing"
+                  saveLabel="Apply"
+                  cancelLabel="Cancel"
                 />
               ) : (
                 <button
@@ -379,8 +379,8 @@ export function GitIntegrationSection({ pipelines }: { pipelines: PipelineDTO[] 
                   saveType="submit"
                   onCancel={handleCancelEdit}
                   saving={saving}
-                  saveLabel="Save changes"
-                  cancelLabel="Cancel editing"
+                  saveLabel="Apply"
+                  cancelLabel="Cancel"
                 />
               )}
             </div>

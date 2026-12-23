@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Bell, GitBranch, Plus, RefreshCw, Send, Trash2 } from 'lucide-react';
+import { Bell, GitBranch, Send, Trash2 } from 'lucide-react';
 import { apiRequest } from '../../shared/api/client';
 import { DEMO_ALERT_CHANNELS, DEMO_PIPELINES, DEMO_VERSIONS } from '../../shared/api/demo-seed';
 import { useApp } from '../../shared/lib/app-context';
+import { downloadTableCsv } from '../../shared/lib/export-table';
 import { formatDateTime } from '../../shared/lib/format';
 import { ContractsSection } from './ContractsSection';
 import { GitIntegrationSection } from './GitIntegrationSection';
@@ -15,23 +16,33 @@ import {
   type AlertChannelType,
   type AlertEventType,
 } from '../../shared/lib/phase4-ops';
-import type { PipelineDTO, PipelineVersionDTO } from '../../shared/types/platform';
+import type { NotificationFeedItemDTO, PipelineDTO, PipelineVersionDTO } from '../../shared/types/platform';
+import { notifyNotificationsChanged } from '../../shared/lib/notification-events';
+import { useTableState } from '../../shared/lib/use-table-state';
 import { Button } from '../../shared/ui/Button';
 import {
+  ActionIconButton,
   Table,
   TableBody,
   TableCell,
   TableContainer,
+  TableEntityGrid,
+  TableEntityGridCard,
   TableHead,
   TableHeaderCell,
   TableIdCell,
   TableRow,
+  AddActionButton,
+  RefreshIconButton,
+  TableExportBar,
+  TablePagination,
+  TableState,
   TableToolbar,
 } from '../../shared/ui/DataTable';
 import { Dialog } from '../../shared/ui/Dialog';
 import { EmptyState, Field, inputClass } from '../../shared/ui/FormPrimitives';
 import { Panel } from '../../shared/ui/Panel';
-import { SectionHero } from '../../shared/ui/SectionHero';
+import { SectionHero, visibleCountLabel } from '../../shared/ui/SectionHero';
 import { StatusLabel } from '../../shared/ui/StatusLabel';
 import { VersionDiffViewer } from '../pipelines/VersionDiffViewer';
 
@@ -44,11 +55,15 @@ const ALERT_EVENT_OPTIONS: Array<{ value: AlertEventType; label: string }> = [
 ];
 
 export function NotificationsPage() {
-  const { isLiveMode, locale, notify, t } = useApp();
+  const { isLiveMode, locale, notify, t, can, navigate, activeTenantId } = useApp();
+  const canManageAlerts = can('alerts:manage');
+  const [feed, setFeed] = useState<NotificationFeedItemDTO[]>([]);
+  const [inboxLoading, setInboxLoading] = useState(true);
   const [channels, setChannels] = useState<AlertChannelDTO[]>(() =>
     isLiveMode ? [] : DEMO_ALERT_CHANNELS,
   );
   const [dialogOpen, setDialogOpen] = useState(false);
+  const [viewMode, setViewMode] = useState<'table' | 'grid'>('table');
   const [saving, setSaving] = useState(false);
   const [testingId, setTestingId] = useState<string | null>(null);
   const [form, setForm] = useState<{
@@ -65,6 +80,10 @@ export function NotificationsPage() {
   const [formError, setFormError] = useState<string | null>(null);
 
   const load = useCallback(async () => {
+    if (!canManageAlerts) {
+      setChannels([]);
+      return;
+    }
     if (!isLiveMode) {
       setChannels(DEMO_ALERT_CHANNELS);
       return;
@@ -75,7 +94,7 @@ export function NotificationsPage() {
     } catch {
       setChannels([]);
     }
-  }, [isLiveMode]);
+  }, [canManageAlerts, isLiveMode]);
 
   useEffect(() => {
     void load();
@@ -179,13 +198,109 @@ export function NotificationsPage() {
     }
   };
 
+  const loadInbox = useCallback(async () => {
+    if (!isLiveMode) {
+      setFeed([]);
+      setInboxLoading(false);
+      return;
+    }
+    setInboxLoading(true);
+    try {
+      const qs = typeof activeTenantId === 'number' ? `?tenantId=${encodeURIComponent(String(activeTenantId))}` : '';
+      const feedRes = await apiRequest<{ items: NotificationFeedItemDTO[] }>(`/notifications/feed${qs}`);
+      setFeed(feedRes.items ?? []);
+    } catch {
+      setFeed([]);
+    } finally {
+      setInboxLoading(false);
+    }
+  }, [activeTenantId, isLiveMode]);
+
+  useEffect(() => {
+    void loadInbox();
+  }, [loadInbox]);
+
+  const unreadCount = feed.filter((item) => !item.read).length;
+  const channelTable = useTableState({
+    rows: channels,
+    searchText: (row) => `${row.id} ${row.name} ${row.channelType} ${row.targetMasked} ${row.events.join(' ')}`,
+    sortValue: (row, key) => {
+      if (key === 'id') return row.id;
+      if (key === 'name') return row.name;
+      if (key === 'type') return row.channelType;
+      if (key === 'target') return row.targetMasked;
+      if (key === 'delivery') return row.lastSentAt ?? row.lastStatus;
+      return row.events.join(', ');
+    },
+    initialSort: 'name',
+  });
+
   return (
-    <div className="space-y-6 min-w-0 max-w-full">
+    <div className="space-y-5 min-w-0 max-w-full">
       <SectionHero
-        eyebrow="Alerting & Delivery"
+        eyebrow="ALERTING & DELIVERY"
         title={t.nav.notifications}
+        description="Notification history, runtime update alerts, and outbound delivery channels in one place."
+        counts={unreadCount > 0 ? [{ count: unreadCount, label: 'unread', tone: 'amber' }] : undefined}
+        icon={Bell}
+      />
+
+      <TableContainer
+        toolbar={
+          <TableToolbar
+            className="!border-0 !rounded-none !shadow-none !bg-transparent !p-0"
+            title="Notification History"
+            subtitle="Execution, connection, schedule, and runtime alerts for this workspace."
+            actions={<RefreshIconButton label="Refresh notifications" onClick={() => void loadInbox()} />}
+          />
+        }
+      >
+        {inboxLoading ? (
+          <p className="px-4 py-8 text-center text-xs text-ink-muted">Loading notification history…</p>
+        ) : feed.length === 0 ? (
+          <EmptyState title="No notifications" description="New alerts will appear here as the workspace runs." icon={Bell} />
+        ) : (
+          <div className="divide-y divide-line-subtle">
+            {feed.map((item) => (
+              <div key={item.id} className={`px-4 py-3 flex flex-wrap items-start justify-between gap-3 ${item.read ? '' : 'bg-accent-soft/40'}`}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void apiRequest(`/notifications/feed/${encodeURIComponent(item.id)}/read`, { method: 'PATCH' }).then(() => {
+                      void loadInbox();
+                      notifyNotificationsChanged();
+                    });
+                    if (item.route) navigate(item.route as Parameters<typeof navigate>[0]);
+                  }}
+                  className="min-w-0 flex-1 text-start hover:bg-surface-hover cursor-pointer"
+                >
+                  <p className="text-sm font-medium text-ink">{item.title}</p>
+                  <p className="text-xs text-ink-muted mt-0.5">{item.message}</p>
+                  <p className="text-[10px] font-mono text-ink-subtle mt-1">{formatDateTime(item.timestamp, locale)}</p>
+                </button>
+                {item.resourceType === 'runtime_update' && !item.read && can('settings:manage') && item.resourceId != null && (
+                  <div className="flex items-center gap-1">
+                    <Button size="sm" variant="secondary" onClick={() => void apiRequest(`/runtime/notifications/${item.resourceId}`, { method: 'PATCH', body: JSON.stringify({ status: 'reviewed' }) }).then(() => { void loadInbox(); notifyNotificationsChanged(); })}>
+                      Review
+                    </Button>
+                    <Button size="sm" variant="ghost" onClick={() => void apiRequest(`/runtime/notifications/${item.resourceId}`, { method: 'PATCH', body: JSON.stringify({ status: 'dismissed' }) }).then(() => { void loadInbox(); notifyNotificationsChanged(); })}>
+                      Dismiss
+                    </Button>
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </TableContainer>
+
+      {canManageAlerts && (
+      <>
+      <SectionHero
+        eyebrow="DELIVERY CHANNELS"
+        title="Alert Channels"
         description="Encrypted webhook targets for Slack, Microsoft Teams, email relay, and custom HTTPS alert receivers."
-        countLabel={`${channels.length} ${channels.length === 1 ? 'channel' : 'channels'}`}
+        counts={channels.length > 0 ? [{ count: channels.length, label: channels.length === 1 ? 'channel' : 'channels', tone: 'violet' }] : undefined}
         icon={Bell}
       />
 
@@ -194,20 +309,37 @@ export function NotificationsPage() {
           <TableToolbar
             className="!border-0 !rounded-none !shadow-none !bg-transparent !p-0"
             title="Configured Alert Channels"
-            subtitle="Encrypted delivery targets subscribed to pipeline and system events."
+            searchValue={channelTable.search}
+            onSearchChange={channelTable.onSearchChange}
+            searchPlaceholder="Search channels..."
+            viewMode={viewMode === 'grid' ? 'grid' : 'list'}
+            onViewModeChange={(mode) => setViewMode(mode === 'grid' ? 'grid' : 'table')}
             actions={
               <>
-                <Button size="sm" variant="secondary" onClick={() => void load()}>
-                  <RefreshCw className="w-3.5 h-3.5" />
-                  Refresh
-                </Button>
-                <Button size="sm" variant="primary" onClick={() => setDialogOpen(true)}>
-                  <Plus className="w-3.5 h-3.5" />
-                  Add Channel
-                </Button>
+                <AddActionButton icon={Bell} label="Add Channel" onClick={() => setDialogOpen(true)} />
+                <RefreshIconButton label="Refresh alert channels" onClick={() => void load()} />
               </>
             }
           />
+        }
+        footer={
+          channelTable.filtered.length > 0 ? (
+            <TablePagination
+              page={channelTable.page}
+              pageSize={channelTable.pageSize}
+              totalItems={channelTable.filtered.length}
+              onPageChange={channelTable.setPage}
+              onPageSizeChange={channelTable.setPageSize}
+              exportLabel="Export displayed alert channels"
+              onExport={() =>
+                downloadTableCsv(
+                  'alert-channels',
+                  ['ID', 'Channel', 'Type', 'Target', 'Events'],
+                  channelTable.pageRows.map((ch) => [ch.id, ch.name, ch.channelType, ch.targetMasked, ch.events.join('; ')]),
+                )
+              }
+            />
+          ) : undefined
         }
       >
         {channels.length === 0 ? (
@@ -216,27 +348,42 @@ export function NotificationsPage() {
             description="Add a Slack, Teams, email, or HTTPS webhook receiver to route Meridian alerts."
             icon={Bell}
             action={
-              <Button variant="primary" onClick={() => setDialogOpen(true)}>
-                <Plus className="w-3.5 h-3.5" />
-                Add Channel
-              </Button>
+              <AddActionButton icon={Bell} label="Add Channel" onClick={() => setDialogOpen(true)} />
             }
           />
+        ) : viewMode === 'grid' ? (
+          <TableEntityGrid>
+            {channelTable.pageRows.map((ch) => (
+              <TableEntityGridCard
+                key={ch.id}
+                title={ch.name}
+                subtitle={`${ch.id} · ${ch.channelType}`}
+                meta={
+                  <>
+                    <p className="font-mono text-ink-muted truncate">{ch.targetMasked}</p>
+                    <p className="text-ink-muted truncate">{ch.events.join(', ')}</p>
+                  </>
+                }
+              />
+            ))}
+          </TableEntityGrid>
         ) : (
           <Table>
             <TableHead>
               <tr>
-                <TableHeaderCell className="w-[120px]">ID</TableHeaderCell>
-                <TableHeaderCell>Channel</TableHeaderCell>
-                <TableHeaderCell>Type</TableHeaderCell>
-                <TableHeaderCell>Target (Masked)</TableHeaderCell>
-                <TableHeaderCell>Subscribed Events</TableHeaderCell>
-                <TableHeaderCell>Last Delivery</TableHeaderCell>
+                <TableHeaderCell className="w-[120px]" sortDir={channelTable.sortKey === 'id' ? channelTable.sortDir : null} onSort={() => channelTable.toggleSort('id')}>ID</TableHeaderCell>
+                <TableHeaderCell sortDir={channelTable.sortKey === 'name' ? channelTable.sortDir : null} onSort={() => channelTable.toggleSort('name')}>Channel</TableHeaderCell>
+                <TableHeaderCell sortDir={channelTable.sortKey === 'type' ? channelTable.sortDir : null} onSort={() => channelTable.toggleSort('type')}>Type</TableHeaderCell>
+                <TableHeaderCell sortDir={channelTable.sortKey === 'target' ? channelTable.sortDir : null} onSort={() => channelTable.toggleSort('target')}>Target (Masked)</TableHeaderCell>
+                <TableHeaderCell sortDir={channelTable.sortKey === 'events' ? channelTable.sortDir : null} onSort={() => channelTable.toggleSort('events')}>Subscribed Events</TableHeaderCell>
+                <TableHeaderCell sortDir={channelTable.sortKey === 'delivery' ? channelTable.sortDir : null} onSort={() => channelTable.toggleSort('delivery')}>Last Delivery</TableHeaderCell>
                 <TableHeaderCell align="end">Actions</TableHeaderCell>
               </tr>
             </TableHead>
             <TableBody>
-              {channels.map((ch) => (
+              {channelTable.pageRows.length === 0 ? (
+                <TableState colSpan={7}>No alert channels match this search.</TableState>
+              ) : channelTable.pageRows.map((ch) => (
                 <TableRow key={ch.id}>
                   <TableIdCell id={ch.id} prefix="" className="w-[120px] max-w-[140px] truncate" />
                   <TableCell className="max-w-[220px]">
@@ -264,23 +411,20 @@ export function NotificationsPage() {
                   </TableCell>
                   <TableCell align="end" className="whitespace-nowrap">
                     <div className="inline-flex items-center gap-1.5">
-                      <Button
-                        variant="secondary"
-                        size="sm"
+                      <ActionIconButton
+                        label={testingId === ch.id ? 'Sending test' : `Send test to ${ch.name}`}
                         disabled={testingId === ch.id}
                         onClick={() => handleTest(ch)}
                       >
-                        <Send className="w-3 h-3" />
-                        {testingId === ch.id ? 'Sending...' : 'Send Test'}
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        aria-label={`Delete ${ch.name}`}
+                        <Send className="w-3.5 h-3.5" strokeWidth={1.65} />
+                      </ActionIconButton>
+                      <ActionIconButton
+                        tone="danger"
+                        label={`Remove ${ch.name}`}
                         onClick={() => handleDelete(ch)}
                       >
-                        <Trash2 className="w-3.5 h-3.5 text-red-600 dark:text-red-400" />
-                      </Button>
+                        <Trash2 className="w-3.5 h-3.5" strokeWidth={1.65} />
+                      </ActionIconButton>
                     </div>
                   </TableCell>
                 </TableRow>
@@ -391,6 +535,8 @@ export function NotificationsPage() {
           </div>
         </form>
       </Dialog>
+      </>
+      )}
     </div>
   );
 }
@@ -404,7 +550,9 @@ export function ContractsPage() {
 }
 
 export function VersionControlPage() {
-  const { isLiveMode, locale, notify, t } = useApp();
+  const { isLiveMode, locale, notify, t, can } = useApp();
+  const canPublish = can('pipeline:publish');
+  const canManageGit = can('settings:manage');
   const [activeTab, setActiveTab] = useState<'diff' | 'git' | 'promotions'>('diff');
   const [versions, setVersions] = useState<PipelineVersionDTO[]>(() =>
     isLiveMode ? [] : DEMO_VERSIONS,
@@ -416,6 +564,7 @@ export function VersionControlPage() {
     isLiveMode ? 0 : (DEMO_PIPELINES[0]?.id ?? 1),
   );
   const [restoring, setRestoring] = useState(false);
+  const [viewMode, setViewMode] = useState<'table' | 'grid'>('table');
 
   const load = () => {
     if (!isLiveMode) {
@@ -445,6 +594,22 @@ export function VersionControlPage() {
   }, [isLiveMode]);
 
   const pipelineMap = useMemo(() => new Map(pipelines.map((p) => [p.id, p])), [pipelines]);
+  const versionTable = useTableState({
+    rows: versions,
+    searchText: (row) => {
+      const pipe = pipelineMap.get(row.pipelineId);
+      return `${row.id} ${pipe?.code ?? ''} ${row.versionNumber} ${row.lifecycleState} ${row.changeSummary}`;
+    },
+    sortValue: (row, key) => {
+      if (key === 'id') return row.id;
+      if (key === 'pipeline') return `${pipelineMap.get(row.pipelineId)?.code ?? ''} ${row.versionNumber}`;
+      if (key === 'lifecycle') return row.lifecycleState;
+      if (key === 'summary') return row.changeSummary;
+      return row.publishedAt ?? row.createdAt;
+    },
+    initialSort: 'id',
+    initialDir: 'desc',
+  });
   const activePipeline = pipelineMap.get(selectedPipelineId);
   const activeVersions = useMemo(
     () => versions.filter((v) => v.pipelineId === selectedPipelineId),
@@ -482,12 +647,12 @@ export function VersionControlPage() {
   };
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       <SectionHero
         eyebrow="Change Governance"
         title={t.nav.versions}
         description="Immutable pipeline snapshots, GitOps repository sync, and gated environment promotions."
-        countLabel={`${versions.length} ${versions.length === 1 ? 'snapshot' : 'snapshots'}`}
+        countLabel={visibleCountLabel([{ count: versions.length, singular: 'snapshot' }])}
         icon={GitBranch}
         actions={
           activeTab === 'diff' && pipelines.length > 0 ? (
@@ -510,7 +675,7 @@ export function VersionControlPage() {
       <div className="inline-flex flex-wrap items-center gap-1 p-1 bg-surface-muted border border-line/80 rounded-full w-fit">
         {[
           { id: 'diff', label: 'Version Diff' },
-          { id: 'git', label: 'Git Integration' },
+          ...(canManageGit ? [{ id: 'git', label: 'Git Integration' }] : []),
           { id: 'promotions', label: 'Promotion Approvals' },
         ].map((tab) => (
           <button
@@ -539,7 +704,7 @@ export function VersionControlPage() {
               <VersionDiffViewer
                 versions={activeVersions}
                 pipelineCode={activePipeline?.code}
-                onRestoreVersion={handleRestore}
+                onRestoreVersion={canPublish ? handleRestore : undefined}
                 restoring={restoring}
               />
             </div>
@@ -551,7 +716,38 @@ export function VersionControlPage() {
                 className="!border-0 !rounded-none !shadow-none !bg-transparent !p-0"
                 title="Immutable Snapshot Ledger"
                 subtitle="Published and draft pipeline version history."
+                searchValue={versionTable.search}
+                onSearchChange={versionTable.onSearchChange}
+                searchPlaceholder="Search versions..."
+                viewMode={viewMode === 'grid' ? 'grid' : 'list'}
+                onViewModeChange={(mode) => setViewMode(mode === 'grid' ? 'grid' : 'table')}
               />
+            }
+            footer={
+              versionTable.filtered.length > 0 ? (
+                <TablePagination
+                  page={versionTable.page}
+                  pageSize={versionTable.pageSize}
+                  totalItems={versionTable.filtered.length}
+                  onPageChange={versionTable.setPage}
+                  onPageSizeChange={versionTable.setPageSize}
+                  exportLabel="Export displayed versions"
+                  onExport={() =>
+                    downloadTableCsv(
+                      'pipeline-versions',
+                      ['ID', 'Pipeline', 'Version', 'Lifecycle', 'Summary', 'Published'],
+                      versionTable.pageRows.map((v) => [
+                        v.id,
+                        pipelineMap.get(v.pipelineId)?.code ?? v.pipelineId,
+                        v.versionNumber,
+                        v.lifecycleState,
+                        v.changeSummary,
+                        v.publishedAt ?? v.createdAt,
+                      ]),
+                    )
+                  }
+                />
+              ) : undefined
             }
           >
             {versions.length === 0 ? (
@@ -560,19 +756,43 @@ export function VersionControlPage() {
                 description="Save or publish a pipeline to create immutable snapshot records."
                 icon={GitBranch}
               />
+            ) : viewMode === 'grid' ? (
+              <TableEntityGrid>
+                {versionTable.pageRows.map((v) => {
+                  const pipe = pipelineMap.get(v.pipelineId);
+                  return (
+                    <TableEntityGridCard
+                      key={v.id}
+                      selected={v.pipelineId === selectedPipelineId}
+                      onClick={() => setSelectedPipelineId(v.pipelineId)}
+                      title={`${pipe?.code ?? `Pipeline #${v.pipelineId}`} · v${v.versionNumber}`}
+                      subtitle={`#${v.id}`}
+                      status={<StatusLabel status={v.lifecycleState} />}
+                      meta={
+                        <>
+                          <p className="text-ink-secondary truncate" title={v.changeSummary}>{v.changeSummary}</p>
+                          <p className="font-mono text-ink-muted">{formatDateTime(v.publishedAt ?? v.createdAt, locale)}</p>
+                        </>
+                      }
+                    />
+                  );
+                })}
+              </TableEntityGrid>
             ) : (
               <Table>
                 <TableHead>
                   <tr>
-                    <TableHeaderCell className="w-[76px]">ID</TableHeaderCell>
-                    <TableHeaderCell>Pipeline / Version</TableHeaderCell>
-                    <TableHeaderCell>Lifecycle</TableHeaderCell>
-                    <TableHeaderCell>Summary</TableHeaderCell>
-                    <TableHeaderCell align="end">Published</TableHeaderCell>
+                    <TableHeaderCell className="w-[76px]" sortDir={versionTable.sortKey === 'id' ? versionTable.sortDir : null} onSort={() => versionTable.toggleSort('id')}>ID</TableHeaderCell>
+                    <TableHeaderCell sortDir={versionTable.sortKey === 'pipeline' ? versionTable.sortDir : null} onSort={() => versionTable.toggleSort('pipeline')}>Pipeline / Version</TableHeaderCell>
+                    <TableHeaderCell sortDir={versionTable.sortKey === 'lifecycle' ? versionTable.sortDir : null} onSort={() => versionTable.toggleSort('lifecycle')}>Lifecycle</TableHeaderCell>
+                    <TableHeaderCell sortDir={versionTable.sortKey === 'summary' ? versionTable.sortDir : null} onSort={() => versionTable.toggleSort('summary')}>Summary</TableHeaderCell>
+                    <TableHeaderCell align="end" sortDir={versionTable.sortKey === 'published' ? versionTable.sortDir : null} onSort={() => versionTable.toggleSort('published')}>Published</TableHeaderCell>
                   </tr>
                 </TableHead>
                 <TableBody>
-                  {versions.map((v) => {
+                  {versionTable.pageRows.length === 0 ? (
+                    <TableState colSpan={5}>No versions match this search.</TableState>
+                  ) : versionTable.pageRows.map((v) => {
                     const pipe = pipelineMap.get(v.pipelineId);
                     return (
                       <TableRow

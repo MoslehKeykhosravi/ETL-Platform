@@ -8,13 +8,27 @@ import {
   Loader2,
   Play,
   RefreshCw,
-  Search,
   ShieldCheck,
   Upload,
 } from 'lucide-react';
 import { apiRequest } from '../../shared/api/client';
 import { useApp } from '../../shared/lib/app-context';
+import { downloadTableCsv } from '../../shared/lib/export-table';
+import { useTableState } from '../../shared/lib/use-table-state';
 import { Button } from '../../shared/ui/Button';
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableContainer,
+  TableHead,
+  TableHeaderCell,
+  TableIdCell,
+  TablePagination,
+  TableRow,
+  TableState,
+  TableToolbar,
+} from '../../shared/ui/DataTable';
 import { Panel } from '../../shared/ui/Panel';
 import { inputClass } from '../../shared/ui/FormPrimitives';
 import { PipelinePreviewCard } from './PipelinePreviewCard';
@@ -94,7 +108,8 @@ export function SqlReverseEngineerPanel({
   onModifyWithAi,
   onOpenInDesigner,
 }: SqlReverseEngineerPanelProps) {
-  const { locale, notify } = useApp();
+  const { locale, notify, can } = useApp();
+  const canCreatePipeline = can('pipeline:create') && can('connection:read');
   const isFa = locale === 'fa';
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -119,7 +134,6 @@ export function SqlReverseEngineerPanel({
   const [overrides, setOverrides] = useState<Record<string, string>>({});
   const [createdPipeline, setCreatedPipeline] = useState<CreatedPipelineResponseDTO['pipeline'] | null>(null);
   const [activeTab, setActiveTab] = useState<ResultTab>('dag');
-  const [lineageQuery, setLineageQuery] = useState('');
   const [selectedLineageCol, setSelectedLineageCol] = useState<string | null>(null);
 
   const sqlServerConnections = useMemo(
@@ -130,6 +144,72 @@ export function SqlReverseEngineerPanel({
     () => connections.filter((c) => c.role === 'destination' || c.role === 'both'),
     [connections],
   );
+
+  const sourceRows = useMemo(
+    () => (result ? result.analysis.sources.filter((s) => s.kind === 'table_or_view') : []),
+    [result],
+  );
+  const lineageRows = useMemo(() => result?.analysis.lineage ?? [], [result]);
+  const compatibilityRows = useMemo(() => result?.analysis.compatibility ?? [], [result]);
+
+  const mappedConnectionLabel = (rawName: string, resolvedConnectionId?: number | null) => {
+    const overrideVal = overrides[rawName] ?? (resolvedConnectionId ? String(resolvedConnectionId) : '');
+    if (!overrideVal) return isFa ? 'انتخاب نشده' : 'Unmapped';
+    const conn = connections.find((c) => String(c.id) === overrideVal);
+    return conn ? `${conn.name} (${conn.type})` : overrideVal;
+  };
+
+  const sourcesTable = useTableState<
+    (typeof sourceRows)[number],
+    'id' | 'rawName' | 'alias' | 'status' | 'connection' | 'columns'
+  >({
+    rows: sourceRows,
+    searchText: (src) =>
+      `${src.rawName} ${src.alias} ${src.resolutionStatus} ${src.referencedColumns.join(' ')} ${mappedConnectionLabel(src.rawName, src.resolvedConnectionId)}`,
+    sortValue: (src, key) => {
+      if (key === 'id') return sourceRows.indexOf(src);
+      if (key === 'rawName') return src.rawName;
+      if (key === 'alias') return src.alias || '';
+      if (key === 'status') return src.resolutionStatus;
+      if (key === 'connection') return mappedConnectionLabel(src.rawName, src.resolvedConnectionId);
+      return src.referencedColumns.join(', ');
+    },
+    initialSort: 'rawName',
+  });
+
+  const lineageTable = useTableState<
+    (typeof lineageRows)[number],
+    'id' | 'output' | 'sources' | 'operations'
+  >({
+    rows: lineageRows,
+    searchText: (entry) =>
+      `${entry.outputColumn} ${entry.sourceObjects.join(' ')} ${entry.operations.join(' ')} ${entry.sourceColumns.join(' ')}`,
+    sortValue: (entry, key) => {
+      if (key === 'id') return lineageRows.indexOf(entry);
+      if (key === 'output') return entry.outputColumn;
+      if (key === 'sources') return entry.sourceObjects.join(', ');
+      return entry.operations.join(' ');
+    },
+    initialSort: 'output',
+  });
+
+  const compatibilityTable = useTableState<
+    (typeof compatibilityRows)[number],
+    'id' | 'operation' | 'category' | 'status' | 'component' | 'detail'
+  >({
+    rows: compatibilityRows,
+    searchText: (item) =>
+      `${item.operation} ${item.category} ${item.status} ${item.mappedComponentId} ${item.detail} ${item.reason ?? ''}`,
+    sortValue: (item, key) => {
+      if (key === 'id') return compatibilityRows.indexOf(item);
+      if (key === 'operation') return item.operation;
+      if (key === 'category') return item.category;
+      if (key === 'status') return item.status;
+      if (key === 'component') return item.mappedComponentId || '';
+      return `${item.detail} ${item.reason ?? ''}`;
+    },
+    initialSort: 'operation',
+  });
 
   const buildDestinationSpec = (): DestinationSpec | null => {
     if (!destConnectionId || !destTable.trim()) return null;
@@ -286,27 +366,10 @@ export function SqlReverseEngineerPanel({
     }
   };
 
-  const filteredLineage = useMemo(() => {
-    if (!result) return [];
-    const q = lineageQuery.trim().toLowerCase();
-    if (!q) return result.analysis.lineage;
-    return result.analysis.lineage.filter(
-      (entry) =>
-        entry.outputColumn.toLowerCase().includes(q) ||
-        entry.sourceColumns.some((c) => c.toLowerCase().includes(q)) ||
-        entry.sourceObjects.some((o) => o.toLowerCase().includes(q)) ||
-        entry.operations.some((op) => op.toLowerCase().includes(q)),
-    );
-  }, [result, lineageQuery]);
-
   const activeLineageEntry = useMemo(() => {
     if (!result || !selectedLineageCol) return null;
     return result.analysis.lineage.find((l) => l.outputColumn === selectedLineageCol) ?? null;
   }, [result, selectedLineageCol]);
-
-  const physicalSources = result
-    ? result.analysis.sources.filter((s) => s.kind === 'table_or_view')
-    : [];
 
   return (
     <div className="space-y-4">
@@ -581,7 +644,7 @@ export function SqlReverseEngineerPanel({
                 { id: 'dag', label: isFa ? 'پیش‌نمایش پایپ‌لاین' : 'Pipeline DAG' },
                 {
                   id: 'sources',
-                  label: `${isFa ? 'منابع' : 'Sources'} (${physicalSources.length})`,
+                  label: `${isFa ? 'منابع' : 'Sources'} (${sourceRows.length})`,
                 },
                 {
                   id: 'lineage',
@@ -629,7 +692,7 @@ export function SqlReverseEngineerPanel({
               locale={locale}
               creating={creating}
               createdPipeline={createdPipeline}
-              onCreatePipeline={() => void handleCreatePipeline()}
+              onCreatePipeline={canCreatePipeline ? () => void handleCreatePipeline() : undefined}
               onModifyWithAi={
                 onModifyWithAi
                   ? () =>
@@ -657,119 +720,246 @@ export function SqlReverseEngineerPanel({
                 </Button>
               }
             >
-              <div className="overflow-x-auto">
-                <table className="w-full text-[12px]">
-                  <thead className="bg-surface-subtle text-ink-muted border-b border-line-subtle">
+              <TableContainer
+                toolbar={
+                  <TableToolbar
+                    className="!border-0 !rounded-none !shadow-none !bg-transparent !p-0"
+                    searchValue={sourcesTable.search}
+                    onSearchChange={sourcesTable.onSearchChange}
+                    searchPlaceholder={isFa ? 'جستجوی منابع SQL...' : 'Search SQL source objects...'}
+                  />
+                }
+                footer={
+                  <TablePagination
+                    page={sourcesTable.page}
+                    pageSize={sourcesTable.pageSize}
+                    totalItems={sourcesTable.filtered.length}
+                    onPageChange={sourcesTable.setPage}
+                    onPageSizeChange={sourcesTable.setPageSize}
+                    exportLabel={isFa ? 'خروجی منابع نمایش‌داده‌شده' : 'Export displayed SQL sources'}
+                    onExport={() =>
+                      downloadTableCsv(
+                        'sql-reverse-source-objects',
+                        ['ID', 'SQL Object', 'Alias', 'Status', 'Mapped Connection', 'Referenced Columns'],
+                        sourcesTable.pageRows.map((src, idx) => [
+                          idx + 1,
+                          src.rawName,
+                          src.alias || '',
+                          src.resolutionStatus,
+                          mappedConnectionLabel(src.rawName, src.resolvedConnectionId),
+                          src.referencedColumns.length > 0 ? src.referencedColumns.join(', ') : '*',
+                        ]),
+                      )
+                    }
+                  />
+                }
+              >
+                <Table className="text-[12px]">
+                  <TableHead>
                     <tr>
-                      <th className="text-start px-4 py-2.5 font-medium">{isFa ? 'شیء SQL' : 'SQL Object'}</th>
-                      <th className="text-start px-4 py-2.5 font-medium">{isFa ? 'Alias' : 'Alias'}</th>
-                      <th className="text-start px-4 py-2.5 font-medium">{isFa ? 'وضعیت' : 'Status'}</th>
-                      <th className="text-start px-4 py-2.5 font-medium">{isFa ? 'اتصال مجاز' : 'Mapped Connection'}</th>
-                      <th className="text-start px-4 py-2.5 font-medium">{isFa ? 'ستون‌ها' : 'Referenced Columns'}</th>
+                      <TableHeaderCell
+                        className="w-[56px]"
+                        sortDir={sourcesTable.sortKey === 'id' ? sourcesTable.sortDir : null}
+                        onSort={() => sourcesTable.toggleSort('id')}
+                      >
+                        ID
+                      </TableHeaderCell>
+                      <TableHeaderCell
+                        sortDir={sourcesTable.sortKey === 'rawName' ? sourcesTable.sortDir : null}
+                        onSort={() => sourcesTable.toggleSort('rawName')}
+                      >
+                        {isFa ? 'شیء SQL' : 'SQL Object'}
+                      </TableHeaderCell>
+                      <TableHeaderCell
+                        sortDir={sourcesTable.sortKey === 'alias' ? sourcesTable.sortDir : null}
+                        onSort={() => sourcesTable.toggleSort('alias')}
+                      >
+                        {isFa ? 'Alias' : 'Alias'}
+                      </TableHeaderCell>
+                      <TableHeaderCell
+                        sortDir={sourcesTable.sortKey === 'status' ? sourcesTable.sortDir : null}
+                        onSort={() => sourcesTable.toggleSort('status')}
+                      >
+                        {isFa ? 'وضعیت' : 'Status'}
+                      </TableHeaderCell>
+                      <TableHeaderCell
+                        sortDir={sourcesTable.sortKey === 'connection' ? sourcesTable.sortDir : null}
+                        onSort={() => sourcesTable.toggleSort('connection')}
+                      >
+                        {isFa ? 'اتصال مجاز' : 'Mapped Connection'}
+                      </TableHeaderCell>
+                      <TableHeaderCell
+                        sortDir={sourcesTable.sortKey === 'columns' ? sourcesTable.sortDir : null}
+                        onSort={() => sourcesTable.toggleSort('columns')}
+                      >
+                        {isFa ? 'ستون‌ها' : 'Referenced Columns'}
+                      </TableHeaderCell>
                     </tr>
-                  </thead>
-                  <tbody className="divide-y divide-line-subtle">
-                    {physicalSources.map((src) => {
-                      const overrideVal = overrides[src.rawName] ?? (src.resolvedConnectionId ? String(src.resolvedConnectionId) : '');
-                      return (
-                        <tr key={src.id} className="hover:bg-surface-subtle/50">
-                          <td className="px-4 py-2.5 font-mono text-ink whitespace-nowrap">{src.rawName}</td>
-                          <td className="px-4 py-2.5 font-mono text-ink-muted">{src.alias || '—'}</td>
-                          <td className="px-4 py-2.5 whitespace-nowrap">
-                            <span
-                              className={
-                                src.resolutionStatus === 'resolved'
-                                  ? 'text-emerald-600 dark:text-emerald-400 font-medium'
-                                  : src.resolutionStatus === 'ambiguous'
-                                    ? 'text-amber-600 dark:text-amber-400 font-medium'
-                                    : 'text-rose-600 dark:text-rose-400 font-medium'
-                              }
-                            >
-                              {src.resolutionStatus}
-                            </span>
-                          </td>
-                          <td className="px-4 py-2.5">
-                            <select
-                              aria-label={`Connection for ${src.rawName}`}
-                              className={`${inputClass} !h-7 w-48 text-[11px]`}
-                              value={overrideVal}
-                              onChange={(e) =>
-                                setOverrides((prev) => ({
-                                  ...prev,
-                                  [src.rawName]: e.target.value,
-                                }))
-                              }
-                            >
-                              <option value="">{isFa ? 'انتخاب نشده' : 'Unmapped'}</option>
-                              {connections.map((c) => (
-                                <option key={c.id} value={String(c.id)}>
-                                  {c.name} ({c.type})
-                                </option>
-                              ))}
-                            </select>
-                          </td>
-                          <td className="px-4 py-2.5 font-mono text-[11px] text-ink-muted max-w-[280px] truncate" title={src.referencedColumns.join(', ')}>
-                            {src.referencedColumns.length > 0 ? src.referencedColumns.join(', ') : '*'}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
+                  </TableHead>
+                  <TableBody>
+                    {sourcesTable.pageRows.length === 0 ? (
+                      <TableState colSpan={6}>{isFa ? 'منبعی یافت نشد.' : 'No SQL sources match this search.'}</TableState>
+                    ) : (
+                      sourcesTable.pageRows.map((src, idx) => {
+                        const overrideVal =
+                          overrides[src.rawName] ?? (src.resolvedConnectionId ? String(src.resolvedConnectionId) : '');
+                        const displayId = (sourcesTable.page - 1) * sourcesTable.pageSize + idx + 1;
+                        return (
+                          <TableRow key={src.id}>
+                            <TableIdCell id={displayId} />
+                            <TableCell mono className="text-ink whitespace-nowrap">
+                              {src.rawName}
+                            </TableCell>
+                            <TableCell mono className="text-ink-muted">
+                              {src.alias || '—'}
+                            </TableCell>
+                            <TableCell className="whitespace-nowrap">
+                              <span
+                                className={
+                                  src.resolutionStatus === 'resolved'
+                                    ? 'text-emerald-600 dark:text-emerald-400 font-medium'
+                                    : src.resolutionStatus === 'ambiguous'
+                                      ? 'text-amber-600 dark:text-amber-400 font-medium'
+                                      : 'text-rose-600 dark:text-rose-400 font-medium'
+                                }
+                              >
+                                {src.resolutionStatus}
+                              </span>
+                            </TableCell>
+                            <TableCell>
+                              <select
+                                aria-label={`Connection for ${src.rawName}`}
+                                className={`${inputClass} !h-7 w-48 text-[11px]`}
+                                value={overrideVal}
+                                onChange={(e) =>
+                                  setOverrides((prev) => ({
+                                    ...prev,
+                                    [src.rawName]: e.target.value,
+                                  }))
+                                }
+                              >
+                                <option value="">{isFa ? 'انتخاب نشده' : 'Unmapped'}</option>
+                                {connections.map((c) => (
+                                  <option key={c.id} value={String(c.id)}>
+                                    {c.name} ({c.type})
+                                  </option>
+                                ))}
+                              </select>
+                            </TableCell>
+                            <TableCell mono className="text-[11px] text-ink-muted max-w-[280px] truncate">
+                              <span title={src.referencedColumns.join(', ')}>
+                                {src.referencedColumns.length > 0 ? src.referencedColumns.join(', ') : '*'}
+                              </span>
+                            </TableCell>
+                          </TableRow>
+                        );
+                      })
+                    )}
+                  </TableBody>
+                </Table>
+              </TableContainer>
             </Panel>
           )}
 
           {activeTab === 'lineage' && (
             <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
               <Panel className="lg:col-span-2" title={isFa ? 'جدول Lineage ستون‌ها' : 'Column-Level Lineage'}>
-                <div className="p-3 border-b border-line-subtle">
-                  <div className="relative">
-                    <Search className="w-3.5 h-3.5 text-ink-subtle absolute start-3 top-1/2 -translate-y-1/2" strokeWidth={1.75} />
-                    <input
-                      type="text"
-                      className={`${inputClass} !h-8 ps-8`}
-                      placeholder={isFa ? 'جستجوی ستون خروجی یا منبع...' : 'Filter output column, source table, or operation...'}
-                      value={lineageQuery}
-                      onChange={(e) => setLineageQuery(e.target.value)}
+                <TableContainer
+                  className="max-h-[420px]"
+                  toolbar={
+                    <TableToolbar
+                      className="!border-0 !rounded-none !shadow-none !bg-transparent !p-0"
+                      searchValue={lineageTable.search}
+                      onSearchChange={lineageTable.onSearchChange}
+                      searchPlaceholder={
+                        isFa ? 'جستجوی ستون خروجی یا منبع...' : 'Filter output column, source table, or operation...'
+                      }
                     />
-                  </div>
-                </div>
-                <div className="overflow-x-auto max-h-[380px]">
-                  <table className="w-full text-[12px]">
-                    <thead className="bg-surface-subtle text-ink-muted border-b border-line-subtle sticky top-0">
+                  }
+                  footer={
+                    <TablePagination
+                      page={lineageTable.page}
+                      pageSize={lineageTable.pageSize}
+                      totalItems={lineageTable.filtered.length}
+                      onPageChange={lineageTable.setPage}
+                      onPageSizeChange={lineageTable.setPageSize}
+                      exportLabel={isFa ? 'خروجی lineage نمایش‌داده‌شده' : 'Export displayed column lineage'}
+                      onExport={() =>
+                        downloadTableCsv(
+                          'sql-reverse-column-lineage',
+                          ['ID', 'Output Column', 'Source Objects', 'Operations'],
+                          lineageTable.pageRows.map((entry, idx) => [
+                            idx + 1,
+                            entry.outputColumn,
+                            entry.sourceObjects.length > 0 ? entry.sourceObjects.join(', ') : 'literal',
+                            entry.operations.join(' · '),
+                          ]),
+                        )
+                      }
+                    />
+                  }
+                >
+                  <Table className="text-[12px]">
+                    <TableHead>
                       <tr>
-                        <th className="text-start px-4 py-2 font-medium">{isFa ? 'ستون خروجی' : 'Output Column'}</th>
-                        <th className="text-start px-4 py-2 font-medium">{isFa ? 'منابع' : 'Source Objects'}</th>
-                        <th className="text-start px-4 py-2 font-medium">{isFa ? 'عملیات' : 'Operations'}</th>
+                        <TableHeaderCell
+                          className="w-[56px]"
+                          sortDir={lineageTable.sortKey === 'id' ? lineageTable.sortDir : null}
+                          onSort={() => lineageTable.toggleSort('id')}
+                        >
+                          ID
+                        </TableHeaderCell>
+                        <TableHeaderCell
+                          sortDir={lineageTable.sortKey === 'output' ? lineageTable.sortDir : null}
+                          onSort={() => lineageTable.toggleSort('output')}
+                        >
+                          {isFa ? 'ستون خروجی' : 'Output Column'}
+                        </TableHeaderCell>
+                        <TableHeaderCell
+                          sortDir={lineageTable.sortKey === 'sources' ? lineageTable.sortDir : null}
+                          onSort={() => lineageTable.toggleSort('sources')}
+                        >
+                          {isFa ? 'منابع' : 'Source Objects'}
+                        </TableHeaderCell>
+                        <TableHeaderCell
+                          sortDir={lineageTable.sortKey === 'operations' ? lineageTable.sortDir : null}
+                          onSort={() => lineageTable.toggleSort('operations')}
+                        >
+                          {isFa ? 'عملیات' : 'Operations'}
+                        </TableHeaderCell>
                       </tr>
-                    </thead>
-                    <tbody className="divide-y divide-line-subtle">
-                      {filteredLineage.map((entry) => {
-                        const selected = selectedLineageCol === entry.outputColumn;
-                        return (
-                          <tr
-                            key={entry.outputColumn}
-                            onClick={() => setSelectedLineageCol(entry.outputColumn)}
-                            className={`cursor-pointer transition-colors ${
-                              selected ? 'bg-accent-soft/60' : 'hover:bg-surface-subtle/60'
-                            }`}
-                          >
-                            <td className="px-4 py-2 font-mono font-semibold text-ink whitespace-nowrap">
-                              {entry.outputColumn}
-                            </td>
-                            <td className="px-4 py-2 font-mono text-[11px] text-ink-muted">
-                              {entry.sourceObjects.length > 0 ? entry.sourceObjects.join(', ') : 'literal'}
-                            </td>
-                            <td className="px-4 py-2 text-[11px] text-ink-secondary">
-                              {entry.operations.join(' · ')}
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
+                    </TableHead>
+                    <TableBody>
+                      {lineageTable.pageRows.length === 0 ? (
+                        <TableState colSpan={4}>{isFa ? 'رکوردی یافت نشد.' : 'No lineage rows match this search.'}</TableState>
+                      ) : (
+                        lineageTable.pageRows.map((entry, idx) => {
+                          const selected = selectedLineageCol === entry.outputColumn;
+                          const displayId = (lineageTable.page - 1) * lineageTable.pageSize + idx + 1;
+                          return (
+                            <TableRow
+                              key={entry.outputColumn}
+                              interactive
+                              selected={selected}
+                              onClick={() => setSelectedLineageCol(entry.outputColumn)}
+                            >
+                              <TableIdCell id={displayId} />
+                              <TableCell mono className="font-semibold text-ink whitespace-nowrap">
+                                {entry.outputColumn}
+                              </TableCell>
+                              <TableCell mono className="text-[11px] text-ink-muted">
+                                {entry.sourceObjects.length > 0 ? entry.sourceObjects.join(', ') : 'literal'}
+                              </TableCell>
+                              <TableCell className="text-[11px] text-ink-secondary">
+                                {entry.operations.join(' · ')}
+                              </TableCell>
+                            </TableRow>
+                          );
+                        })
+                      )}
+                    </TableBody>
+                  </Table>
+                </TableContainer>
               </Panel>
 
               <Panel title={isFa ? 'جزئیات زنجیره تبدیل' : 'Transformation Chain'}>
@@ -823,47 +1013,120 @@ export function SqlReverseEngineerPanel({
               title={isFa ? 'گزارش سازگاری SQL با کامپوننت‌های Meridian' : 'SQL Compatibility Report'}
               subtitle={`${result.analysis.summary.fullySupportedCount} full · ${result.analysis.summary.partiallySupportedCount} partial · ${result.analysis.summary.unsupportedCount} unsupported`}
             >
-              <div className="overflow-x-auto">
-                <table className="w-full text-[12px]">
-                  <thead className="bg-surface-subtle text-ink-muted border-b border-line-subtle">
+              <TableContainer
+                toolbar={
+                  <TableToolbar
+                    className="!border-0 !rounded-none !shadow-none !bg-transparent !p-0"
+                    searchValue={compatibilityTable.search}
+                    onSearchChange={compatibilityTable.onSearchChange}
+                    searchPlaceholder={isFa ? 'جستجوی عملیات یا کامپوننت...' : 'Search operations or mapped components...'}
+                  />
+                }
+                footer={
+                  <TablePagination
+                    page={compatibilityTable.page}
+                    pageSize={compatibilityTable.pageSize}
+                    totalItems={compatibilityTable.filtered.length}
+                    onPageChange={compatibilityTable.setPage}
+                    onPageSizeChange={compatibilityTable.setPageSize}
+                    exportLabel={isFa ? 'خروجی سازگاری نمایش‌داده‌شده' : 'Export displayed compatibility report'}
+                    onExport={() =>
+                      downloadTableCsv(
+                        'sql-reverse-compatibility',
+                        ['ID', 'Operation', 'Category', 'Support', 'Mapped Component', 'Detail'],
+                        compatibilityTable.pageRows.map((item, idx) => [
+                          idx + 1,
+                          item.operation,
+                          item.category,
+                          item.status.replace('_', ' '),
+                          item.mappedComponentId || '',
+                          `${item.detail}${item.reason ? ` — ${item.reason}` : ''}`,
+                        ]),
+                      )
+                    }
+                  />
+                }
+              >
+                <Table className="text-[12px]">
+                  <TableHead>
                     <tr>
-                      <th className="text-start px-4 py-2 font-medium">{isFa ? 'عملیات' : 'Operation'}</th>
-                      <th className="text-start px-4 py-2 font-medium">{isFa ? 'دسته' : 'Category'}</th>
-                      <th className="text-start px-4 py-2 font-medium">{isFa ? 'وضعیت' : 'Support'}</th>
-                      <th className="text-start px-4 py-2 font-medium">{isFa ? 'کامپوننت' : 'Mapped Component'}</th>
-                      <th className="text-start px-4 py-2 font-medium">{isFa ? 'جزئیات' : 'Detail'}</th>
+                      <TableHeaderCell
+                        className="w-[56px]"
+                        sortDir={compatibilityTable.sortKey === 'id' ? compatibilityTable.sortDir : null}
+                        onSort={() => compatibilityTable.toggleSort('id')}
+                      >
+                        ID
+                      </TableHeaderCell>
+                      <TableHeaderCell
+                        sortDir={compatibilityTable.sortKey === 'operation' ? compatibilityTable.sortDir : null}
+                        onSort={() => compatibilityTable.toggleSort('operation')}
+                      >
+                        {isFa ? 'عملیات' : 'Operation'}
+                      </TableHeaderCell>
+                      <TableHeaderCell
+                        sortDir={compatibilityTable.sortKey === 'category' ? compatibilityTable.sortDir : null}
+                        onSort={() => compatibilityTable.toggleSort('category')}
+                      >
+                        {isFa ? 'دسته' : 'Category'}
+                      </TableHeaderCell>
+                      <TableHeaderCell
+                        sortDir={compatibilityTable.sortKey === 'status' ? compatibilityTable.sortDir : null}
+                        onSort={() => compatibilityTable.toggleSort('status')}
+                      >
+                        {isFa ? 'وضعیت' : 'Support'}
+                      </TableHeaderCell>
+                      <TableHeaderCell
+                        sortDir={compatibilityTable.sortKey === 'component' ? compatibilityTable.sortDir : null}
+                        onSort={() => compatibilityTable.toggleSort('component')}
+                      >
+                        {isFa ? 'کامپوننت' : 'Mapped Component'}
+                      </TableHeaderCell>
+                      <TableHeaderCell
+                        sortDir={compatibilityTable.sortKey === 'detail' ? compatibilityTable.sortDir : null}
+                        onSort={() => compatibilityTable.toggleSort('detail')}
+                      >
+                        {isFa ? 'جزئیات' : 'Detail'}
+                      </TableHeaderCell>
                     </tr>
-                  </thead>
-                  <tbody className="divide-y divide-line-subtle">
-                    {result.analysis.compatibility.map((item, idx) => (
-                      <tr key={idx}>
-                        <td className="px-4 py-2 font-medium text-ink whitespace-nowrap">{item.operation}</td>
-                        <td className="px-4 py-2 text-ink-muted whitespace-nowrap">{item.category}</td>
-                        <td className="px-4 py-2 whitespace-nowrap">
-                          <span
-                            className={
-                              item.status === 'fully_supported'
-                                ? 'text-emerald-600 dark:text-emerald-400 font-medium'
-                                : item.status === 'partially_supported'
-                                  ? 'text-amber-600 dark:text-amber-400 font-medium'
-                                  : 'text-rose-600 dark:text-rose-400 font-medium'
-                            }
-                          >
-                            {item.status.replace('_', ' ')}
-                          </span>
-                        </td>
-                        <td className="px-4 py-2 font-mono text-[11px] text-accent-ink whitespace-nowrap">
-                          {item.mappedComponentId || '—'}
-                        </td>
-                        <td className="px-4 py-2 text-ink-muted">
-                          {item.detail}
-                          {item.reason ? ` — ${item.reason}` : ''}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+                  </TableHead>
+                  <TableBody>
+                    {compatibilityTable.pageRows.length === 0 ? (
+                      <TableState colSpan={6}>{isFa ? 'رکوردی یافت نشد.' : 'No compatibility rows match this search.'}</TableState>
+                    ) : (
+                      compatibilityTable.pageRows.map((item, idx) => {
+                        const displayId = (compatibilityTable.page - 1) * compatibilityTable.pageSize + idx + 1;
+                        return (
+                          <TableRow key={`${item.operation}-${idx}`}>
+                            <TableIdCell id={displayId} />
+                            <TableCell className="font-medium text-ink whitespace-nowrap">{item.operation}</TableCell>
+                            <TableCell className="text-ink-muted whitespace-nowrap">{item.category}</TableCell>
+                            <TableCell className="whitespace-nowrap">
+                              <span
+                                className={
+                                  item.status === 'fully_supported'
+                                    ? 'text-emerald-600 dark:text-emerald-400 font-medium'
+                                    : item.status === 'partially_supported'
+                                      ? 'text-amber-600 dark:text-amber-400 font-medium'
+                                      : 'text-rose-600 dark:text-rose-400 font-medium'
+                                }
+                              >
+                                {item.status.replace('_', ' ')}
+                              </span>
+                            </TableCell>
+                            <TableCell mono className="text-[11px] text-accent-ink whitespace-nowrap">
+                              {item.mappedComponentId || '—'}
+                            </TableCell>
+                            <TableCell className="text-ink-muted">
+                              {item.detail}
+                              {item.reason ? ` — ${item.reason}` : ''}
+                            </TableCell>
+                          </TableRow>
+                        );
+                      })
+                    )}
+                  </TableBody>
+                </Table>
+              </TableContainer>
             </Panel>
           )}
 

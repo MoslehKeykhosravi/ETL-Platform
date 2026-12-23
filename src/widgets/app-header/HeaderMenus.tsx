@@ -19,6 +19,7 @@ import { useApp } from '../../shared/lib/app-context';
 import { apiRequest } from '../../shared/api/client';
 import type { NotificationCategory, NotificationFeedItemDTO } from '../../shared/types/platform';
 import type { RouteId } from '../../shared/config/navigation';
+import { NOTIFICATIONS_CHANGED_EVENT, notifyNotificationsChanged } from '../../shared/lib/notification-events';
 
 type CategoryFilter = 'all' | NotificationCategory;
 
@@ -106,6 +107,17 @@ export function NotificationBellDropdown() {
 
   useEffect(() => {
     void fetchFeed();
+    const timer = window.setInterval(() => {
+      void fetchFeed();
+    }, 20000);
+    const onChanged = () => {
+      void fetchFeed();
+    };
+    window.addEventListener(NOTIFICATIONS_CHANGED_EVENT, onChanged);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener(NOTIFICATIONS_CHANGED_EVENT, onChanged);
+    };
   }, [fetchFeed]);
 
   useEffect(() => {
@@ -134,19 +146,31 @@ export function NotificationBellDropdown() {
   const handleMarkRead = async (id: string) => {
     setItems((prev) => prev.map((it) => (it.id === id ? { ...it, read: true } : it)));
     setUnreadCount((prev) => Math.max(0, prev - 1));
-    await apiRequest(`/notifications/feed/${encodeURIComponent(id)}/read`, {
-      method: 'PATCH',
-    }).catch(() => undefined);
+    try {
+      await apiRequest(`/notifications/feed/${encodeURIComponent(id)}/read`, {
+        method: 'PATCH',
+      });
+      notifyNotificationsChanged();
+      await fetchFeed();
+    } catch {
+      await fetchFeed();
+    }
   };
 
   const handleMarkAllRead = async () => {
     const ids = items.map((it) => it.id);
     setItems((prev) => prev.map((it) => ({ ...it, read: true })));
     setUnreadCount(0);
-    await apiRequest('/notifications/feed/mark-all-read', {
-      method: 'POST',
-      body: JSON.stringify({ ids }),
-    }).catch(() => undefined);
+    try {
+      await apiRequest('/notifications/feed/mark-all-read', {
+        method: 'POST',
+        body: JSON.stringify({ ids }),
+      });
+      notifyNotificationsChanged();
+      await fetchFeed();
+    } catch {
+      await fetchFeed();
+    }
   };
 
   const filterTabs: { id: CategoryFilter; label: string }[] = [
@@ -338,7 +362,7 @@ interface GlobalMoreActionsMenuProps {
 }
 
 export function GlobalMoreActionsMenu({ onOpenSearch }: GlobalMoreActionsMenuProps) {
-  const { locale, navigate, refreshProfile, notify, isPlatformAdmin } = useApp();
+  const { locale, navigate, refreshProfile, notify, canAccessRoute } = useApp();
   const [open, setOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
 
@@ -377,20 +401,28 @@ export function GlobalMoreActionsMenu({ onOpenSearch }: GlobalMoreActionsMenuPro
         notify(locale === 'fa' ? 'فضای کاری بروزرسانی شد.' : 'Workspace state refreshed.', 'info');
       },
     },
-    {
-      id: 'new_connection',
-      label: locale === 'fa' ? 'اتصالات داده' : 'Manage Connections',
-      hint: locale === 'fa' ? 'افزودن یا بررسی منبع و مقصد' : 'Configure or test source & destination links',
-      Icon: PlugZap,
-      onClick: () => navigate('connections'),
-    },
-    {
-      id: 'designer',
-      label: locale === 'fa' ? 'طراح پایپ‌لاین' : 'Open Pipeline Designer',
-      hint: locale === 'fa' ? 'ساخت یا ویرایش جریان‌های ETL' : 'Build or inspect visual ETL workflows',
-      Icon: Workflow,
-      onClick: () => navigate('pipelines'),
-    },
+    ...(canAccessRoute('connections')
+      ? [
+          {
+            id: 'new_connection',
+            label: locale === 'fa' ? 'اتصالات داده' : 'Manage Connections',
+            hint: locale === 'fa' ? 'افزودن یا بررسی منبع و مقصد' : 'Configure or test source & destination links',
+            Icon: PlugZap,
+            onClick: () => navigate('connections'),
+          },
+        ]
+      : []),
+    ...(canAccessRoute('designer')
+      ? [
+          {
+            id: 'designer',
+            label: locale === 'fa' ? 'طراح پایپ‌لاین' : 'Open Pipeline Designer',
+            hint: locale === 'fa' ? 'ساخت یا ویرایش جریان‌های ETL' : 'Build or inspect visual ETL workflows',
+            Icon: Workflow,
+            onClick: () => navigate('designer'),
+          },
+        ]
+      : []),
     {
       id: 'search',
       label: locale === 'fa' ? 'جستجوی سریع' : 'Quick Search',
@@ -398,7 +430,7 @@ export function GlobalMoreActionsMenu({ onOpenSearch }: GlobalMoreActionsMenuPro
       Icon: Search,
       onClick: onOpenSearch,
     },
-    ...(isPlatformAdmin
+    ...(canAccessRoute('settings')
       ? [
           {
             id: 'settings',

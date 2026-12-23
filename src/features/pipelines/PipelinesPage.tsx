@@ -1,29 +1,34 @@
 import { useEffect, useMemo, useState } from 'react';
-import { ArrowRight, CalendarClock, CalendarRange, GitBranch, Layers, Play, Plus, RefreshCw, Workflow } from 'lucide-react';
+import { ArrowRight, CalendarClock, CalendarRange, GitBranch, Layers, Pencil, Play, Workflow } from 'lucide-react';
 import { apiRequest } from '../../shared/api/client';
 import { DEMO_CONNECTIONS, DEMO_PIPELINES, DEMO_TENANTS, DEMO_VERSIONS } from '../../shared/api/demo-seed';
 import { EXTRACTION_STRATEGIES } from '../../server/domain/etl-logic';
+import { validateScheduleConfig, type ScheduleMode } from '../../server/domain/schedule-logic';
 import { useApp } from '../../shared/lib/app-context';
+import { downloadTableCsv } from '../../shared/lib/export-table';
 import { formatDateTime, formatNumber } from '../../shared/lib/format';
+import type { PipelineScheduleDTO } from '../../shared/types/enterprise';
 import type { PipelineTemplate } from '../../shared/lib/pipeline-phase3';
 import type {
   ConnectionDTO,
-  ExtractionStrategy,
-  LoadStrategy,
   PipelineDTO,
   PipelineVersionDTO,
-  TenantDTO,
 } from '../../shared/types/platform';
 import { useEntityTags } from '../../shared/lib/use-entity-tags';
 import { Button } from '../../shared/ui/Button';
 import { ConnectorIcon } from '../../shared/ui/ConnectorIcon';
 import {
   ActionIconButton,
+  AddActionButton,
+  EditSessionActions,
+  RefreshIconButton,
   SegmentedTabs,
   Table,
   TableBody,
   TableCell,
   TableContainer,
+  TableEntityGrid,
+  TableEntityGridCard,
   TableHead,
   TableHeaderCell,
   TableIdCell,
@@ -32,22 +37,45 @@ import {
   TableToolbar,
   type SortDirection,
 } from '../../shared/ui/DataTable';
-import { Dialog, Drawer } from '../../shared/ui/Dialog';
+import { Dialog } from '../../shared/ui/Dialog';
 import { EmptyState, Field, inputClass } from '../../shared/ui/FormPrimitives';
-import { SectionHero } from '../../shared/ui/SectionHero';
+import { IconBadge } from '../../shared/ui/IconBadge';
+import { SectionHero, visibleCountLabel } from '../../shared/ui/SectionHero';
 import { StatusLabel } from '../../shared/ui/StatusLabel';
-import { TagFilterBar, TagList, TagPicker } from '../../shared/ui/TagManager';
+import { TagFilterBar } from '../../shared/ui/TagManager';
 import { BackfillModal } from './BackfillModal';
+import { CreatePipelineDialog } from './CreatePipelineDialog';
 import { PipelineTemplatesDialog } from './PipelineTemplatesDialog';
 import { VersionDiffViewer } from './VersionDiffViewer';
 import { ScheduleModal } from '../designer/ScheduleModal';
 
 export function PipelinesPage() {
-  const { isLiveMode, locale, globalSearch, notify, navigate, t } = useApp();
+  const {
+    isLiveMode, locale, globalSearch, notify, navigate, openPipelineInDesigner, t,
+    can, canAccessRoute, activeTenantId, accessibleTenants,
+  } = useApp();
+  const canCreate = can('pipeline:create');
+  const canPublish = can('pipeline:publish');
+  const canTrigger = can('execution:trigger');
+  const canSchedule = can('schedule:write');
+  const canReadConnections = can('connection:read');
+  const canDesign = canAccessRoute('designer');
+  const tenants = isLiveMode
+    ? accessibleTenants.filter((tenant) => activeTenantId === 'all' || tenant.id === activeTenantId)
+    : DEMO_TENANTS;
   const [pipelines, setPipelines] = useState<PipelineDTO[]>([]);
-  const [tenants, setTenants] = useState<TenantDTO[]>([]);
   const [connections, setConnections] = useState<ConnectionDTO[]>([]);
   const [selected, setSelected] = useState<PipelineDTO | null>(null);
+  const [detailMode, setDetailMode] = useState<'view' | 'edit'>('view');
+  const [loadedSchedule, setLoadedSchedule] = useState<PipelineScheduleDTO | null>(null);
+  const [scheduleDraft, setScheduleDraft] = useState({
+    mode: 'manual' as ScheduleMode,
+    enabled: false,
+    cronExpression: '',
+    timezone: 'Asia/Tehran',
+    intervalMinutes: 60,
+    runAtTime: '02:00',
+  });
   const [versions, setVersions] = useState<PipelineVersionDTO[]>([]);
   const [createOpen, setCreateOpen] = useState(false);
   const [templatesOpen, setTemplatesOpen] = useState(false);
@@ -57,46 +85,29 @@ export function PipelinesPage() {
   const [restoring, setRestoring] = useState(false);
   const [statusFilter, setStatusFilter] = useState('all');
   const [localSearch, setLocalSearch] = useState('');
-  const [sortKey, setSortKey] = useState<'id' | 'name' | 'status' | 'version'>('id');
+  const [viewMode, setViewMode] = useState<'table' | 'grid'>('table');
+  const [sortKey, setSortKey] = useState<'id' | 'code' | 'name' | 'status' | 'version' | 'source' | 'strategy'>('id');
   const [sortDir, setSortDir] = useState<SortDirection>('desc');
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(10);
-  const [form, setForm] = useState({
-    tenantId: 1,
-    name: '',
-    description: '',
-    pipelineType: 'incremental',
-    tags: [] as string[],
-    sourceConnectionId: '',
-    sourceTable: '',
-    destinationConnectionId: '',
-    destinationTable: '',
-    extractionStrategy: 'watermark' as ExtractionStrategy,
-    watermarkColumn: 'ModifiedAt',
-    primaryKeyColumn: 'ID',
-    loadStrategy: 'upsert' as LoadStrategy,
-    batchSize: 50000,
-    parallelism: 2,
-    scheduleCron: '0 */2 * * *',
-  });
+  const [createSeed, setCreateSeed] = useState<{ name?: string; description?: string; pipelineType?: string }>({});
 
   const load = async () => {
     if (!isLiveMode) {
       setPipelines(DEMO_PIPELINES);
-      setTenants(DEMO_TENANTS);
-      setConnections(DEMO_CONNECTIONS);
+      setConnections(canReadConnections ? DEMO_CONNECTIONS : []);
       return;
     }
     try {
-      const [pRes, tRes, cRes] = await Promise.all([
-        apiRequest<{ pipelines: PipelineDTO[] }>('/pipelines'),
-        apiRequest<{ tenants: TenantDTO[] }>('/tenants'),
-        apiRequest<{ connections: ConnectionDTO[] }>('/connections'),
+      const tenantQuery = typeof activeTenantId === 'number' ? `?tenantId=${activeTenantId}` : '';
+      const [pRes, cRes] = await Promise.all([
+        apiRequest<{ pipelines: PipelineDTO[] }>(`/pipelines${tenantQuery}`),
+        canReadConnections
+          ? apiRequest<{ connections: ConnectionDTO[] }>(`/connections${tenantQuery}`).catch(() => null)
+          : null,
       ]);
       setPipelines(pRes.pipelines);
-      setTenants(tRes.tenants);
-      setConnections(cRes.connections);
-      if (tRes.tenants[0]) setForm((prev) => ({ ...prev, tenantId: tRes.tenants[0].id }));
+      setConnections(cRes?.connections ?? []);
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Failed to load pipelines.', 'error');
     }
@@ -104,11 +115,51 @@ export function PipelinesPage() {
 
   useEffect(() => {
     void load();
-  }, [isLiveMode]);
+  }, [isLiveMode, activeTenantId, canReadConnections]);
+
+  const loadScheduleDraft = async (pipeline: PipelineDTO) => {
+    if (!isLiveMode) {
+      setLoadedSchedule(null);
+      setScheduleDraft({
+        mode: pipeline.scheduleCron ? 'cron' : 'manual',
+        enabled: Boolean(pipeline.scheduleCron),
+        cronExpression: pipeline.scheduleCron ?? '',
+        timezone: 'Asia/Tehran',
+        intervalMinutes: 60,
+        runAtTime: '02:00',
+      });
+      return;
+    }
+    try {
+      const res = await apiRequest<{ schedule: PipelineScheduleDTO | null }>(`/pipelines/${pipeline.id}/schedule`);
+      const schedule = res.schedule;
+      setLoadedSchedule(schedule);
+      setScheduleDraft({
+        mode: schedule?.mode ?? 'manual',
+        enabled: schedule?.enabled ?? false,
+        cronExpression: schedule?.cronExpression ?? pipeline.scheduleCron ?? '',
+        timezone: schedule?.timezone ?? 'Asia/Tehran',
+        intervalMinutes: schedule?.intervalMinutes ?? 60,
+        runAtTime: schedule?.runAtTime ?? '02:00',
+      });
+    } catch {
+      setLoadedSchedule(null);
+      setScheduleDraft({
+        mode: pipeline.scheduleCron ? 'cron' : 'manual',
+        enabled: Boolean(pipeline.scheduleCron),
+        cronExpression: pipeline.scheduleCron ?? '',
+        timezone: 'Asia/Tehran',
+        intervalMinutes: 60,
+        runAtTime: '02:00',
+      });
+    }
+  };
 
   const openDetails = async (pipeline: PipelineDTO) => {
     setSelected(pipeline);
+    setDetailMode('view');
     setShowDiff(false);
+    if (canSchedule && can('schedule:read')) void loadScheduleDraft(pipeline);
     if (!isLiveMode) {
       setVersions(DEMO_VERSIONS.filter((v) => v.pipelineId === pipeline.id));
       return;
@@ -124,25 +175,14 @@ export function PipelinesPage() {
   };
 
   const applyTemplate = (tpl: PipelineTemplate) => {
-    setForm((prev) => ({
-      ...prev,
+    setCreateSeed({
       name: tpl.name,
       description: tpl.summary,
       pipelineType: tpl.pipelineType,
-      tags: tpl.tags,
-      sourceTable: tpl.sourceHint,
-      destinationTable: tpl.destinationHint,
-      extractionStrategy: tpl.extractionStrategy,
-      watermarkColumn: tpl.watermarkColumn,
-      primaryKeyColumn: tpl.primaryKeyColumn,
-      loadStrategy: tpl.loadStrategy,
-      batchSize: tpl.batchSize,
-      parallelism: tpl.parallelism,
-      scheduleCron: tpl.scheduleCron,
-    }));
+    });
     setTemplatesOpen(false);
     setCreateOpen(true);
-    notify(`Loaded template "${tpl.name}". Select tenant and connections; pipeline code is generated automatically.`, 'info');
+    notify(`Loaded template "${tpl.name}". Confirm the pipeline name and tenant to create it.`, 'info');
   };
 
   const handleRestoreVersion = async (versionNumber: number) => {
@@ -173,34 +213,6 @@ export function PipelinesPage() {
       notify(err instanceof Error ? err.message : 'Failed to restore version.', 'error');
     } finally {
       setRestoring(false);
-    }
-  };
-
-  const handleCreate = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!isLiveMode) {
-      notify('Sign in with Google to persist pipeline definitions in PostgreSQL.', 'warning');
-      return;
-    }
-    try {
-      const res = await apiRequest<{ pipeline: PipelineDTO }>('/pipelines', {
-        method: 'POST',
-        body: JSON.stringify({
-          ...form,
-          tenantId: Number(form.tenantId),
-          sourceConnectionId: form.sourceConnectionId ? Number(form.sourceConnectionId) : null,
-          destinationConnectionId: form.destinationConnectionId ? Number(form.destinationConnectionId) : null,
-          batchSize: Number(form.batchSize),
-          parallelism: Number(form.parallelism),
-          scheduleCron: form.scheduleCron || null,
-        }),
-      });
-      notify(`Pipeline "${res.pipeline.name}" (${res.pipeline.code}) saved as Draft v1.`, 'success');
-      setCreateOpen(false);
-      setForm({ ...form, name: '', sourceTable: '', destinationTable: '' });
-      await load();
-    } catch (err) {
-      notify(err instanceof Error ? err.message : 'Failed to create pipeline.', 'error');
     }
   };
 
@@ -239,17 +251,52 @@ export function PipelinesPage() {
     }
   };
 
+  const handleSavePipelineEdit = async () => {
+    if (!selected) return;
+    const payload = {
+      mode: scheduleDraft.mode,
+      enabled: scheduleDraft.enabled,
+      cronExpression: scheduleDraft.mode === 'cron' ? scheduleDraft.cronExpression || null : null,
+      intervalMinutes: scheduleDraft.mode === 'interval' ? scheduleDraft.intervalMinutes : null,
+      runAtTime: ['daily', 'weekly', 'monthly'].includes(scheduleDraft.mode) ? scheduleDraft.runAtTime : null,
+      timezone: scheduleDraft.timezone,
+      dayOfWeek: loadedSchedule?.dayOfWeek ?? null,
+      dayOfMonth: loadedSchedule?.dayOfMonth ?? null,
+      oneTimeAt: loadedSchedule?.oneTimeAt ?? null,
+      startDate: loadedSchedule?.startDate ?? null,
+      endDate: loadedSchedule?.endDate ?? null,
+      retryCount: loadedSchedule?.retryCount ?? 2,
+      retryDelaySeconds: loadedSchedule?.retryDelaySeconds ?? 60,
+      maxConcurrentRuns: loadedSchedule?.maxConcurrentRuns ?? 1,
+      timeoutSeconds: loadedSchedule?.timeoutSeconds ?? 3600,
+      catchup: loadedSchedule?.catchup ?? false,
+      backfillEnabled: loadedSchedule?.backfillEnabled ?? false,
+    };
+    const validation = validateScheduleConfig(payload);
+    if (!validation.valid) {
+      notify(validation.errors[0] ?? 'Invalid schedule configuration.', 'error');
+      return;
+    }
+    if (!isLiveMode) {
+      notify('Sign in to persist pipeline schedule changes.', 'warning');
+      return;
+    }
+    try {
+      await apiRequest(`/pipelines/${selected.id}/schedule`, {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      });
+      notify(`Updated schedule for ${selected.code}.`, 'success');
+      setSelected(null);
+      setDetailMode('view');
+      await load();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Failed to save pipeline changes.', 'error');
+    }
+  };
+
   const pipelineIds = useMemo(() => pipelines.map((p) => p.id), [pipelines]);
-  const {
-    availableTags,
-    selectedTagId,
-    setSelectedTagId,
-    getTagsFor,
-    matchesTagFilter,
-    createTag,
-    assignTag,
-    unassignTag,
-  } = useEntityTags('pipeline', pipelineIds);
+  const { availableTags, selectedTagId, setSelectedTagId, matchesTagFilter } = useEntityTags('pipeline', pipelineIds);
 
   const connectionById = useMemo(() => {
     const map = new Map<number, ConnectionDTO>();
@@ -257,7 +304,7 @@ export function PipelinesPage() {
     return map;
   }, [connections]);
 
-  const toggleSort = (key: 'id' | 'name' | 'status' | 'version') => {
+  const toggleSort = (key: typeof sortKey) => {
     if (sortKey !== key) {
       setSortKey(key);
       setSortDir('asc');
@@ -283,13 +330,25 @@ export function PipelinesPage() {
     .sort((a, b) => {
       const dir = sortDir === 'desc' ? -1 : 1;
       if (sortKey === 'id') return (a.id - b.id) * dir;
+      if (sortKey === 'code') return a.code.localeCompare(b.code) * dir;
       if (sortKey === 'version') return (a.currentVersion - b.currentVersion) * dir;
       if (sortKey === 'status') return a.status.localeCompare(b.status) * dir;
+      if (sortKey === 'source') return `${a.sourceTable}${a.destinationTable}`.localeCompare(`${b.sourceTable}${b.destinationTable}`) * dir;
+      if (sortKey === 'strategy') return `${a.extractionStrategy}${a.loadStrategy}`.localeCompare(`${b.extractionStrategy}${b.loadStrategy}`) * dir;
       return a.name.localeCompare(b.name) * dir;
     });
   const paged = filtered.slice((page - 1) * pageSize, page * pageSize);
 
-  const activeStrategyDoc = EXTRACTION_STRATEGIES[form.extractionStrategy];
+  const editingSchedule = canSchedule && detailMode === 'edit';
+  const editAction = (pipeline: PipelineDTO) => canSchedule && (
+    <ActionIconButton
+      tone="accent"
+      label={`Edit schedule for ${pipeline.name}`}
+      onClick={() => void openDetails(pipeline).then(() => setDetailMode('edit'))}
+    >
+      <Pencil className="w-4 h-4" strokeWidth={1.7} />
+    </ActionIconButton>
+  );
 
   return (
     <div className="space-y-5">
@@ -297,33 +356,51 @@ export function PipelinesPage() {
         eyebrow={locale === 'fa' ? 'یکپارچه‌سازی داده' : 'PIPELINES'}
         title={t.nav.pipelines}
         description="Metadata-driven extraction, transformation, loading, and immutable versioning."
-        countLabel={`${formatNumber(pipelines.length, locale)} pipelines`}
+        countLabel={visibleCountLabel([{ count: pipelines.length, singular: 'pipeline' }])}
         icon={GitBranch}
-        actions={
-          <>
-            <Button
-              size="sm"
-              className="bg-white/10 hover:bg-white/18 text-white border border-white/15"
-              onClick={() => navigate('designer')}
-            >
-              <Workflow className="w-3.5 h-3.5" />
-              Open Designer
-            </Button>
-            <Button
-              size="sm"
-              className="bg-white/10 hover:bg-white/18 text-white border border-white/15"
-              onClick={() => setTemplatesOpen(true)}
-            >
-              <Layers className="w-3.5 h-3.5" />
+      >
+        <div className="flex flex-wrap items-center gap-4">
+          {canDesign && <button
+            type="button"
+            onClick={() => navigate('designer')}
+            title={locale === 'fa' ? 'باز کردن طراح پایپ‌لاین' : 'Open Pipeline Designer'}
+            className="group inline-flex flex-col items-center gap-1.5 cursor-pointer"
+          >
+            <IconBadge
+              icon={Workflow}
+              tone="violet"
+              size="lg"
+              onDark
+              interactive
+              className="group-hover:ring-2 group-hover:ring-violet-300/70"
+            />
+            <span className="text-[11px] font-medium text-white/75 group-hover:text-white transition-colors">
+              {t.nav.designer}
+            </span>
+          </button>}
+          {canCreate && <button
+            type="button"
+            onClick={() => setTemplatesOpen(true)}
+            title={t.phase3.templates}
+            className="group inline-flex flex-col items-center gap-1.5 cursor-pointer"
+          >
+            <IconBadge
+              icon={Layers}
+              tone="cyan"
+              size="lg"
+              onDark
+              interactive
+              className="group-hover:ring-2 group-hover:ring-cyan-300/70"
+            />
+            <span className="text-[11px] font-medium text-white/75 group-hover:text-white transition-colors">
               {t.phase3.templates}
-            </Button>
-          </>
-        }
-      />
+            </span>
+          </button>}
+        </div>
+      </SectionHero>
 
       <TableContainer
         toolbar={
-          <div className="flex flex-col gap-3">
             <TableToolbar
               className="!border-0 !rounded-none !shadow-none !bg-transparent !p-0"
               searchValue={localSearch}
@@ -332,44 +409,41 @@ export function PipelinesPage() {
                 setPage(1);
               }}
               searchPlaceholder="Search pipelines by ID, name, code, or table..."
+              viewMode={viewMode === 'grid' ? 'grid' : 'list'}
+              onViewModeChange={(mode) => setViewMode(mode === 'grid' ? 'grid' : 'table')}
               filters={
-                <SegmentedTabs
-                  ariaLabel="Filter pipelines by status"
-                  value={statusFilter}
-                  onChange={(val) => {
-                    setStatusFilter(val);
-                    setPage(1);
-                  }}
-                  options={[
-                    { id: 'all', label: 'All', count: pipelines.length },
-                    { id: 'draft', label: 'Draft', count: pipelines.filter((p) => p.status === 'draft').length },
-                    { id: 'published', label: 'Published', count: pipelines.filter((p) => p.status === 'published').length },
-                    { id: 'scheduled', label: 'Scheduled', count: pipelines.filter((p) => p.status === 'scheduled').length },
-                  ]}
-                />
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <SegmentedTabs
+                    ariaLabel="Filter pipelines by status"
+                    value={statusFilter}
+                    onChange={(val) => {
+                      setStatusFilter(val);
+                      setPage(1);
+                    }}
+                    options={[
+                      { id: 'all', label: 'All', count: pipelines.length },
+                      { id: 'draft', label: 'Draft', count: pipelines.filter((p) => p.status === 'draft').length },
+                      { id: 'published', label: 'Published', count: pipelines.filter((p) => p.status === 'published').length },
+                      { id: 'scheduled', label: 'Scheduled', count: pipelines.filter((p) => p.status === 'scheduled').length },
+                    ]}
+                  />
+                  <TagFilterBar
+                    tags={availableTags}
+                    selectedTagId={selectedTagId}
+                    onSelect={(id) => {
+                      setSelectedTagId(id);
+                      setPage(1);
+                    }}
+                  />
+                </div>
               }
               actions={
                 <>
-                  <Button size="sm" variant="secondary" onClick={() => void load()}>
-                    <RefreshCw className="w-3.5 h-3.5" />
-                    Refresh
-                  </Button>
-                  <Button size="sm" variant="primary" onClick={() => setCreateOpen(true)}>
-                    <Plus className="w-3.5 h-3.5" />
-                    New Pipeline
-                  </Button>
+                  {canCreate && <AddActionButton icon={GitBranch} label="New Pipeline" onClick={() => setCreateOpen(true)} />}
+                  <RefreshIconButton label="Refresh pipelines" onClick={() => void load()} />
                 </>
               }
             />
-            <TagFilterBar
-              tags={availableTags}
-              selectedTagId={selectedTagId}
-              onSelect={(id) => {
-                setSelectedTagId(id);
-                setPage(1);
-              }}
-            />
-          </div>
         }
         footer={
           filtered.length > 0 ? (
@@ -382,6 +456,23 @@ export function PipelinesPage() {
                 setPageSize(n);
                 setPage(1);
               }}
+              onExport={() =>
+                downloadTableCsv(
+                  'pipelines',
+                  ['ID', 'Code', 'Name', 'Source', 'Destination', 'Strategy', 'Status', 'Version'],
+                  filtered.map((p) => [
+                    p.id,
+                    p.code,
+                    p.name,
+                    p.sourceTable,
+                    p.destinationTable,
+                    `${p.extractionStrategy} / ${p.loadStrategy}`,
+                    p.status,
+                    p.currentVersion,
+                  ]),
+                )
+              }
+              exportLabel="Export displayed pipelines"
             />
           ) : undefined
         }
@@ -391,12 +482,32 @@ export function PipelinesPage() {
             title="No pipelines found"
             description="Define a metadata-driven pipeline to configure source extraction, Parquet staging, and ClickHouse loading."
             icon={GitBranch}
-            action={
-              <Button variant="primary" onClick={() => setCreateOpen(true)}>
-                Create Pipeline
-              </Button>
+            action={canCreate &&
+              <AddActionButton icon={GitBranch} label="New Pipeline" onClick={() => setCreateOpen(true)} />
             }
           />
+        ) : viewMode === 'grid' ? (
+          <TableEntityGrid>
+            {paged.map((p) => (
+              <TableEntityGridCard
+                key={p.id}
+                selected={selected?.id === p.id}
+                onClick={() => void openDetails(p)}
+                title={p.name}
+                subtitle={`#${p.id} · ${p.code}`}
+                status={<StatusLabel status={p.status} />}
+                meta={
+                  <>
+                    <p className="font-mono text-ink-secondary truncate">{p.sourceTable} → {p.destinationTable}</p>
+                    <p className="text-ink-muted capitalize">
+                      {p.extractionStrategy.replace(/_/g, ' ')} · {p.loadStrategy.replace(/_/g, ' ')} · v{p.currentVersion}
+                    </p>
+                  </>
+                }
+                actions={editAction(p)}
+              />
+            ))}
+          </TableEntityGrid>
         ) : (
           <Table>
             <TableHead>
@@ -404,12 +515,18 @@ export function PipelinesPage() {
                 <TableHeaderCell sortDir={sortKey === 'id' ? sortDir : null} onSort={() => toggleSort('id')} className="w-[76px]">
                   ID
                 </TableHeaderCell>
+                <TableHeaderCell sortDir={sortKey === 'code' ? sortDir : null} onSort={() => toggleSort('code')}>
+                  Code
+                </TableHeaderCell>
                 <TableHeaderCell sortDir={sortKey === 'name' ? sortDir : null} onSort={() => toggleSort('name')}>
                   Pipeline
                 </TableHeaderCell>
-                <TableHeaderCell>Source → Destination</TableHeaderCell>
-                <TableHeaderCell>Strategy</TableHeaderCell>
-                <TableHeaderCell>Tags</TableHeaderCell>
+                <TableHeaderCell sortDir={sortKey === 'source' ? sortDir : null} onSort={() => toggleSort('source')}>
+                  Source → Destination
+                </TableHeaderCell>
+                <TableHeaderCell sortDir={sortKey === 'strategy' ? sortDir : null} onSort={() => toggleSort('strategy')}>
+                  Strategy
+                </TableHeaderCell>
                 <TableHeaderCell sortDir={sortKey === 'status' ? sortDir : null} onSort={() => toggleSort('status')}>
                   Status
                 </TableHeaderCell>
@@ -420,22 +537,29 @@ export function PipelinesPage() {
                 >
                   Version
                 </TableHeaderCell>
-                <TableHeaderCell align="end">Actions</TableHeaderCell>
+                {canSchedule && <TableHeaderCell align="end">Actions</TableHeaderCell>}
               </tr>
             </TableHead>
             <TableBody>
               {paged.map((p) => {
                 const srcConn = p.sourceConnectionId ? connectionById.get(p.sourceConnectionId) : undefined;
                 const dstConn = p.destinationConnectionId ? connectionById.get(p.destinationConnectionId) : undefined;
-                const rowTags = getTagsFor(p.id);
                 return (
                   <TableRow key={p.id} interactive selected={selected?.id === p.id} onClick={() => openDetails(p)}>
                     <TableIdCell id={p.id} />
+                    <TableCell mono className="whitespace-nowrap">
+                      {p.code}
+                    </TableCell>
                     <TableCell className="max-w-[240px]">
-                      <p className="font-medium text-ink truncate" title={p.name}>{p.name}</p>
-                      <p className="text-[11px] text-ink-muted font-mono mt-0.5 truncate">
-                        {p.code} · {p.tenantName ?? `Tenant #${p.tenantId}`}
-                      </p>
+                      <div className="flex items-center gap-2 min-w-0">
+                        <IconBadge icon={GitBranch} tone="violet" size="xs" title="Pipeline" />
+                        <div className="min-w-0">
+                          <p className="font-medium text-ink truncate" title={p.name}>{p.name}</p>
+                          <p className="text-[11px] text-ink-muted mt-0.5 truncate">
+                            {p.tenantName ?? `Tenant #${p.tenantId}`}
+                          </p>
+                        </div>
+                      </div>
                     </TableCell>
                     <TableCell mono className="text-ink-secondary max-w-[280px]">
                       <div className="flex items-center gap-1.5 min-w-0">
@@ -449,50 +573,19 @@ export function PipelinesPage() {
                     <TableCell className="text-xs capitalize whitespace-nowrap">
                       {p.extractionStrategy.replace(/_/g, ' ')} · {p.loadStrategy.replace(/_/g, ' ')}
                     </TableCell>
-                    <TableCell className="min-w-[140px]">
-                      <div className="flex items-center gap-1 flex-wrap" onClick={(e) => e.stopPropagation()}>
-                        <TagList
-                          tags={rowTags}
-                          maxVisible={2}
-                          emptyLabel=""
-                          onRemove={(tag) => void unassignTag(tag.id, 'pipeline', p.id)}
-                        />
-                        <TagPicker
-                          entityType="pipeline"
-                          entityId={p.id}
-                          availableTags={availableTags}
-                          assignedTags={rowTags}
-                          onAssign={assignTag}
-                          onUnassign={unassignTag}
-                          onCreateTag={createTag}
-                          align="start"
-                        />
-                      </div>
-                    </TableCell>
                     <TableCell className="whitespace-nowrap">
                       <StatusLabel status={p.status} />
                     </TableCell>
                     <TableCell align="end" mono className="text-ink-muted whitespace-nowrap">
                       v{p.currentVersion}
                     </TableCell>
-                    <TableCell align="end" className="whitespace-nowrap">
-                      <div className="inline-flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
-                        <ActionIconButton label="Open in visual designer" onClick={() => navigate('designer')}>
-                          <Workflow className="w-4 h-4" strokeWidth={1.7} />
-                        </ActionIconButton>
-                        <ActionIconButton label="Configure schedule" onClick={() => setScheduleTarget(p)}>
-                          <CalendarClock className="w-4 h-4" strokeWidth={1.7} />
-                        </ActionIconButton>
-                        <Button size="sm" variant="ghost" onClick={() => setBackfillTarget(p)}>
-                          <CalendarRange className="w-3.5 h-3.5" />
-                          {t.phase3.backfill}
-                        </Button>
-                        <Button size="sm" variant="secondary" onClick={() => handleExecute(p)}>
-                          <Play className="w-3.5 h-3.5" />
-                          Queue
-                        </Button>
-                      </div>
-                    </TableCell>
+                    {canSchedule && (
+                      <TableCell align="end" className="whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
+                          {editAction(p)}
+                        </div>
+                      </TableCell>
+                    )}
                   </TableRow>
                 );
               })}
@@ -501,29 +594,151 @@ export function PipelinesPage() {
         )}
       </TableContainer>
 
-      <Drawer
+      <Dialog
         open={Boolean(selected)}
         title={selected?.name ?? ''}
-        subtitle={selected ? `${selected.code} · v${selected.currentVersion}` : undefined}
-        onClose={() => setSelected(null)}
+        description={selected ? `Pipeline ID: #${selected.id} · Code: ${selected.code} · v${selected.currentVersion}` : ''}
+        onClose={() => {
+          setSelected(null);
+          setDetailMode('view');
+        }}
+        maxWidthClass="max-w-2xl"
+        footer={
+          selected ? (
+            editingSchedule ? (
+              <EditSessionActions
+                onCancel={() => {
+                  setSelected(null);
+                  setDetailMode('view');
+                }}
+                onApply={() => void handleSavePipelineEdit()}
+              />
+            ) : (
+              <Button
+                variant="secondary"
+                onClick={() => {
+                  setSelected(null);
+                  setDetailMode('view');
+                }}
+              >
+                Close
+              </Button>
+            )
+          ) : null
+        }
       >
         {selected && (
           <div className="space-y-6">
+            {!editingSchedule ? (
             <div className="flex flex-wrap items-center gap-2">
-              <Button variant="primary" size="sm" onClick={() => handleExecute(selected)}>
-                <Play className="w-3.5 h-3.5" />
-                {t.common.runNow}
-              </Button>
-              <Button variant="secondary" size="sm" onClick={() => setBackfillTarget(selected)}>
-                <CalendarRange className="w-3.5 h-3.5" />
-                {t.phase3.backfill}
-              </Button>
-              <Button variant="secondary" size="sm" onClick={() => handlePublish(selected)}>
-                <GitBranch className="w-3.5 h-3.5" />
-                {t.common.publish}
-              </Button>
+              {canTrigger && (
+                <>
+                  <Button variant="primary" size="sm" onClick={() => handleExecute(selected)}>
+                    <Play className="w-3.5 h-3.5" />
+                    {t.common.runNow}
+                  </Button>
+                  <Button variant="secondary" size="sm" onClick={() => setBackfillTarget(selected)}>
+                    <CalendarRange className="w-3.5 h-3.5" />
+                    {t.phase3.backfill}
+                  </Button>
+                </>
+              )}
+              {canPublish && (
+                <Button variant="secondary" size="sm" onClick={() => handlePublish(selected)}>
+                  <GitBranch className="w-3.5 h-3.5" />
+                  {t.common.publish}
+                </Button>
+              )}
+              {canDesign && (
+                <Button variant="secondary" size="sm" onClick={() => openPipelineInDesigner(selected.id)}>
+                  <Workflow className="w-3.5 h-3.5" />
+                  Designer
+                </Button>
+              )}
+              {canSchedule && (
+                <>
+                  <Button variant="secondary" size="sm" onClick={() => setScheduleTarget(selected)}>
+                    <CalendarClock className="w-3.5 h-3.5" />
+                    Schedule
+                  </Button>
+                  <Button variant="secondary" size="sm" onClick={() => setDetailMode('edit')}>
+                    Edit Schedule
+                  </Button>
+                </>
+              )}
             </div>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <Field label="Schedule Mode" htmlFor="pipe-sch-mode">
+                  <select
+                    id="pipe-sch-mode"
+                    className={inputClass}
+                    value={scheduleDraft.mode}
+                    onChange={(e) => setScheduleDraft({ ...scheduleDraft, mode: e.target.value as ScheduleMode })}
+                  >
+                    <option value="manual">Manual</option>
+                    <option value="interval">Interval</option>
+                    <option value="daily">Daily</option>
+                    <option value="weekly">Weekly</option>
+                    <option value="monthly">Monthly</option>
+                    <option value="cron">Cron</option>
+                    <option value="one_time">One-time</option>
+                  </select>
+                </Field>
+                <Field label="Timezone" htmlFor="pipe-sch-tz">
+                  <input
+                    id="pipe-sch-tz"
+                    className={inputClass}
+                    value={scheduleDraft.timezone}
+                    onChange={(e) => setScheduleDraft({ ...scheduleDraft, timezone: e.target.value })}
+                  />
+                </Field>
+                {scheduleDraft.mode === 'cron' && (
+                  <Field label="Cron Expression" htmlFor="pipe-sch-cron">
+                    <input
+                      id="pipe-sch-cron"
+                      className={`${inputClass} font-mono`}
+                      value={scheduleDraft.cronExpression}
+                      onChange={(e) => setScheduleDraft({ ...scheduleDraft, cronExpression: e.target.value })}
+                    />
+                  </Field>
+                )}
+                {scheduleDraft.mode === 'interval' && (
+                  <Field label="Interval (minutes)" htmlFor="pipe-sch-int">
+                    <input
+                      id="pipe-sch-int"
+                      type="number"
+                      min={1}
+                      className={inputClass}
+                      value={scheduleDraft.intervalMinutes}
+                      onChange={(e) => setScheduleDraft({ ...scheduleDraft, intervalMinutes: Number(e.target.value) })}
+                    />
+                  </Field>
+                )}
+                {['daily', 'weekly', 'monthly'].includes(scheduleDraft.mode) && (
+                  <Field label="Run Time" htmlFor="pipe-sch-time">
+                    <input
+                      id="pipe-sch-time"
+                      type="time"
+                      className={inputClass}
+                      value={scheduleDraft.runAtTime}
+                      onChange={(e) => setScheduleDraft({ ...scheduleDraft, runAtTime: e.target.value })}
+                    />
+                  </Field>
+                )}
+                <label className="flex items-center gap-2 text-xs text-ink-secondary sm:col-span-2">
+                  <input
+                    type="checkbox"
+                    checked={scheduleDraft.enabled}
+                    onChange={(e) => setScheduleDraft({ ...scheduleDraft, enabled: e.target.checked })}
+                  />
+                  Schedule enabled
+                </label>
+              </div>
+            )}
 
+            {!editingSchedule && (
+            <>
             <div className="space-y-2 text-[length:var(--gradian-fs-table-body)]">
               <h3 className="font-semibold text-ink">Execution Stages</h3>
               <div className="flex flex-wrap items-center gap-2 font-mono text-ink-secondary py-2 border-y border-line">
@@ -594,7 +809,7 @@ export function PipelinesPage() {
                   <VersionDiffViewer
                     versions={versions}
                     pipelineCode={selected.code}
-                    onRestoreVersion={handleRestoreVersion}
+                    onRestoreVersion={canPublish ? handleRestoreVersion : undefined}
                     restoring={restoring}
                     compact
                   />
@@ -621,183 +836,40 @@ export function PipelinesPage() {
                 )}
               </ul>
             </div>
+            </>
+            )}
           </div>
         )}
-      </Drawer>
-
-      <Dialog
-        open={createOpen}
-        title="Create Metadata-Driven Pipeline"
-        description="Define extraction strategy, watermark handling, and destination semantics."
-        onClose={() => setCreateOpen(false)}
-        maxWidthClass="max-w-2xl"
-      >
-        <form onSubmit={handleCreate} className="space-y-4">
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <Field label="Tenant" htmlFor="p-tenant">
-              <select
-                id="p-tenant"
-                className={inputClass}
-                value={form.tenantId}
-                onChange={(e) => setForm({ ...form, tenantId: Number(e.target.value) })}
-              >
-                {tenants.map((ten) => (
-                  <option key={ten.id} value={ten.id}>
-                    {ten.name}
-                  </option>
-                ))}
-              </select>
-            </Field>
-            <Field label="Pipeline Name" htmlFor="p-name">
-              <input
-                id="p-name"
-                required
-                className={inputClass}
-                value={form.name}
-                onChange={(e) => setForm({ ...form, name: e.target.value })}
-                placeholder="ERP Orders Incremental Sync"
-              />
-            </Field>
-            <Field label="Schedule (5-field Cron)" htmlFor="p-cron">
-              <input
-                id="p-cron"
-                className={inputClass}
-                value={form.scheduleCron}
-                onChange={(e) => setForm({ ...form, scheduleCron: e.target.value })}
-                placeholder="0 */2 * * *"
-              />
-            </Field>
-            <Field label="Source Connection" htmlFor="p-src-conn">
-              <select
-                id="p-src-conn"
-                className={inputClass}
-                value={form.sourceConnectionId}
-                onChange={(e) => setForm({ ...form, sourceConnectionId: e.target.value })}
-              >
-                <option value="">Select source...</option>
-                {connections.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.name} ({c.type})
-                  </option>
-                ))}
-              </select>
-            </Field>
-            <Field label="Source Table / View" htmlFor="p-src-tbl">
-              <input
-                id="p-src-tbl"
-                required
-                className={inputClass}
-                value={form.sourceTable}
-                onChange={(e) => setForm({ ...form, sourceTable: e.target.value })}
-                placeholder="ERP_PROD.dbo.SalesOrders"
-              />
-            </Field>
-            <Field label="Destination Connection" htmlFor="p-dst-conn">
-              <select
-                id="p-dst-conn"
-                className={inputClass}
-                value={form.destinationConnectionId}
-                onChange={(e) => setForm({ ...form, destinationConnectionId: e.target.value })}
-              >
-                <option value="">Select destination...</option>
-                {connections.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.name} ({c.type})
-                  </option>
-                ))}
-              </select>
-            </Field>
-            <Field label="Destination Table" htmlFor="p-dst-tbl">
-              <input
-                id="p-dst-tbl"
-                required
-                className={inputClass}
-                value={form.destinationTable}
-                onChange={(e) => setForm({ ...form, destinationTable: e.target.value })}
-                placeholder="analytics_dw.fact_sales_orders"
-              />
-            </Field>
-            <Field label="Extraction Strategy" htmlFor="p-ext">
-              <select
-                id="p-ext"
-                className={inputClass}
-                value={form.extractionStrategy}
-                onChange={(e) =>
-                  setForm({ ...form, extractionStrategy: e.target.value as ExtractionStrategy })
-                }
-              >
-                {Object.values(EXTRACTION_STRATEGIES).map((st) => (
-                  <option key={st.strategy} value={st.strategy}>
-                    {st.label}
-                  </option>
-                ))}
-              </select>
-            </Field>
-            <Field label="Load Strategy" htmlFor="p-load">
-              <select
-                id="p-load"
-                className={inputClass}
-                value={form.loadStrategy}
-                onChange={(e) => setForm({ ...form, loadStrategy: e.target.value as LoadStrategy })}
-              >
-                <option value="append">Append</option>
-                <option value="upsert">Upsert</option>
-                <option value="merge">Merge</option>
-                <option value="partition_replace">Partition Replace</option>
-                <option value="time_window_replace">Time-Window Replace</option>
-                <option value="truncate_reload">Truncate & Reload</option>
-                <option value="scd1">SCD Type 1</option>
-                <option value="scd2">SCD Type 2</option>
-              </select>
-            </Field>
-            <Field label="Watermark Column" htmlFor="p-wm">
-              <input
-                id="p-wm"
-                className={inputClass}
-                value={form.watermarkColumn}
-                onChange={(e) => setForm({ ...form, watermarkColumn: e.target.value })}
-              />
-            </Field>
-            <Field label="Primary Key Column" htmlFor="p-pk">
-              <input
-                id="p-pk"
-                className={inputClass}
-                value={form.primaryKeyColumn}
-                onChange={(e) => setForm({ ...form, primaryKeyColumn: e.target.value })}
-              />
-            </Field>
-          </div>
-          {activeStrategyDoc && (
-            <p className="text-[length:var(--gradian-fs-table-body)] text-ink-muted bg-surface-subtle border border-line rounded-[var(--gradian-radius-sm)] p-3">
-              {activeStrategyDoc.recoveryBehavior} Limitation: {activeStrategyDoc.limitation}
-            </p>
-          )}
-          <div className="flex justify-end gap-2 pt-2">
-            <Button variant="secondary" onClick={() => setCreateOpen(false)}>
-              {t.common.cancel}
-            </Button>
-            <Button variant="primary" type="submit">
-              Save Pipeline
-            </Button>
-          </div>
-        </form>
       </Dialog>
 
+      <CreatePipelineDialog
+        open={canCreate && createOpen}
+        initial={createSeed}
+        onClose={() => {
+          setCreateOpen(false);
+          setCreateSeed({});
+        }}
+        onCreated={async (pipeline) => {
+          await load();
+          if (canDesign) openPipelineInDesigner(pipeline.id);
+        }}
+      />
+
       <PipelineTemplatesDialog
-        open={templatesOpen}
+        open={canCreate && templatesOpen}
         onClose={() => setTemplatesOpen(false)}
         onSelectTemplate={applyTemplate}
       />
 
       <BackfillModal
-        open={Boolean(backfillTarget)}
+        open={canTrigger && Boolean(backfillTarget)}
         pipeline={backfillTarget}
         onClose={() => setBackfillTarget(null)}
         onQueued={() => void load()}
       />
 
       <ScheduleModal
-        open={Boolean(scheduleTarget)}
+        open={canSchedule && Boolean(scheduleTarget)}
         pipelineId={scheduleTarget?.id ?? null}
         pipelineName={scheduleTarget?.name ?? ''}
         onClose={() => setScheduleTarget(null)}

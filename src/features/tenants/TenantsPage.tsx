@@ -1,18 +1,25 @@
 import { useEffect, useState } from 'react';
-import { Building2, Eye, Pencil, Plus, Trash2 } from 'lucide-react';
+import { Building2, Database, GitBranch, Pencil, Trash2, Users } from 'lucide-react';
 import { apiRequest } from '../../shared/api/client';
 import { useApp } from '../../shared/lib/app-context';
+import { downloadTableCsv } from '../../shared/lib/export-table';
 import { formatDateTime, formatNumber } from '../../shared/lib/format';
 import { useEntityTags } from '../../shared/lib/use-entity-tags';
 import type { TenantDTO } from '../../shared/types/platform';
 import { Button } from '../../shared/ui/Button';
+import { CountBadge } from '../../shared/ui/CountBadge';
 import {
   ActionIconButton,
+  AddActionButton,
+  EditSessionActions,
+  RefreshIconButton,
   SegmentedTabs,
   Table,
   TableBody,
   TableCell,
   TableContainer,
+  TableEntityGrid,
+  TableEntityGridCard,
   TableHead,
   TableHeaderCell,
   TableIdCell,
@@ -23,35 +30,74 @@ import {
 } from '../../shared/ui/DataTable';
 import { Dialog } from '../../shared/ui/Dialog';
 import { EmptyState, Field, inputClass } from '../../shared/ui/FormPrimitives';
-import { SectionHero } from '../../shared/ui/SectionHero';
+import { IconBadge } from '../../shared/ui/IconBadge';
+import { SectionHero, visibleCountLabel } from '../../shared/ui/SectionHero';
 import { StatusLabel } from '../../shared/ui/StatusLabel';
-import { TagFilterBar, TagList, TagPicker } from '../../shared/ui/TagManager';
+import { TagFilterBar } from '../../shared/ui/TagManager';
 
 interface TenantFormState {
+  code: string;
   name: string;
   description: string;
-  status: 'active' | 'inactive';
+  industry: string;
+  status: 'active' | 'inactive' | 'suspended';
+  environment: string;
+  storageQuotaGb: number;
+  maxConcurrentPipelines: number;
+  retentionDays: number;
 }
 
 const emptyForm: TenantFormState = {
+  code: '',
   name: '',
   description: '',
+  industry: '',
   status: 'active',
+  environment: 'production',
+  storageQuotaGb: 0,
+  maxConcurrentPipelines: 0,
+  retentionDays: 0,
 };
+
+type TenantSortKey =
+  | 'id'
+  | 'code'
+  | 'name'
+  | 'status'
+  | 'users'
+  | 'connections'
+  | 'pipelines'
+  | 'created';
+
+function tenantToForm(tenant: TenantDTO): TenantFormState {
+  return {
+    code: tenant.code,
+    name: tenant.name,
+    description: tenant.description ?? '',
+    industry: tenant.industry ?? '',
+    status: tenant.status === 'inactive' || tenant.status === 'suspended' ? tenant.status : 'active',
+    environment: tenant.environment || 'production',
+    storageQuotaGb: tenant.storageQuotaGb ?? 0,
+    maxConcurrentPipelines: tenant.maxConcurrentPipelines ?? 0,
+    retentionDays: tenant.retentionDays ?? 0,
+  };
+}
 
 export function TenantsPage() {
   const { locale, globalSearch, notify, refreshProfile, t } = useApp();
   const [tenants, setTenants] = useState<TenantDTO[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'inactive'>('all');
+  const [viewMode, setViewMode] = useState<'table' | 'grid'>('table');
   const [localSearch, setLocalSearch] = useState('');
-  const [sortKey, setSortKey] = useState<'name' | 'status' | 'pipelines'>('name');
+  const [sortKey, setSortKey] = useState<TenantSortKey>('id');
   const [sortDir, setSortDir] = useState<SortDirection>('asc');
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(10);
   const [formOpen, setFormOpen] = useState(false);
-  const [editTarget, setEditTarget] = useState<TenantDTO | null>(null);
-  const [viewTarget, setViewTarget] = useState<TenantDTO | null>(null);
+  const [detailTarget, setDetailTarget] = useState<TenantDTO | null>(null);
+  const [detailMode, setDetailMode] = useState<'view' | 'edit'>('view');
+  const [editError, setEditError] = useState('');
   const [deleteTarget, setDeleteTarget] = useState<TenantDTO | null>(null);
   const [deleteMode, setDeleteMode] = useState<'deactivate' | 'permanent'>('deactivate');
   const [confirmCode, setConfirmCode] = useState('');
@@ -74,7 +120,7 @@ export function TenantsPage() {
     void load();
   }, []);
 
-  const toggleSort = (key: 'name' | 'status' | 'pipelines') => {
+  const toggleSort = (key: TenantSortKey) => {
     if (sortKey !== key) {
       setSortKey(key);
       setSortDir('asc');
@@ -103,74 +149,106 @@ export function TenantsPage() {
     })
     .sort((a, b) => {
       const dir = sortDir === 'desc' ? -1 : 1;
-      if (sortKey === 'pipelines') return ((a.pipelineCount ?? 0) - (b.pipelineCount ?? 0)) * dir;
+      if (sortKey === 'id') return (a.id - b.id) * dir;
+      if (sortKey === 'code') return a.code.localeCompare(b.code) * dir;
       if (sortKey === 'status') return a.status.localeCompare(b.status) * dir;
+      if (sortKey === 'users') return ((a.userCount ?? 0) - (b.userCount ?? 0)) * dir;
+      if (sortKey === 'connections') return ((a.connectionCount ?? 0) - (b.connectionCount ?? 0)) * dir;
+      if (sortKey === 'pipelines') return ((a.pipelineCount ?? 0) - (b.pipelineCount ?? 0)) * dir;
+      if (sortKey === 'created') return a.createdAt.localeCompare(b.createdAt) * dir;
       return a.name.localeCompare(b.name) * dir;
     });
 
   const paged = filtered.slice((page - 1) * pageSize, page * pageSize);
+  const editing = detailMode === 'edit' && Boolean(detailTarget);
 
   const openCreate = () => {
-    setEditTarget(null);
+    setDetailTarget(null);
+    setEditError('');
     setForm(emptyForm);
     setFormOpen(true);
   };
 
-  const openEdit = (tenant: TenantDTO) => {
-    setEditTarget(tenant);
-    setForm({
-      name: tenant.name,
-      description: tenant.description ?? '',
-      status: tenant.status === 'inactive' ? 'inactive' : 'active',
-    });
-    setFormOpen(true);
+  const openView = (tenant: TenantDTO) => {
+    setFormOpen(false);
+    setDetailTarget(tenant);
+    setDetailMode('view');
+    setEditError('');
   };
 
-  const handleSave = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const openEdit = (tenant: TenantDTO) => {
+    setFormOpen(false);
+    setDetailTarget(tenant);
+    setDetailMode('edit');
+    setEditError('');
+    setForm(tenantToForm(tenant));
+  };
+
+  const closeDetail = () => {
+    setDetailTarget(null);
+    setDetailMode('view');
+    setEditError('');
+    setForm(emptyForm);
+  };
+
+  const validateTenantForm = () => {
+    const name = form.name.trim();
+    if (name.length < 2) return 'Tenant name must be at least 2 characters.';
+    if (name.length > 120) return 'Tenant name must be 120 characters or fewer.';
+    if (form.description.trim().length > 500) return 'Description must be 500 characters or fewer.';
+    if (detailMode === 'edit' && form.code.trim().length < 2) return 'Tenant code must be at least 2 characters.';
+    return '';
+  };
+
+  const handleSave = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    const validationError = validateTenantForm();
+    if (validationError) {
+      if (detailTarget && detailMode === 'edit') setEditError(validationError);
+      notify(validationError, 'warning');
+      return;
+    }
     setSubmitting(true);
+    setEditError('');
     try {
-      const payload = {
-        name: form.name.trim(),
-        description: form.description.trim(),
-        status: form.status,
-      };
-      if (editTarget) {
-        const res = await apiRequest<{ tenant: TenantDTO }>(`/tenants/${editTarget.id}`, {
+      if (detailTarget && detailMode === 'edit') {
+        const res = await apiRequest<{ tenant: TenantDTO }>(`/tenants/${detailTarget.id}`, {
           method: 'PATCH',
-          body: JSON.stringify(payload),
+          body: JSON.stringify({
+            code: form.code.trim(),
+            name: form.name.trim(),
+            description: form.description.trim(),
+            ...(form.industry.trim().length >= 2 ? { industry: form.industry.trim() } : {}),
+            status: form.status,
+            environment: form.environment,
+            storageQuotaGb: Number(form.storageQuotaGb),
+            maxConcurrentPipelines: Number(form.maxConcurrentPipelines),
+            retentionDays: Number(form.retentionDays),
+          }),
         });
         notify(`Tenant "${res.tenant.name}" updated.`, 'success');
+        closeDetail();
       } else {
         const res = await apiRequest<{ tenant: TenantDTO }>('/tenants', {
           method: 'POST',
-          body: JSON.stringify(payload),
+          body: JSON.stringify({
+            name: form.name.trim(),
+            description: form.description.trim(),
+            status: form.status === 'suspended' ? 'inactive' : form.status,
+          }),
         });
         notify(`Tenant "${res.tenant.name}" (${res.tenant.code}) created.`, 'success');
+        setFormOpen(false);
+        setForm(emptyForm);
       }
-      setFormOpen(false);
-      setEditTarget(null);
       await load();
       await refreshProfile();
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Failed to save tenant.', 'error');
+      const message = err instanceof Error ? err.message : 'Failed to save tenant.';
+      if (detailTarget && detailMode === 'edit') setEditError(message);
+      notify(message, 'error');
     } finally {
       setSubmitting(false);
-    }
-  };
-
-  const handleToggleStatus = async (tenant: TenantDTO) => {
-    const nextStatus = tenant.status === 'active' ? 'inactive' : 'active';
-    try {
-      await apiRequest(`/tenants/${tenant.id}/status`, {
-        method: 'PATCH',
-        body: JSON.stringify({ status: nextStatus }),
-      });
-      notify(`Tenant ${tenant.code} set to ${nextStatus}.`, 'success');
-      await load();
-      await refreshProfile();
-    } catch (err) {
-      notify(err instanceof Error ? err.message : 'Failed to update status.', 'error');
     }
   };
 
@@ -204,13 +282,30 @@ export function TenantsPage() {
     }
   };
 
+  const exportTenants = () => {
+    downloadTableCsv(
+      'tenants',
+      ['ID', 'Code', 'Name', 'Status', 'Users', 'Connections', 'Pipelines', 'Created'],
+      filtered.map((item) => [
+        item.id,
+        item.code,
+        item.name,
+        item.status,
+        item.userCount ?? 0,
+        item.connectionCount ?? 0,
+        item.pipelineCount ?? 0,
+        item.createdAt,
+      ]),
+    );
+  };
+
   return (
     <div className="space-y-5">
       <SectionHero
         eyebrow={locale === 'fa' ? 'مدیریت مستاجران' : 'ORGANIZATIONS'}
         title={t.nav.tenants}
         description="Isolated organizations, storage quotas, concurrency limits, and retention policies."
-        countLabel={`${formatNumber(tenants.length, locale)} tenants`}
+        countLabel={visibleCountLabel([{ count: tenants.length, singular: 'tenant' }])}
         icon={Building2}
       />
 
@@ -221,6 +316,8 @@ export function TenantsPage() {
           setPage(1);
         }}
         searchPlaceholder="Search tenants by ID, name, or code..."
+        viewMode={viewMode === 'grid' ? 'grid' : 'list'}
+        onViewModeChange={(mode) => setViewMode(mode === 'grid' ? 'grid' : 'table')}
         filters={
           <div className="flex flex-wrap items-center gap-2.5">
             <SegmentedTabs
@@ -247,133 +344,16 @@ export function TenantsPage() {
           </div>
         }
         actions={
-          <Button variant="primary" size="sm" onClick={openCreate}>
-            <Plus className="w-3.5 h-3.5" strokeWidth={1.9} />
-            Create Tenant
-          </Button>
+          <>
+            <AddActionButton icon={Building2} label="Create Tenant" onClick={openCreate} />
+            <RefreshIconButton label="Refresh tenants" onClick={() => void load()} spinning={loading} disabled={loading} />
+          </>
         }
       />
 
-      <TableContainer>
-        {loading ? (
-          <div className="px-6 py-12 text-center text-sm text-ink-muted">{t.common.loading}</div>
-        ) : filtered.length === 0 ? (
-          <EmptyState
-            title="No tenants configured"
-            description="Create your first organization tenant to isolate connections, metadata, and ETL pipelines."
-            icon={Building2}
-            action={
-              <Button variant="primary" onClick={openCreate}>
-                Create Tenant
-              </Button>
-            }
-          />
-        ) : (
-          <>
-            <Table>
-              <TableHead>
-                <tr>
-                  <TableHeaderCell className="w-[76px]">ID</TableHeaderCell>
-                  <TableHeaderCell sortDir={sortKey === 'name' ? sortDir : null} onSort={() => toggleSort('name')}>
-                    Tenant Name
-                  </TableHeaderCell>
-                  <TableHeaderCell>Code</TableHeaderCell>
-                  <TableHeaderCell>Tags</TableHeaderCell>
-                  <TableHeaderCell sortDir={sortKey === 'status' ? sortDir : null} onSort={() => toggleSort('status')}>
-                    Status
-                  </TableHeaderCell>
-                  <TableHeaderCell align="end">Users</TableHeaderCell>
-                  <TableHeaderCell align="end">Connections</TableHeaderCell>
-                  <TableHeaderCell
-                    align="end"
-                    sortDir={sortKey === 'pipelines' ? sortDir : null}
-                    onSort={() => toggleSort('pipelines')}
-                  >
-                    Pipelines
-                  </TableHeaderCell>
-                  <TableHeaderCell align="end">Created</TableHeaderCell>
-                  <TableHeaderCell align="end">Actions</TableHeaderCell>
-                </tr>
-              </TableHead>
-              <TableBody>
-                {paged.map((item) => {
-                  const rowTags = tagState.getTagsFor(item.id);
-                  return (
-                  <TableRow key={item.id}>
-                    <TableIdCell id={item.id} />
-                    <TableCell>
-                      <p className="font-medium text-ink truncate max-w-[220px]" title={item.name}>{item.name}</p>
-                      {item.description ? (
-                        <p className="text-xs text-ink-muted truncate max-w-xs" title={item.description}>{item.description}</p>
-                      ) : null}
-                    </TableCell>
-                    <TableCell mono className="whitespace-nowrap">
-                      {item.code}
-                    </TableCell>
-                    <TableCell>
-                      <div className="flex items-center gap-1 min-w-0">
-                        <TagList
-                          tags={rowTags}
-                          maxVisible={2}
-                          emptyLabel=""
-                          onRemove={(tg) => void tagState.unassignTag(tg.id, 'tenant', item.id)}
-                        />
-                        <TagPicker
-                          entityType="tenant"
-                          entityId={item.id}
-                          availableTags={tagState.availableTags}
-                          assignedTags={rowTags}
-                          onAssign={tagState.assignTag}
-                          onUnassign={tagState.unassignTag}
-                          onCreateTag={tagState.createTag}
-                          align="start"
-                        />
-                      </div>
-                    </TableCell>
-                    <TableCell>
-                      <StatusLabel status={item.status} />
-                    </TableCell>
-                    <TableCell align="end" mono>
-                      {formatNumber(item.userCount ?? 0, locale)}
-                    </TableCell>
-                    <TableCell align="end" mono>
-                      {formatNumber(item.connectionCount ?? 0, locale)}
-                    </TableCell>
-                    <TableCell align="end" mono>
-                      {formatNumber(item.pipelineCount ?? 0, locale)}
-                    </TableCell>
-                    <TableCell align="end" className="text-xs tabular-nums text-ink-muted whitespace-nowrap">
-                      {formatDateTime(item.createdAt, locale)}
-                    </TableCell>
-                    <TableCell align="end">
-                      <div className="inline-flex items-center gap-1">
-                        <ActionIconButton label={`View ${item.name}`} onClick={() => setViewTarget(item)}>
-                          <Eye className="w-4 h-4" strokeWidth={1.7} />
-                        </ActionIconButton>
-                        <ActionIconButton tone="accent" label={`Edit ${item.name}`} onClick={() => openEdit(item)}>
-                          <Pencil className="w-4 h-4" strokeWidth={1.7} />
-                        </ActionIconButton>
-                        <Button size="sm" variant="ghost" onClick={() => void handleToggleStatus(item)}>
-                          {item.status === 'active' ? 'Deactivate' : 'Activate'}
-                        </Button>
-                        <ActionIconButton
-                          tone="danger"
-                          label={`Delete ${item.name}`}
-                          onClick={() => {
-                            setDeleteTarget(item);
-                            setDeleteMode('deactivate');
-                            setConfirmCode('');
-                          }}
-                        >
-                          <Trash2 className="w-4 h-4" strokeWidth={1.7} />
-                        </ActionIconButton>
-                      </div>
-                    </TableCell>
-                  </TableRow>
-                  );
-                })}
-              </TableBody>
-            </Table>
+      <TableContainer
+        footer={
+          !loading && filtered.length > 0 ? (
             <TablePagination
               page={page}
               pageSize={pageSize}
@@ -383,23 +363,180 @@ export function TenantsPage() {
                 setPageSize(n);
                 setPage(1);
               }}
+              onExport={exportTenants}
+              exportLabel="Export displayed tenants"
             />
-          </>
+          ) : undefined
+        }
+      >
+        {loading ? (
+          <div className="px-6 py-12 text-center text-sm text-ink-muted">{t.common.loading}</div>
+        ) : filtered.length === 0 ? (
+          <EmptyState
+            title="No tenants configured"
+            description="Create your first organization tenant to isolate connections, metadata, and ETL pipelines."
+            icon={Building2}
+            action={<AddActionButton icon={Building2} label="Create Tenant" onClick={openCreate} />}
+          />
+        ) : viewMode === 'grid' ? (
+          <TableEntityGrid>
+            {paged.map((item) => (
+              <TableEntityGridCard
+                key={item.id}
+                selected={detailTarget?.id === item.id}
+                onClick={() => openView(item)}
+                title={item.name}
+                subtitle={`#${item.id} · ${item.code}`}
+                status={<StatusLabel status={item.status} />}
+                meta={
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <CountBadge icon={Users} count={item.userCount ?? 0} tone="blue" label="Users" />
+                    <CountBadge icon={Database} count={item.connectionCount ?? 0} tone="cyan" label="Connections" />
+                    <CountBadge icon={GitBranch} count={item.pipelineCount ?? 0} tone="violet" label="Pipelines" />
+                  </div>
+                }
+                actions={
+                  <>
+                    <ActionIconButton tone="accent" label={`Edit ${item.name}`} onClick={() => openEdit(item)}>
+                      <Pencil className="w-4 h-4" strokeWidth={1.7} />
+                    </ActionIconButton>
+                    <ActionIconButton
+                      tone="danger"
+                      label={`Remove ${item.name}`}
+                      onClick={() => {
+                        setDeleteTarget(item);
+                        setDeleteMode('deactivate');
+                        setConfirmCode('');
+                      }}
+                    >
+                      <Trash2 className="w-4 h-4" strokeWidth={1.7} />
+                    </ActionIconButton>
+                  </>
+                }
+              />
+            ))}
+          </TableEntityGrid>
+        ) : (
+          <Table>
+            <TableHead>
+              <tr>
+                <TableHeaderCell
+                  className="w-[76px]"
+                  sortDir={sortKey === 'id' ? sortDir : null}
+                  onSort={() => toggleSort('id')}
+                >
+                  ID
+                </TableHeaderCell>
+                <TableHeaderCell sortDir={sortKey === 'code' ? sortDir : null} onSort={() => toggleSort('code')}>
+                  Code
+                </TableHeaderCell>
+                <TableHeaderCell sortDir={sortKey === 'name' ? sortDir : null} onSort={() => toggleSort('name')}>
+                  Tenant Name
+                </TableHeaderCell>
+                <TableHeaderCell sortDir={sortKey === 'status' ? sortDir : null} onSort={() => toggleSort('status')}>
+                  Status
+                </TableHeaderCell>
+                <TableHeaderCell
+                  sortDir={sortKey === 'users' ? sortDir : null}
+                  onSort={() => toggleSort('users')}
+                >
+                  Users
+                </TableHeaderCell>
+                <TableHeaderCell
+                  sortDir={sortKey === 'connections' ? sortDir : null}
+                  onSort={() => toggleSort('connections')}
+                >
+                  Connections
+                </TableHeaderCell>
+                <TableHeaderCell
+                  sortDir={sortKey === 'pipelines' ? sortDir : null}
+                  onSort={() => toggleSort('pipelines')}
+                >
+                  Pipelines
+                </TableHeaderCell>
+                <TableHeaderCell
+                  align="end"
+                  sortDir={sortKey === 'created' ? sortDir : null}
+                  onSort={() => toggleSort('created')}
+                >
+                  Created
+                </TableHeaderCell>
+                <TableHeaderCell align="end">Actions</TableHeaderCell>
+              </tr>
+            </TableHead>
+            <TableBody>
+              {paged.map((item) => (
+                <TableRow
+                  key={item.id}
+                  interactive
+                  selected={detailTarget?.id === item.id}
+                  onClick={() => openView(item)}
+                >
+                  <TableIdCell id={item.id} />
+                  <TableCell mono className="whitespace-nowrap">
+                    {item.code}
+                  </TableCell>
+                  <TableCell>
+                    <div className="flex items-center gap-2 min-w-0">
+                      <IconBadge icon={Building2} tone="violet" size="xs" title="Tenant" />
+                      <div className="min-w-0">
+                        <p className="font-medium text-ink truncate max-w-[220px]" title={item.name}>
+                          {item.name}
+                        </p>
+                        {item.description ? (
+                          <p className="text-xs text-ink-muted truncate max-w-xs" title={item.description}>
+                            {item.description}
+                          </p>
+                        ) : null}
+                      </div>
+                    </div>
+                  </TableCell>
+                  <TableCell>
+                    <StatusLabel status={item.status} />
+                  </TableCell>
+                  <TableCell>
+                    <CountBadge icon={Users} count={item.userCount ?? 0} tone="blue" label="Users" />
+                  </TableCell>
+                  <TableCell>
+                    <CountBadge icon={Database} count={item.connectionCount ?? 0} tone="cyan" label="Connections" />
+                  </TableCell>
+                  <TableCell>
+                    <CountBadge icon={GitBranch} count={item.pipelineCount ?? 0} tone="violet" label="Pipelines" />
+                  </TableCell>
+                  <TableCell align="end" className="text-xs tabular-nums text-ink-muted whitespace-nowrap">
+                    {formatDateTime(item.createdAt, locale)}
+                  </TableCell>
+                  <TableCell align="end">
+                    <div className="inline-flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
+                      <ActionIconButton tone="accent" label={`Edit ${item.name}`} onClick={() => openEdit(item)}>
+                        <Pencil className="w-4 h-4" strokeWidth={1.7} />
+                      </ActionIconButton>
+                      <ActionIconButton
+                        tone="danger"
+                        label={`Remove ${item.name}`}
+                        onClick={() => {
+                          setDeleteTarget(item);
+                          setDeleteMode('deactivate');
+                          setConfirmCode('');
+                        }}
+                      >
+                        <Trash2 className="w-4 h-4" strokeWidth={1.7} />
+                      </ActionIconButton>
+                    </div>
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
         )}
       </TableContainer>
 
-      {/* Create / Edit Modal */}
       <Dialog
         open={formOpen}
-        title={editTarget ? `Edit Tenant — ${editTarget.name}` : 'Create Tenant'}
-        description={
-          editTarget
-            ? 'Update the tenant name, description, or operational status.'
-            : 'Provide essential tenant details. Identifiers, timezone, and infrastructure defaults are configured automatically.'
-        }
+        title="Create Tenant"
+        description="Provide essential tenant details. Identifiers, timezone, and infrastructure defaults are configured automatically."
         onClose={() => {
           setFormOpen(false);
-          setEditTarget(null);
         }}
         maxWidthClass="max-w-lg"
       >
@@ -431,7 +568,7 @@ export function TenantsPage() {
             <select
               id="tenant-status"
               className={inputClass}
-              value={form.status}
+              value={form.status === 'suspended' ? 'inactive' : form.status}
               onChange={(e) => setForm({ ...form, status: e.target.value as 'active' | 'inactive' })}
             >
               <option value="active">Active</option>
@@ -446,99 +583,219 @@ export function TenantsPage() {
               variant="secondary"
               onClick={() => {
                 setFormOpen(false);
-                setEditTarget(null);
               }}
             >
               {t.common.cancel}
             </Button>
             <Button variant="primary" type="submit" disabled={submitting}>
-              {submitting ? 'Saving...' : editTarget ? 'Save Changes' : 'Create Tenant'}
+              {submitting ? 'Saving...' : 'Create Tenant'}
             </Button>
           </div>
         </form>
       </Dialog>
 
-      {/* View Details Modal */}
       <Dialog
-        open={Boolean(viewTarget)}
-        title={viewTarget ? viewTarget.name : ''}
-        description={viewTarget ? `Tenant ID: #${viewTarget.id} · Code: ${viewTarget.code}` : ''}
-        onClose={() => setViewTarget(null)}
+        open={Boolean(detailTarget)}
+        title={detailTarget ? detailTarget.name : ''}
+        description={detailTarget ? `Tenant ID: #${detailTarget.id} · Code: ${detailTarget.code}` : ''}
+        onClose={closeDetail}
         maxWidthClass="max-w-lg"
+        footer={
+          detailTarget ? (
+            editing ? (
+              <EditSessionActions saving={submitting} onCancel={closeDetail} form="tenant-detail-form" />
+            ) : (
+              <div className="flex justify-end gap-2">
+                <Button variant="secondary" onClick={closeDetail}>
+                  Close
+                </Button>
+                <Button variant="secondary" onClick={() => openEdit(detailTarget)}>
+                  Edit Tenant
+                </Button>
+              </div>
+            )
+          ) : null
+        }
       >
-        {viewTarget && (
-          <div className="space-y-4">
-            {viewTarget.description ? (
-              <p className="text-xs text-slate-600 dark:text-slate-300 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/50 p-3">
-                {viewTarget.description}
-              </p>
-            ) : null}
-            <div className="grid grid-cols-2 gap-3 text-xs">
-              <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3">
-                <p className="text-slate-500">Status</p>
-                <div className="mt-1"><StatusLabel status={viewTarget.status} /></div>
-              </div>
-              <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3">
-                <p className="text-slate-500">Environment</p>
-                <p className="mt-1 font-medium capitalize text-slate-900 dark:text-slate-100">{viewTarget.environment}</p>
-              </div>
-              <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3">
-                <p className="text-slate-500">Users / Connections / Pipelines</p>
-                <p className="mt-1 font-mono tabular-nums text-slate-900 dark:text-slate-100">
-                  {viewTarget.userCount ?? 0} / {viewTarget.connectionCount ?? 0} / {viewTarget.pipelineCount ?? 0}
-                </p>
-              </div>
-              <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3">
-                <p className="text-slate-500">Storage Quota</p>
-                <p className="mt-1 font-mono tabular-nums text-slate-900 dark:text-slate-100">
-                  {viewTarget.storageQuotaGb > 0 ? `${formatNumber(viewTarget.storageQuotaGb, locale)} GB` : 'Unlimited'}
-                </p>
-              </div>
-              <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3">
-                <p className="text-slate-500">Concurrency Limit</p>
-                <p className="mt-1 font-mono tabular-nums text-slate-900 dark:text-slate-100">
-                  {viewTarget.maxConcurrentPipelines > 0 ? `${viewTarget.maxConcurrentPipelines} pipelines` : 'Unlimited'}
-                </p>
-              </div>
-              <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3">
-                <p className="text-slate-500">Data Retention</p>
-                <p className="mt-1 font-mono tabular-nums text-slate-900 dark:text-slate-100">
-                  {viewTarget.retentionDays > 0 ? `${viewTarget.retentionDays} days` : 'Unlimited'}
-                </p>
-              </div>
-              <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3">
-                <p className="text-slate-500">Timezone / Language</p>
-                <p className="mt-1 font-mono text-slate-900 dark:text-slate-100">
-                  {viewTarget.timezone} · {viewTarget.language.toUpperCase()}
-                </p>
-              </div>
-              <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3">
-                <p className="text-slate-500">Created Date</p>
-                <p className="mt-1 font-mono text-slate-900 dark:text-slate-100">
-                  {formatDateTime(viewTarget.createdAt, locale)}
-                </p>
-              </div>
-            </div>
-            <div className="flex justify-end gap-2">
-              <Button variant="secondary" onClick={() => setViewTarget(null)}>
-                Close
-              </Button>
-              <Button
-                variant="primary"
-                onClick={() => {
-                  const target = viewTarget;
-                  setViewTarget(null);
-                  openEdit(target);
-                }}
-              >
-                Edit Tenant
-              </Button>
-            </div>
-          </div>
+        {detailTarget && (
+          <form
+            id="tenant-detail-form"
+            className="space-y-4"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (editing) void handleSave();
+            }}
+          >
+            {editing ? (
+              <>
+                <Field label="Tenant Name" htmlFor="edit-tenant-name">
+                  <input
+                    id="edit-tenant-name"
+                    required
+                    minLength={2}
+                    maxLength={120}
+                    className={inputClass}
+                    value={form.name}
+                    onChange={(e) => setForm({ ...form, name: e.target.value })}
+                  />
+                </Field>
+                <Field label="Code" htmlFor="edit-tenant-code">
+                  <input
+                    id="edit-tenant-code"
+                    required
+                    minLength={2}
+                    maxLength={32}
+                    className={`${inputClass} font-mono`}
+                    value={form.code}
+                    onChange={(e) => setForm({ ...form, code: e.target.value.toUpperCase() })}
+                  />
+                </Field>
+                <Field label="Description" htmlFor="edit-tenant-description">
+                  <textarea
+                    id="edit-tenant-description"
+                    rows={3}
+                    maxLength={500}
+                    className={inputClass}
+                    value={form.description}
+                    onChange={(e) => setForm({ ...form, description: e.target.value })}
+                  />
+                </Field>
+                <div className="grid grid-cols-2 gap-3">
+                  <Field label="Status" htmlFor="edit-tenant-status">
+                    <select
+                      id="edit-tenant-status"
+                      className={inputClass}
+                      value={form.status}
+                      onChange={(e) =>
+                        setForm({ ...form, status: e.target.value as TenantFormState['status'] })
+                      }
+                    >
+                      <option value="active">Active</option>
+                      <option value="inactive">Inactive</option>
+                      <option value="suspended">Suspended</option>
+                    </select>
+                  </Field>
+                  <Field label="Environment" htmlFor="edit-tenant-environment">
+                    <select
+                      id="edit-tenant-environment"
+                      className={inputClass}
+                      value={form.environment}
+                      onChange={(e) => setForm({ ...form, environment: e.target.value })}
+                    >
+                      <option value="development">Development</option>
+                      <option value="test">Test</option>
+                      <option value="staging">Staging</option>
+                      <option value="production">Production</option>
+                    </select>
+                  </Field>
+                  <Field label="Industry" htmlFor="edit-tenant-industry">
+                    <input
+                      id="edit-tenant-industry"
+                      className={inputClass}
+                      value={form.industry}
+                      onChange={(e) => setForm({ ...form, industry: e.target.value })}
+                    />
+                  </Field>
+                  <Field label="Storage Quota (GB)" htmlFor="edit-tenant-storage">
+                    <input
+                      id="edit-tenant-storage"
+                      type="number"
+                      min={0}
+                      className={inputClass}
+                      value={form.storageQuotaGb}
+                      onChange={(e) => setForm({ ...form, storageQuotaGb: Number(e.target.value) })}
+                    />
+                  </Field>
+                  <Field label="Concurrency Limit" htmlFor="edit-tenant-concurrency">
+                    <input
+                      id="edit-tenant-concurrency"
+                      type="number"
+                      min={0}
+                      className={inputClass}
+                      value={form.maxConcurrentPipelines}
+                      onChange={(e) => setForm({ ...form, maxConcurrentPipelines: Number(e.target.value) })}
+                    />
+                  </Field>
+                  <Field label="Data Retention (days)" htmlFor="edit-tenant-retention">
+                    <input
+                      id="edit-tenant-retention"
+                      type="number"
+                      min={0}
+                      className={inputClass}
+                      value={form.retentionDays}
+                      onChange={(e) => setForm({ ...form, retentionDays: Number(e.target.value) })}
+                    />
+                  </Field>
+                </div>
+              </>
+            ) : (
+              <>
+                {detailTarget.description ? (
+                  <p className="text-xs text-slate-600 dark:text-slate-300 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/50 p-3">
+                    {detailTarget.description}
+                  </p>
+                ) : null}
+                <div className="grid grid-cols-2 gap-3 text-xs">
+                  <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3">
+                    <p className="text-slate-500">Status</p>
+                    <div className="mt-1">
+                      <StatusLabel status={detailTarget.status} />
+                    </div>
+                  </div>
+                  <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3">
+                    <p className="text-slate-500">Environment</p>
+                    <p className="mt-1 font-medium capitalize text-slate-900 dark:text-slate-100">{detailTarget.environment}</p>
+                  </div>
+                  <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3">
+                    <p className="text-slate-500">Industry</p>
+                    <p className="mt-1 font-medium text-slate-900 dark:text-slate-100">{detailTarget.industry || '—'}</p>
+                  </div>
+                  <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3">
+                    <p className="text-slate-500">Users / Connections / Pipelines</p>
+                    <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                      <CountBadge icon={Users} count={detailTarget.userCount ?? 0} tone="blue" label="Users" />
+                      <CountBadge icon={Database} count={detailTarget.connectionCount ?? 0} tone="cyan" label="Connections" />
+                      <CountBadge icon={GitBranch} count={detailTarget.pipelineCount ?? 0} tone="violet" label="Pipelines" />
+                    </div>
+                  </div>
+                  <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3">
+                    <p className="text-slate-500">Storage Quota</p>
+                    <p className="mt-1 font-mono tabular-nums text-slate-900 dark:text-slate-100">
+                      {detailTarget.storageQuotaGb > 0 ? `${formatNumber(detailTarget.storageQuotaGb, locale)} GB` : 'Unlimited'}
+                    </p>
+                  </div>
+                  <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3">
+                    <p className="text-slate-500">Concurrency Limit</p>
+                    <p className="mt-1 font-mono tabular-nums text-slate-900 dark:text-slate-100">
+                      {detailTarget.maxConcurrentPipelines > 0 ? `${detailTarget.maxConcurrentPipelines} pipelines` : 'Unlimited'}
+                    </p>
+                  </div>
+                  <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3">
+                    <p className="text-slate-500">Data Retention</p>
+                    <p className="mt-1 font-mono tabular-nums text-slate-900 dark:text-slate-100">
+                      {detailTarget.retentionDays > 0 ? `${detailTarget.retentionDays} days` : 'Unlimited'}
+                    </p>
+                  </div>
+                  <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3">
+                    <p className="text-slate-500">Timezone / Language</p>
+                    <p className="mt-1 font-mono text-slate-900 dark:text-slate-100">
+                      {detailTarget.timezone} · {detailTarget.language.toUpperCase()}
+                    </p>
+                  </div>
+                  <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3">
+                    <p className="text-slate-500">Created Date</p>
+                    <p className="mt-1 font-mono text-slate-900 dark:text-slate-100">
+                      {formatDateTime(detailTarget.createdAt, locale)}
+                    </p>
+                  </div>
+                </div>
+              </>
+            )}
+            {editError ? <p className="text-xs text-rose-600 dark:text-rose-400">{editError}</p> : null}
+          </form>
         )}
       </Dialog>
 
-      {/* Controlled Delete Modal */}
       <Dialog
         open={Boolean(deleteTarget)}
         title={deleteTarget ? `Remove Tenant — ${deleteTarget.code}` : 'Remove Tenant'}

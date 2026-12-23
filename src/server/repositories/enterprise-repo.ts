@@ -382,11 +382,12 @@ export async function listRuntimeNotifications() {
 export async function updateRuntimeNotificationStatus(
   id: number,
   status: 'unread' | 'reviewed' | 'approved' | 'dismissed',
+  installedVersion?: string | null,
 ) {
   try {
     const [updated] = await db
       .update(runtimeNotifications)
-      .set({ status })
+      .set(installedVersion === undefined ? { status } : { status, installedVersion })
       .where(eq(runtimeNotifications.id, id))
       .returning();
     return updated ? { ...updated, createdAt: updated.createdAt.toISOString() } : null;

@@ -88,8 +88,8 @@
   --gradian-header-h: 60px;
   --gradian-control-h: 34px;
   --gradian-control-h-sm: 30px;
-  --gradian-table-head-h: 36px;
-  --gradian-table-row-h: 44px;
+  --gradian-table-head-h: 40px;
+  --gradian-table-row-h: 52px;
 
   /* Elevation & shadows */
   --gradian-shadow-card: 0 2px 14px -6px rgba(16, 17, 22, 0.055), 0 1px 2px rgba(16, 17, 22, 0.025);
@@ -251,6 +251,24 @@ html.dark .login-arcs-panel {
     0 28px 70px -30px rgba(0, 0, 0, 0.78);
 }
 
+.login-core-orb {
+  background:
+    radial-gradient(circle at 35% 28%, rgba(255, 255, 255, 0.98) 0%, rgba(245, 243, 255, 0.92) 46%, rgba(221, 214, 254, 0.78) 100%);
+  box-shadow:
+    0 18px 42px -16px rgba(124, 58, 237, 0.38),
+    0 0 0 8px rgba(167, 139, 250, 0.12),
+    inset 0 1px 0 rgba(255, 255, 255, 0.9);
+}
+
+html.dark .login-core-orb {
+  background:
+    radial-gradient(circle at 35% 28%, rgba(76, 29, 149, 0.55) 0%, rgba(30, 16, 58, 0.92) 58%, rgba(12, 8, 24, 0.96) 100%);
+  box-shadow:
+    0 0 0 8px rgba(139, 92, 246, 0.16),
+    0 0 42px rgba(139, 92, 246, 0.38),
+    inset 0 1px 0 rgba(196, 181, 253, 0.18);
+}
+
 .login-arc-sphere {
   background: radial-gradient(
     circle at 32% 28%,
@@ -340,6 +358,33 @@ html.dark ::-webkit-scrollbar-thumb:hover {
 
 .meridian-popover-enter {
   animation: meridianPopoverIn 150ms var(--gradian-ease) both;
+}
+
+@keyframes timelineFlow {
+  from { background-position: 0% 50%; }
+  to { background-position: 200% 50%; }
+}
+
+@keyframes timelinePulse {
+  0%, 100% { transform: scale(1); }
+  50% { transform: scale(1.06); }
+}
+
+.timeline-flow {
+  background-size: 200% 100%;
+  animation: timelineFlow 1.4s linear infinite;
+}
+
+.timeline-flow-done {
+  background-image: linear-gradient(90deg, rgba(52, 211, 153, 0.35), rgba(52, 211, 153, 0.95), rgba(52, 211, 153, 0.35));
+}
+
+.timeline-flow-active {
+  background-image: linear-gradient(90deg, rgba(167, 139, 250, 0.25), rgba(196, 181, 253, 0.95), rgba(167, 139, 250, 0.25));
+}
+
+.timeline-node-active {
+  animation: timelinePulse 1.6s ease-in-out infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {

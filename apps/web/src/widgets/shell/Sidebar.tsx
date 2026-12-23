@@ -93,7 +93,8 @@ export function Sidebar() {
                   const Icon = ICON_MAP[item.iconKey];
                   const isCurrent =
                     pathname === item.href ||
-                    (item.href === '/overview' && pathname === '/');
+                    (item.href === '/overview' && pathname === '/') ||
+                    (item.href === '/pipelines' && pathname.startsWith('/pipelines'));
                   const label = locale === 'fa' ? item.labelFa : item.labelEn;
 
                   return (

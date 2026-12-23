@@ -461,24 +461,9 @@ export const updateNotificationSchema = z.object({
   status: z.enum(['unread', 'reviewed', 'approved', 'dismissed']),
 });
 
-export const userRoleEnum = z.enum([
-  'platform_admin',
-  'tenant_admin',
-  'data_engineer',
-  'operator',
-  'data_analyst',
-  'data_steward',
-  'auditor',
-]);
-
-export const tenantRoleEnum = z.enum([
-  'tenant_admin',
-  'data_engineer',
-  'operator',
-  'data_analyst',
-  'data_steward',
-  'auditor',
-]);
+// Existence and delegation rights are checked against the live role catalog.
+export const userRoleEnum = z.string().max(64).regex(/^[a-z][a-z0-9_-]*$/);
+export const tenantRoleEnum = userRoleEnum.refine(role => role !== 'platform_admin', 'Invalid tenant role.');
 
 export const updateTenantSchema = z.object({
   code: z
@@ -507,8 +492,9 @@ export const loginSchema = z.object({
     .string()
     .trim()
     .min(2, 'Enter your username.')
-    .max(64, 'Username is too long.')
-    .regex(usernameRegex, 'Use letters, numbers, dots, hyphens, or underscores.'),
+    .max(200, 'Username is too long.')
+    .refine(value => (value.length <= 64 && usernameRegex.test(value)) || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value),
+      'Enter a valid username or email address.'),
   password: z.string().min(1, 'Enter your password.').max(128),
   rememberMe: z.boolean().optional().default(false),
   provider: z.enum(['local', 'ldap']).optional().default('local'),

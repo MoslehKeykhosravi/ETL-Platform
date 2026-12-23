@@ -5,10 +5,14 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronsUpDown,
+  Download,
   LayoutGrid,
   List,
+  Plus,
+  RefreshCw,
   Search,
   X,
+  type LucideIcon,
 } from 'lucide-react';
 import { SelectDropdown } from './SelectDropdown';
 
@@ -110,7 +114,7 @@ export function TableToolbar({
     <div
       className={`bg-surface border border-line/85 rounded-[var(--gradian-radius-card)] soft-surface-card px-5 py-3.5 flex flex-col gap-3 ${className}`}
     >
-      {(title || subtitle || actions) && (
+      {(title || subtitle || (actions && !onSearchChange && !filters && !onViewModeChange)) && (
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="min-w-0">
             {title && (
@@ -122,15 +126,17 @@ export function TableToolbar({
               <p className="text-xs text-ink-muted mt-0.5 truncate">{subtitle}</p>
             )}
           </div>
-          {actions && <div className="flex flex-wrap items-center gap-2 shrink-0">{actions}</div>}
+          {actions && !onSearchChange && !filters && !onViewModeChange && (
+            <div className="flex flex-wrap items-center gap-2 shrink-0">{actions}</div>
+          )}
         </div>
       )}
 
-      {(onSearchChange || filters || onViewModeChange) && (
+      {(onSearchChange || filters || onViewModeChange || (actions && (onSearchChange || filters || onViewModeChange))) && (
         <div className="flex flex-wrap items-center justify-between gap-2.5">
-          <div className="flex flex-1 flex-wrap items-center gap-2.5 min-w-[220px]">
+          <div className="flex flex-1 flex-wrap items-center gap-2.5 min-w-[220px] lg:flex-nowrap">
             {onSearchChange && (
-              <div className="relative flex-1 min-w-[200px] max-w-md">
+              <div className="relative flex-1 min-w-[160px] max-w-sm">
                 <Search
                   className="w-4 h-4 text-ink-subtle absolute start-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
                   strokeWidth={1.7}
@@ -159,6 +165,10 @@ export function TableToolbar({
             {filters}
           </div>
 
+          <div className="flex flex-wrap items-center justify-end gap-2 shrink-0 ms-auto">
+          {actions && (onSearchChange || filters || onViewModeChange) && (
+            <div className="flex flex-wrap items-center gap-2">{actions}</div>
+          )}
           {onViewModeChange && (
             <div className="inline-flex items-center gap-1 p-1 rounded-[var(--gradian-radius-control)] bg-surface-muted border border-line/80 shrink-0">
               <button
@@ -189,6 +199,7 @@ export function TableToolbar({
               </button>
             </div>
           )}
+          </div>
         </div>
       )}
     </div>
@@ -200,6 +211,20 @@ export function TableToolbar({
 /* -------------------------------------------------------------------------- */
 
 export type SortDirection = 'asc' | 'desc' | null;
+
+export function TableScroll({
+  children,
+  className = '',
+}: {
+  children: React.ReactNode;
+  className?: string;
+}) {
+  return (
+    <div className={`w-full min-w-0 max-w-full overflow-x-auto overscroll-x-contain ${className}`}>
+      {children}
+    </div>
+  );
+}
 
 export function TableContainer({
   children,
@@ -214,15 +239,19 @@ export function TableContainer({
 }) {
   return (
     <div
-      className={`w-full min-w-0 max-w-full bg-surface border border-line/85 rounded-[var(--gradian-radius-card)] soft-surface-card overflow-hidden ${className}`}
+      className={`w-full min-w-0 max-w-full bg-surface border border-line/85 rounded-[var(--gradian-radius-card)] soft-surface-card overflow-hidden isolate ${className}`}
     >
       {toolbar && (
-        <div className="w-full min-w-0 border-b border-line-subtle bg-surface px-4 py-3">
+        <div className="w-full min-w-0 border-b border-line-subtle bg-surface px-4 sm:px-5 py-3.5">
           {toolbar}
         </div>
       )}
-      <div className="w-full min-w-0 overflow-x-auto">{children}</div>
-      {footer && <div className="w-full min-w-0">{footer}</div>}
+      <div className="w-full min-w-0 p-3 sm:p-4">
+        <div className="w-full min-w-0 overflow-hidden rounded-[16px] border border-line/80 bg-surface">
+          {footer && <div className="w-full min-w-0 border-b border-line-subtle">{footer}</div>}
+          <TableScroll>{children}</TableScroll>
+        </div>
+      </div>
     </div>
   );
 }
@@ -235,9 +264,27 @@ export function Table({
   className?: string;
 }) {
   return (
-    <table className={`w-full min-w-0 text-[length:var(--gradian-fs-table-body)] border-collapse ${className}`}>
+    <table
+      className={`w-full min-w-0 text-[length:var(--gradian-fs-table-body)] border-separate border-spacing-0 ${className}`}
+    >
       {children}
     </table>
+  );
+}
+
+export function TableState({
+  colSpan,
+  children,
+}: {
+  colSpan: number;
+  children: React.ReactNode;
+}) {
+  return (
+    <tr>
+      <td colSpan={colSpan} className="px-5 py-10 text-center text-xs text-ink-muted">
+        {children}
+      </td>
+    </tr>
   );
 }
 
@@ -263,7 +310,7 @@ export function TableIdCell({
 
 export function TableHead({ children }: { children: React.ReactNode }) {
   return (
-    <thead className="bg-surface-subtle border-b border-line text-[length:var(--gradian-fs-table-head)] font-semibold uppercase tracking-[0.04em] text-ink-muted">
+    <thead className="bg-surface-subtle text-[length:var(--gradian-fs-table-head)] font-semibold uppercase tracking-[0.04em] text-ink-muted">
       {children}
     </thead>
   );
@@ -291,7 +338,7 @@ export function TableHeaderCell({
 
   return (
     <th
-      className={`h-[var(--gradian-table-head-h)] px-3.5 first:ps-4 last:pe-4 whitespace-nowrap select-none border-e border-line-subtle/80 last:border-e-0 ${alignClass} ${className}`}
+      className={`h-[var(--gradian-table-head-h)] px-3 first:ps-4 last:pe-4 whitespace-nowrap select-none border-b border-line border-e border-line-subtle/70 last:border-e-0 ${alignClass} ${className}`}
     >
       {onSort ? (
         <button
@@ -316,7 +363,7 @@ export function TableHeaderCell({
 }
 
 export function TableBody({ children }: { children: React.ReactNode }) {
-  return <tbody className="divide-y divide-line-subtle">{children}</tbody>;
+  return <tbody>{children}</tbody>;
 }
 
 interface TableRowProps extends React.HTMLAttributes<HTMLTableRowElement> {
@@ -357,7 +404,7 @@ export function TableCell({
     align === 'end' ? 'text-end' : align === 'center' ? 'text-center' : 'text-start';
   return (
     <td
-      className={`px-3.5 first:ps-4 last:pe-4 py-2.5 text-ink-secondary border-e border-line-subtle/60 last:border-e-0 align-middle ${alignClass} ${
+      className={`px-3 first:ps-4 last:pe-4 py-3 text-ink-secondary border-b border-line-subtle border-e border-line-subtle/50 last:border-e-0 align-middle ${alignClass} ${
         mono ? 'font-mono text-[length:var(--gradian-fs-meta)] tabular-nums' : ''
       } ${className}`}
     >
@@ -371,13 +418,15 @@ export function TableCell({
 /* -------------------------------------------------------------------------- */
 
 interface ActionIconButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElement> {
-  tone?: 'neutral' | 'accent' | 'danger';
+  tone?: 'neutral' | 'accent' | 'danger' | 'primary';
   label: string;
+  size?: 'sm' | 'md';
 }
 
 export function ActionIconButton({
   tone = 'neutral',
   label,
+  size: _size,
   className = '',
   type = 'button',
   ...props
@@ -385,7 +434,7 @@ export function ActionIconButton({
   const toneClass =
     tone === 'danger'
       ? 'text-ink-muted hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40'
-      : tone === 'accent'
+      : tone === 'accent' || tone === 'primary'
         ? 'text-ink-muted hover:text-violet-700 dark:hover:text-violet-300 hover:bg-accent-soft'
         : 'text-ink-muted hover:text-ink hover:bg-surface-muted';
 
@@ -400,6 +449,202 @@ export function ActionIconButton({
   );
 }
 
+export function AddActionGlyph({
+  icon: Icon,
+  className = '',
+}: {
+  icon: LucideIcon;
+  className?: string;
+}) {
+  return (
+    <span className={`inline-flex items-center gap-1 shrink-0 ${className}`} aria-hidden="true">
+      <Plus className="w-3.5 h-3.5" strokeWidth={1.9} />
+      <Icon className="w-3.5 h-3.5" strokeWidth={1.7} />
+    </span>
+  );
+}
+
+export function RefreshIconButton({
+  label = 'Refresh',
+  onClick,
+  spinning = false,
+  disabled,
+  className = '',
+}: {
+  label?: string;
+  onClick?: () => void;
+  spinning?: boolean;
+  disabled?: boolean;
+  className?: string;
+}) {
+  return (
+    <button
+      type="button"
+      title={label}
+      aria-label={label}
+      disabled={disabled}
+      onClick={onClick}
+      className={`h-[var(--gradian-control-h)] w-[var(--gradian-control-h)] rounded-full inline-flex items-center justify-center text-ink-secondary bg-surface border border-line hover:text-ink hover:bg-surface-muted hover:border-line-strong transition-colors duration-150 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500/30 ${className}`}
+    >
+      <RefreshCw className={`w-3.5 h-3.5 ${spinning ? 'animate-spin' : ''}`} strokeWidth={1.7} />
+    </button>
+  );
+}
+
+export function AddActionButton({
+  icon,
+  label,
+  onClick,
+  disabled,
+  className = '',
+}: {
+  icon: LucideIcon;
+  label: string;
+  onClick?: () => void;
+  disabled?: boolean;
+  className?: string;
+}) {
+  return (
+    <button
+      type="button"
+      title={label}
+      aria-label={label}
+      disabled={disabled}
+      onClick={onClick}
+      className={`h-[var(--gradian-control-h)] min-w-[var(--gradian-control-h)] px-2.5 rounded-full inline-flex items-center justify-center text-ink-secondary bg-surface border border-line hover:text-ink hover:bg-surface-muted hover:border-line-strong transition-colors duration-150 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500/30 ${className}`}
+    >
+      <AddActionGlyph icon={icon} />
+    </button>
+  );
+}
+
+export function EditSessionActions({
+  onApply,
+  onCancel,
+  saving = false,
+  disabled = false,
+  applyLabel = 'Apply',
+  cancelLabel = 'Cancel',
+  className = '',
+  form,
+}: {
+  onApply?: () => void;
+  onCancel: () => void;
+  saving?: boolean;
+  disabled?: boolean;
+  applyLabel?: string;
+  cancelLabel?: string;
+  className?: string;
+  form?: string;
+}) {
+  return (
+    <div className={`flex w-full flex-wrap items-center justify-end gap-2 ${className}`}>
+      <button
+        type="button"
+        onClick={onCancel}
+        disabled={saving}
+        className="h-[var(--gradian-control-h-sm)] px-3 rounded-full border border-line bg-surface text-[length:var(--gradian-fs-btn-sm)] font-medium text-ink-secondary hover:bg-surface-hover hover:text-ink transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+      >
+        {cancelLabel}
+      </button>
+      <button
+        type={onApply ? 'button' : 'submit'}
+        form={form}
+        onClick={onApply}
+        disabled={saving || disabled}
+        className="h-[var(--gradian-control-h-sm)] px-3 rounded-full border border-transparent bg-violet-600 text-white text-[length:var(--gradian-fs-btn-sm)] font-medium hover:bg-violet-700 transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+      >
+        {saving ? 'Saving...' : applyLabel}
+      </button>
+    </div>
+  );
+}
+
+export function TableEntityGrid({
+  children,
+  className = '',
+}: {
+  children: React.ReactNode;
+  className?: string;
+}) {
+  return (
+    <div className={`grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 ${className}`}>
+      {children}
+    </div>
+  );
+}
+
+export function TableEntityGridCard({
+  title,
+  subtitle,
+  status,
+  meta,
+  actions,
+  onClick,
+  selected = false,
+}: {
+  title: React.ReactNode;
+  subtitle?: React.ReactNode;
+  status?: React.ReactNode;
+  meta?: React.ReactNode;
+  actions?: React.ReactNode;
+  onClick?: () => void;
+  selected?: boolean;
+}) {
+  return (
+    <div
+      role={onClick ? 'button' : undefined}
+      tabIndex={onClick ? 0 : undefined}
+      onClick={onClick}
+      onKeyDown={(e) => {
+        if (!onClick) return;
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          onClick();
+        }
+      }}
+      className={`rounded-2xl border bg-surface p-4 space-y-3.5 flex flex-col justify-between transition-all ${
+        selected
+          ? 'border-violet-400 dark:border-violet-500/55 shadow-[0_10px_24px_-12px_rgba(124,58,237,0.18)]'
+          : 'border-line/85 hover:border-violet-300 dark:hover:border-violet-500/45 hover:shadow-[0_10px_24px_-12px_rgba(124,58,237,0.18)]'
+      } ${onClick ? 'cursor-pointer' : ''}`}
+    >
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0">
+          <div className="text-sm font-semibold text-ink truncate">{title}</div>
+          {subtitle ? <div className="text-[11px] text-ink-muted mt-0.5 truncate">{subtitle}</div> : null}
+        </div>
+        {status}
+      </div>
+      {meta ? <div className="text-xs border-t border-line-subtle pt-3 space-y-1.5">{meta}</div> : null}
+      {actions ? (
+        <div className="flex items-center justify-end gap-1.5 pt-2 border-t border-line-subtle" onClick={(e) => e.stopPropagation()}>
+          {actions}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+export function TableEditRow({
+  colSpan,
+  children,
+}: {
+  colSpan: number;
+  children: React.ReactNode;
+}) {
+  return (
+    <tr className="bg-surface-subtle/70">
+      <td colSpan={colSpan} className="px-4 sm:px-5 py-4 border-b border-line-subtle">
+        {children}
+      </td>
+    </tr>
+  );
+}
+
+export const tableInputClass =
+  'w-full min-w-0 h-8 rounded-[10px] border border-line bg-surface px-2.5 text-[length:var(--gradian-fs-input)] text-ink placeholder:text-ink-subtle focus:outline-none focus:border-violet-400 focus:ring-2 focus:ring-violet-500/18';
+
 /* -------------------------------------------------------------------------- */
 /* Unified Pagination Bar                                                     */
 /* -------------------------------------------------------------------------- */
@@ -411,6 +656,35 @@ interface TablePaginationProps {
   onPageChange: (page: number) => void;
   onPageSizeChange?: (size: number) => void;
   pageSizeOptions?: number[];
+  onExport?: () => void;
+  exportLabel?: string;
+}
+
+export function TableExportBar({
+  onExport,
+  summary,
+  exportLabel = 'Export displayed rows',
+}: {
+  onExport: () => void;
+  summary?: React.ReactNode;
+  exportLabel?: string;
+}) {
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-3 px-3 sm:px-4 py-2.5 bg-surface-subtle/60 text-[length:var(--gradian-fs-meta)] text-ink-muted">
+      <div className="flex items-center gap-2.5">
+        <button
+          type="button"
+          title={exportLabel}
+          aria-label={exportLabel}
+          onClick={onExport}
+          className="w-7 h-7 rounded-full border border-line bg-surface flex items-center justify-center text-ink-secondary hover:bg-surface-hover hover:text-ink transition-colors cursor-pointer"
+        >
+          <Download className="w-3.5 h-3.5" strokeWidth={1.7} />
+        </button>
+        {summary}
+      </div>
+    </div>
+  );
 }
 
 export function TablePagination({
@@ -420,6 +694,8 @@ export function TablePagination({
   onPageChange,
   onPageSizeChange,
   pageSizeOptions = [10, 20, 50],
+  onExport,
+  exportLabel = 'Export displayed rows',
 }: TablePaginationProps) {
   const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
   const safePage = Math.min(Math.max(1, page), totalPages);
@@ -432,8 +708,19 @@ export function TablePagination({
   for (let p = rangeStart; p <= rangeEnd; p += 1) visiblePages.push(p);
 
   return (
-    <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 border-t border-line-subtle bg-surface-subtle/60 text-[length:var(--gradian-fs-meta)] text-ink-muted">
+    <div className="flex flex-wrap items-center justify-between gap-3 px-3 sm:px-4 py-2.5 bg-surface-subtle/60 text-[length:var(--gradian-fs-meta)] text-ink-muted">
       <div className="flex items-center gap-2.5">
+        {onExport && (
+          <button
+            type="button"
+            title={exportLabel}
+            aria-label={exportLabel}
+            onClick={onExport}
+            className="w-7 h-7 rounded-full border border-line bg-surface flex items-center justify-center text-ink-secondary hover:bg-surface-hover hover:text-ink transition-colors cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5" strokeWidth={1.7} />
+          </button>
+        )}
         {onPageSizeChange && (
           <div className="inline-flex items-center gap-1.5">
             <span>Rows:</span>

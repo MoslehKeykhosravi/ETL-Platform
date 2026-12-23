@@ -29,6 +29,14 @@ export const tenants = pgTable('tenants', {
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });
 
+export const accessRoles = pgTable('access_roles', {
+  id: text('id').primaryKey(),
+  name: text('name').notNull().unique(),
+  description: text('description').notNull().default(''),
+  system: boolean('system').notNull().default(false),
+  permissions: jsonb('permissions').$type<string[]>().notNull(),
+});
+
 export const users = pgTable('users', {
   id: serial('id').primaryKey(),
   uid: text('uid').notNull().unique(),
@@ -38,7 +46,7 @@ export const users = pgTable('users', {
   ldapDn: text('ldap_dn'),
   email: text('email').notNull().default(''),
   displayName: text('display_name').notNull().default(''),
-  role: text('role').notNull().default('data_engineer'), // platform_admin | tenant_admin | data_engineer | operator | data_analyst | data_steward | auditor
+  role: text('role').notNull().default('data_engineer').references(() => accessRoles.id),
   status: text('status').notNull().default('active'),
   lastLoginAt: timestamp('last_login_at', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
@@ -54,7 +62,7 @@ export const tenantUsers = pgTable(
     userId: integer('user_id')
       .notNull()
       .references(() => users.id, { onDelete: 'cascade' }),
-    role: text('role').notNull().default('data_engineer'),
+    role: text('role').notNull().default('data_engineer').references(() => accessRoles.id),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   },
   (table) => [uniqueIndex('tenant_users_unique_idx').on(table.tenantId, table.userId)],

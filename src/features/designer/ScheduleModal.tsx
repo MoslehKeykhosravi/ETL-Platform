@@ -377,7 +377,7 @@ export function ScheduleModal({
             Cancel
           </Button>
           <Button variant="primary" type="submit" disabled={saving}>
-            {saving ? 'Saving...' : 'Save Schedule'}
+            {saving ? 'Saving...' : 'Apply'}
           </Button>
         </div>
       </form>

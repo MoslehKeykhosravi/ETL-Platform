@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Loader2, LogOut, ShieldAlert, X } from 'lucide-react';
 import { AppProvider, useApp } from './shared/lib/app-context';
-import { ROUTE_ACCESS_MAP } from './shared/config/navigation';
+import { RolesPage } from './features/admin/RolesPage';
 import { AppSidebar } from './widgets/app-sidebar/AppSidebar';
 import { AppHeader } from './widgets/app-header/AppHeader';
 import { LoginPage } from './features/auth/LoginPage';
@@ -43,8 +43,7 @@ function PlatformShell() {
     user,
     profileReady,
     profileError,
-    isPlatformAdmin,
-    isTenantAdmin,
+    canAccessRoute,
     signOut,
     toasts,
     dismissToast,
@@ -109,12 +108,7 @@ function PlatformShell() {
     );
   }
 
-  const requiredAccess = ROUTE_ACCESS_MAP[activeRoute];
-  const isRouteAllowed =
-    !requiredAccess ||
-    requiredAccess === 'all' ||
-    (requiredAccess === 'platform_admin' && isPlatformAdmin) ||
-    (requiredAccess === 'tenant_or_platform_admin' && (isPlatformAdmin || isTenantAdmin));
+  const isRouteAllowed = canAccessRoute(activeRoute);
 
   const renderPage = () => {
     if (!isRouteAllowed) {
@@ -132,7 +126,7 @@ function PlatformShell() {
             </p>
           </div>
           <Button variant="primary" onClick={() => navigate('dashboard')}>
-            Return to Dashboard
+            Return to Overview
           </Button>
         </div>
       );
@@ -175,6 +169,8 @@ function PlatformShell() {
         return <VersionControlPage />;
       case 'iam':
         return <UsersRolesPage />;
+      case 'roles':
+        return <RolesPage />;
       case 'security':
         return <SecurityAuditPage />;
       case 'infrastructure':

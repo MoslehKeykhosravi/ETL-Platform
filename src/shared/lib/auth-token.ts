@@ -4,6 +4,7 @@
  */
 let sessionToken: string | null = null;
 let unauthorizedHandler: (() => void) | null = null;
+let activeTenantHeader: string | null = null;
 
 export function getSessionToken(): string | null {
   return sessionToken;
@@ -15,6 +16,11 @@ export function setSessionToken(token: string | null): void {
 
 export function clearSessionToken(): void {
   sessionToken = null;
+  activeTenantHeader = null;
+}
+
+export function setActiveTenantHeader(tenantId: number | 'all' | null): void {
+  activeTenantHeader = typeof tenantId === 'number' ? String(tenantId) : null;
 }
 
 export function setUnauthorizedHandler(handler: (() => void) | null): void {
@@ -29,6 +35,7 @@ export async function authFetch(input: string, init: RequestInit = {}): Promise<
   }
   const headers = new Headers(init.headers);
   headers.set('Authorization', `Bearer ${token}`);
+  if (activeTenantHeader) headers.set('X-Meridian-Tenant', activeTenantHeader);
   if (typeof init.body === 'string' && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }

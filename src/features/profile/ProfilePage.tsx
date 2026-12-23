@@ -114,7 +114,7 @@ export function ProfilePage() {
   };
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       <SectionHero
         eyebrow={locale === 'fa' ? 'حساب کاربری' : 'Account'}
         title={t.nav.profile}
@@ -136,7 +136,7 @@ export function ProfilePage() {
                 ? editing
                   ? locale === 'fa'
                     ? 'در حال ویرایش — تیک را برای ذخیره یا ضربدر را برای انصراف بزنید.'
-                    : 'Editing profile — click check to save or X to discard.'
+                    : 'Editing profile — Apply saves changes, Cancel restores the previous values.'
                   : locale === 'fa'
                     ? 'برای ویرایش نام نمایشی یا ایمیل روی آیکون ویرایش کلیک کنید.'
                     : 'Click edit to update your display name or email address.'
@@ -151,8 +151,8 @@ export function ProfilePage() {
                     onSave={() => void handleSave()}
                     onCancel={handleCancel}
                     saving={saving}
-                    saveLabel={locale === 'fa' ? 'ذخیره تغییرات' : 'Save changes'}
-                    cancelLabel={locale === 'fa' ? 'انصراف از ویرایش' : 'Cancel editing'}
+                    saveLabel={locale === 'fa' ? 'اعمال' : 'Apply'}
+                    cancelLabel={locale === 'fa' ? 'انصراف' : 'Cancel'}
                   />
                 ) : (
                   <button

@@ -34,6 +34,7 @@
     "express": "^4.21.2",
     "firebase": "^13.5.1",
     "firebase-admin": "^14.7.0",
+    "ldapts": "^9.3.11",
     "lucide-react": "^0.546.0",
     "pg": "^8.23.1",
     "react": "^19.3.1",

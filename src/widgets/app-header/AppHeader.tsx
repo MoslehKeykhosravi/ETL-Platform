@@ -7,7 +7,7 @@ import {
   Search,
   Sun,
 } from 'lucide-react';
-import { NAV_GROUPS, findGroupForRoute, type NavItem } from '../../shared/config/navigation';
+import { NAV_GROUPS, findGroupForRoute, flattenNavItems, type NavItem } from '../../shared/config/navigation';
 import { useApp } from '../../shared/lib/app-context';
 import { Dialog } from '../../shared/ui/Dialog';
 import { GlobalMoreActionsMenu, NotificationBellDropdown } from './HeaderMenus';
@@ -26,8 +26,7 @@ export function AppHeader({ onOpenMobile }: AppHeaderProps) {
     toggleTheme,
     globalSearch,
     setGlobalSearch,
-    isPlatformAdmin,
-    isTenantAdmin,
+    canAccessRoute,
   } = useApp();
 
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -36,16 +35,12 @@ export function AppHeader({ onOpenMobile }: AppHeaderProps) {
   const groupKey = findGroupForRoute(activeRoute);
 
   const allNavItems = useMemo(() => {
-    const canAccess = (item: NavItem) => {
-      if (!item.access || item.access === 'all') return true;
-      if (item.access === 'platform_admin') return isPlatformAdmin;
-      if (item.access === 'tenant_or_platform_admin') return isPlatformAdmin || isTenantAdmin;
-      return true;
-    };
     return NAV_GROUPS.flatMap((group) =>
-      group.items.filter(canAccess).map((item) => ({ ...item, groupKey: group.key })),
+      flattenNavItems(group.items)
+        .filter((item) => canAccessRoute(item.id))
+        .map((item) => ({ ...item, groupKey: group.key })),
     );
-  }, [isPlatformAdmin, isTenantAdmin]);
+  }, [canAccessRoute]);
 
   const activeNavItem = useMemo(
     () => allNavItems.find((item) => item.id === activeRoute),

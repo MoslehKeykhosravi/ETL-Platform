@@ -1,10 +1,11 @@
 import { useState } from 'react';
-import { ArrowRight, Check, Code2 } from 'lucide-react';
+import { ArrowRight, Check, Code2, Database, Filter, ShieldCheck, Sparkles, Warehouse } from 'lucide-react';
 import { useApp } from '../../shared/lib/app-context';
 import { Button } from '../../shared/ui/Button';
 import { SegmentedTabs } from '../../shared/ui/DataTable';
 import { Panel } from '../../shared/ui/Panel';
 import { SectionHero } from '../../shared/ui/SectionHero';
+import type { SemanticTone } from '../../shared/ui/semantic-colors';
 
 const SAMPLE_SQL = `SELECT
   EmployeeID,
@@ -28,12 +29,19 @@ def transform(df: pl.DataFrame) -> pl.DataFrame:
         .drop_nulls(subset=["EmployeeID", "ModifiedAt"])
     )`;
 
-const GRAPH_NODES = [
-  { id: 'src', title: 'Source', detail: 'SQL Server · EmployeeMaster', type: 'Extract' },
-  { id: 'flt', title: 'Filter', detail: 'ModifiedAt >= :watermark_start', type: 'Filter' },
-  { id: 'cast', title: 'Cast & Rename', detail: 'Normalize string casing & types', type: 'Transform' },
-  { id: 'dedup', title: 'Deduplicate', detail: 'Unique key: EmployeeID', type: 'Quality' },
-  { id: 'sink', title: 'Sink', detail: 'ClickHouse · dim_employee (Upsert)', type: 'Load' },
+const GRAPH_NODES: Array<{
+  id: string;
+  title: string;
+  detail: string;
+  type: string;
+  icon: typeof Database;
+  tone: SemanticTone;
+}> = [
+  { id: 'src', title: 'Source', detail: 'SQL Server · EmployeeMaster', type: 'Extract', icon: Database, tone: 'blue' },
+  { id: 'flt', title: 'Filter', detail: 'ModifiedAt >= :watermark_start', type: 'Filter', icon: Filter, tone: 'cyan' },
+  { id: 'cast', title: 'Cast & Rename', detail: 'Normalize string casing & types', type: 'Transform', icon: Sparkles, tone: 'violet' },
+  { id: 'dedup', title: 'Deduplicate', detail: 'Unique key: EmployeeID', type: 'Quality', icon: ShieldCheck, tone: 'teal' },
+  { id: 'sink', title: 'Sink', detail: 'ClickHouse · dim_employee (Upsert)', type: 'Load', icon: Warehouse, tone: 'green' },
 ];
 
 export function TransformationsPage() {
@@ -142,10 +150,15 @@ export function TransformationsPage() {
                         : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 hover:border-slate-300'
                     }`}
                   >
-                    <p className="text-[11px] text-slate-500 dark:text-slate-400">{node.type}</p>
-                    <p className="text-xs font-semibold text-slate-900 dark:text-slate-100 mt-0.5">
-                      {node.title}
-                    </p>
+                    <div className="flex items-center gap-2">
+                      <node.icon className="w-4 h-4 text-violet-600 dark:text-violet-400 shrink-0" strokeWidth={1.7} />
+                      <div>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400">{node.type}</p>
+                        <p className="text-xs font-semibold text-slate-900 dark:text-slate-100 mt-0.5">
+                          {node.title}
+                        </p>
+                      </div>
+                    </div>
                   </button>
                   {idx < GRAPH_NODES.length - 1 && (
                     <ArrowRight className="w-4 h-4 text-slate-400 shrink-0" />

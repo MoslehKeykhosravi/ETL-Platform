@@ -211,6 +211,14 @@ export function PipelinesView() {
                         </td>
                         <td className="px-5 py-3 text-end">
                           <div className="inline-flex gap-1.5">
+                            <Link
+                              href="/pipelines/designer"
+                              title="Open in Pipeline Designer"
+                              aria-label={`Open ${p.name} in Pipeline Designer`}
+                              className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-slate-300 text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                            >
+                              <Workflow className="h-3.5 w-3.5" />
+                            </Link>
                             <Button size="sm" onClick={() => void handlePublish(p)}>
                               <Upload className="h-3.5 w-3.5" />
                               Publish

@@ -1,25 +1,32 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   BrainCircuit,
   Code2,
-  Copy,
   Database,
+  Copy,
   FileCode2,
+  FileSearch,
+  ScanSearch,
   Gauge,
   GitBranch,
   History,
   Loader2,
-  MessageSquarePlus,
+  MessageSquare,
   Send,
+  ShieldCheck,
   Sparkles,
   Trash2,
+  Workflow,
   Wrench,
   AlertCircle,
 } from 'lucide-react';
 import { apiRequest } from '../../shared/api/client';
 import { useApp } from '../../shared/lib/app-context';
 import { Button } from '../../shared/ui/Button';
+import { AddActionButton } from '../../shared/ui/DataTable';
+import { SectionHero, visibleCountLabel, visibleCounts } from '../../shared/ui/SectionHero';
+import { Timeline, type TimelineItem } from '../../shared/ui/Timeline';
 import { PipelinePreviewCard } from './PipelinePreviewCard';
 import { SqlReverseEngineerPanel } from './SqlReverseEngineerPanel';
 import type {
@@ -158,7 +165,10 @@ export function MeridianAiPage() {
     setAiContextPipelineId,
     aiInitialPrompt,
     clearAiInitialPrompt,
+    can,
   } = useApp();
+  const canCreatePipeline = can('pipeline:create') && can('connection:read');
+  const canWritePipeline = can('pipeline:write');
   const isFa = locale === 'fa';
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
 
@@ -181,6 +191,109 @@ export function MeridianAiPage() {
 
   const effectiveTenantId =
     typeof activeTenantId === 'number' ? activeTenantId : accessibleTenants[0]?.id;
+
+  const workflowItems = useMemo<TimelineItem[]>(() => {
+    const hasUserInput = messages.some((msg) => msg.role === 'user') || studioTab === 'sql';
+    const schemaReady = Boolean(context);
+    const previewMsg = [...messages].reverse().find((msg) => msg.kind === 'pipeline_preview' || msg.kind === 'pipeline_diff');
+    const sqlMsg = [...messages].reverse().find((msg) => msg.kind === 'generated_sql');
+    const created = Object.keys(createdMap).length > 0;
+    const previewValidation =
+      previewMsg?.kind === 'pipeline_preview'
+        ? (previewMsg.payload as unknown as AiPipelinePreviewPayload | undefined)?.validation
+        : previewMsg?.kind === 'pipeline_diff'
+          ? (previewMsg.payload as unknown as AiPipelineDiffPayload | undefined)?.validation
+          : undefined;
+    const validationFailed = Boolean(previewValidation && !previewValidation.valid);
+    const transformActive = sending || chatMode === 'explain_transform' || chatMode === 'generate_sql';
+
+    const statusFor = (done: boolean, active: boolean, error = false): TimelineItem['status'] => {
+      if (error) return 'error';
+      if (active) return 'active';
+      if (done) return 'done';
+      return 'idle';
+    };
+
+    return [
+      {
+        id: 'input',
+        title: isFa ? 'ورودی / تحلیل SQL' : 'Input / SQL Analysis',
+        detail: studioTab === 'sql'
+          ? (isFa ? 'حالت تبدیل ویو SQL فعال است' : 'SQL view conversion is active')
+          : hasUserInput
+            ? (isFa ? 'درخواست کاربر ثبت شد' : 'User request captured')
+            : (isFa ? 'منتظر ورودی' : 'Waiting for input'),
+        icon: FileSearch,
+        tone: 'blue',
+        status: statusFor(hasUserInput, studioTab === 'sql' && !hasUserInput),
+      },
+      {
+        id: 'schema',
+        title: isFa ? 'کشف اسکیما' : 'Schema Discovery',
+        detail: schemaReady
+          ? visibleCountLabel([
+              {
+                count: context?.connections.length ?? 0,
+                singular: isFa ? 'اتصال' : 'connection',
+                plural: isFa ? 'اتصال' : 'connections',
+              },
+              {
+                count: context?.assetsCount ?? 0,
+                singular: isFa ? 'دارایی' : 'asset',
+                plural: isFa ? 'دارایی' : 'assets',
+              },
+            ]) ?? (isFa ? 'زمینه فضای کاری آماده است' : 'Workspace context is ready')
+          : (isFa ? 'در حال بارگذاری زمینه فضای کاری' : 'Loading workspace context'),
+        icon: ScanSearch,
+        tone: 'cyan',
+        status: statusFor(schemaReady, !schemaReady),
+      },
+      {
+        id: 'transform',
+        title: isFa ? 'تحلیل تبدیل' : 'Transformation Analysis',
+        detail: transformActive
+          ? (isFa ? 'تحلیل تبدیل در حال اجرا است' : 'Transformation analysis in progress')
+          : sqlMsg
+            ? (isFa ? 'SQL تولید شد' : 'SQL generated')
+            : (isFa ? 'آماده تحلیل' : 'Ready to analyze'),
+        icon: GitBranch,
+        tone: 'violet',
+        status: statusFor(Boolean(sqlMsg) || Boolean(previewMsg), transformActive),
+      },
+      {
+        id: 'generate',
+        title: isFa ? 'تولید پایپ‌لاین' : 'Pipeline Generation',
+        detail: previewMsg
+          ? (isFa ? 'پیش‌نمایش DAG آماده است' : 'DAG preview is ready')
+          : (isFa ? 'هنوز DAG ساخته نشده' : 'No DAG generated yet'),
+        icon: Sparkles,
+        tone: 'indigo',
+        status: statusFor(Boolean(previewMsg), sending && chatMode === 'create_pipeline'),
+      },
+      {
+        id: 'validate',
+        title: isFa ? 'اعتبارسنجی' : 'Validation',
+        detail: previewValidation
+          ? previewValidation.valid
+            ? (isFa ? 'گراف معتبر است' : 'Graph validation passed')
+            : (isFa ? 'خطاهای اعتبارسنجی وجود دارد' : 'Validation issues found')
+          : (isFa ? 'منتظر گراف' : 'Waiting for a graph'),
+        icon: ShieldCheck,
+        tone: validationFailed ? 'red' : 'teal',
+        status: statusFor(Boolean(previewValidation?.valid), Boolean(previewMsg) && !previewValidation, validationFailed),
+      },
+      {
+        id: 'final',
+        title: isFa ? 'پایپ‌لاین نهایی' : 'Final Pipeline',
+        detail: created
+          ? (isFa ? 'پایپ‌لاین در فضای کاری ذخیره شد' : 'Pipeline saved to the workspace')
+          : (isFa ? 'پس از تأیید ساخته می‌شود' : 'Created after confirmation'),
+        icon: Workflow,
+        tone: 'green',
+        status: statusFor(created, Boolean(previewValidation?.valid) && !created),
+      },
+    ];
+  }, [messages, studioTab, context, createdMap, sending, chatMode, isFa]);
 
   const loadWorkspaceData = useCallback(async () => {
     try {
@@ -397,49 +510,45 @@ export function MeridianAiPage() {
   };
 
   return (
-    <div className="flex flex-col gap-3 min-h-[calc(100vh-140px)]">
-      {/* Compact Workspace Context Bar */}
-      <div className="rounded-[var(--gradian-radius-card)] border border-line bg-surface soft-surface-card px-4 py-2.5 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3 min-w-0">
-          <div className="w-8 h-8 rounded-[var(--gradian-radius-sm)] bg-accent-soft text-accent-ink flex items-center justify-center shrink-0">
-            <BrainCircuit className="w-4 h-4" strokeWidth={1.8} />
-          </div>
-          <div className="min-w-0">
-            <h1 className="text-[14px] font-semibold text-ink truncate">
-              {isFa ? 'هوش مصنوعی مریدین' : 'Meridian AI'}
-            </h1>
-            <p className="text-[11px] text-ink-muted truncate">
-              {context
-                ? `${context.connections.length} ${isFa ? 'اتصال' : 'connections'} · ${context.assetsCount} ${isFa ? 'دارایی' : 'assets'} · ${context.componentsCount} ${isFa ? 'کامپوننت' : 'components'}`
-                : isFa
-                  ? 'در حال بارگذاری محیط...'
-                  : 'Loading workspace context...'}
-              {status && (
-                <>
-                  {' · '}
-                  <span
-                    className={
-                      status.configured
-                        ? 'text-emerald-600 dark:text-emerald-400 font-medium'
-                        : 'text-amber-600 dark:text-amber-400 font-medium'
-                    }
-                  >
-                    {status.configured
-                      ? isFa
-                        ? 'مدل آماده'
-                        : 'AI connected'
-                      : isFa
-                        ? 'کلید AI تنظیم نشده'
-                        : 'AI provider unconfigured'}
-                  </span>
-                </>
-              )}
-            </p>
-          </div>
-        </div>
+    <div className="flex flex-col gap-5 min-h-[calc(100vh-140px)]">
+      <SectionHero
+        eyebrow={isFa ? 'فضای کاری هوشمند' : 'INTELLIGENT WORKSPACE'}
+        title={isFa ? 'هوش مصنوعی مریدین' : 'Meridian AI'}
+        description={
+          isFa
+            ? 'ایجاد و بهینه‌سازی پایپ‌لاین، تبدیل ویوهای SQL، تحلیل منابع داده و عیب‌یابی اجرا با زمینه واقعی فضای کاری.'
+            : 'Create and optimize pipelines, convert SQL views, inspect authorized data sources, and troubleshoot executions from live workspace context.'
+        }
+        counts={
+          context
+            ? visibleCounts([
+                {
+                  count: context.connections.length,
+                  singular: isFa ? 'اتصال' : 'connection',
+                  plural: isFa ? 'اتصال' : 'connections',
+                  tone: 'blue',
+                },
+                {
+                  count: context.assetsCount,
+                  singular: isFa ? 'دارایی' : 'asset',
+                  plural: isFa ? 'دارایی' : 'assets',
+                  tone: 'cyan',
+                },
+              ])
+            : undefined
+        }
+        icon={BrainCircuit}
+      >
+        <Timeline items={workflowItems} orientation="horizontal" size="sm" onDark />
+      </SectionHero>
 
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
-          {/* Active pipeline context selector */}
+      <div className="rounded-[var(--gradian-radius-card)] border border-line bg-surface soft-surface-card px-4 py-2.5 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2 min-w-0">
+          {studioTab === 'sql' && (
+            <Button size="sm" variant="secondary" onClick={() => setStudioTab('chat')}>
+              {isFa ? 'بازگشت' : 'Back'}
+            </Button>
+          )}
           <select
             aria-label={isFa ? 'پایپ‌لاین فعال' : 'Active pipeline context'}
             className="h-8 rounded-[var(--gradian-radius-sm)] border border-line bg-surface-subtle px-2.5 text-[12px] text-ink max-w-[200px] truncate focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500/30"
@@ -453,37 +562,11 @@ export function MeridianAiPage() {
               </option>
             ))}
           </select>
-
-          {/* Primary Studio Switcher */}
-          <div className="inline-flex rounded-full border border-line bg-surface-subtle p-0.5">
-            <button
-              type="button"
-              onClick={() => setStudioTab('chat')}
-              className={`px-3 py-1 rounded-full text-[12px] font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
-                studioTab === 'chat'
-                  ? 'bg-obsidian text-[var(--gradian-obsidian-fg)]'
-                  : 'text-ink-muted hover:text-ink'
-              }`}
-            >
-              {isFa ? 'دستیار ETL' : 'Copilot Chat'}
-            </button>
-            <button
-              type="button"
-              onClick={() => setStudioTab('sql')}
-              className={`px-3 py-1 rounded-full text-[12px] font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
-                studioTab === 'sql'
-                  ? 'bg-obsidian text-[var(--gradian-obsidian-fg)]'
-                  : 'text-ink-muted hover:text-ink'
-              }`}
-            >
-              {isFa ? 'ویو SQL ← پایپ‌لاین' : 'SQL View → Pipeline'}
-            </button>
-          </div>
-
-          <Button size="sm" variant="ghost" onClick={() => setSidebarOpen((v) => !v)} title="Toggle history">
-            <History className="w-3.5 h-3.5" strokeWidth={1.75} />
-          </Button>
         </div>
+
+        <Button size="sm" variant="ghost" onClick={() => setSidebarOpen((v) => !v)} title="Toggle history">
+          <History className="w-3.5 h-3.5" strokeWidth={1.75} />
+        </Button>
       </div>
 
       {/* Main Split Workspace */}
@@ -492,10 +575,13 @@ export function MeridianAiPage() {
         {sidebarOpen && studioTab === 'chat' && (
           <aside className="hidden md:flex flex-col w-60 shrink-0 rounded-[var(--gradian-radius-card)] border border-line bg-surface soft-surface-card overflow-hidden">
             <div className="p-3 border-b border-line-subtle">
-              <Button size="sm" variant="secondary" className="w-full" onClick={handleNewConversation}>
-                <MessageSquarePlus className="w-3.5 h-3.5" strokeWidth={1.75} />
-                {isFa ? 'گفتگوی جدید' : 'New Conversation'}
-              </Button>
+              <div className="flex justify-center">
+                <AddActionButton
+                  icon={MessageSquare}
+                  label={isFa ? 'گفتگوی جدید' : 'New Conversation'}
+                  onClick={handleNewConversation}
+                />
+              </div>
             </div>
             <div className="flex-1 overflow-y-auto p-2 space-y-1">
               {conversations.length === 0 ? (
@@ -634,11 +720,14 @@ export function MeridianAiPage() {
                                 mode="create"
                                 creating={creatingMsgId === msg.id}
                                 createdPipeline={createdMap[msg.id] ?? null}
-                                onCreatePipeline={() =>
-                                  void handleCreateFromPreview(
-                                    msg.id,
-                                    msg.payload as unknown as AiPipelinePreviewPayload,
-                                  )
+                                onCreatePipeline={
+                                  canCreatePipeline
+                                    ? () =>
+                                        void handleCreateFromPreview(
+                                          msg.id,
+                                          msg.payload as unknown as AiPipelinePreviewPayload,
+                                        )
+                                    : undefined
                                 }
                                 onModifyWithAi={() => {
                                   setChatMode('create_pipeline');
@@ -665,14 +754,20 @@ export function MeridianAiPage() {
                                 creating={creatingMsgId === msg.id}
                                 appliedDiff={msg.id in appliedDiffMap}
                                 canRevert={Boolean(appliedDiffMap[msg.id])}
-                                onApplyDiff={() =>
-                                  void handleApplyDiff(msg.id, msg.payload as unknown as AiPipelineDiffPayload)
+                                onApplyDiff={
+                                  canWritePipeline
+                                    ? () =>
+                                        void handleApplyDiff(msg.id, msg.payload as unknown as AiPipelineDiffPayload)
+                                    : undefined
                                 }
-                                onRevertDiff={() =>
-                                  void handleRevertDiff(
-                                    msg.id,
-                                    (msg.payload as unknown as AiPipelineDiffPayload).pipelineId,
-                                  )
+                                onRevertDiff={
+                                  canWritePipeline
+                                    ? () =>
+                                        void handleRevertDiff(
+                                          msg.id,
+                                          (msg.payload as unknown as AiPipelineDiffPayload).pipelineId,
+                                        )
+                                    : undefined
                                 }
                                 onOpenInDesigner={openPipelineInDesigner}
                               />
@@ -741,8 +836,10 @@ export function MeridianAiPage() {
                   {(
                     [
                       { id: 'auto', label: isFa ? 'هوشمند' : 'Auto' },
-                      { id: 'create_pipeline', label: isFa ? 'ایجاد پایپ‌لاین' : 'Create Pipeline' },
-                      ...(aiContextPipelineId
+                      ...(canCreatePipeline
+                        ? [{ id: 'create_pipeline', label: isFa ? 'ایجاد پایپ‌لاین' : 'Create Pipeline' }]
+                        : []),
+                      ...(aiContextPipelineId && canWritePipeline
                         ? [{ id: 'modify_pipeline', label: isFa ? 'ویرایش پایپ‌لاین فعال' : 'Modify Active' }]
                         : []),
                       { id: 'optimize_pipeline', label: isFa ? 'بهینه‌سازی' : 'Optimize' },

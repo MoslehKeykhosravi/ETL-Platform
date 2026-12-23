@@ -7,6 +7,7 @@ interface DialogProps {
   description?: string;
   onClose: () => void;
   children: React.ReactNode;
+  footer?: React.ReactNode;
   maxWidthClass?: string;
 }
 
@@ -16,6 +17,7 @@ export function Dialog({
   description,
   onClose,
   children,
+  footer,
   maxWidthClass = 'max-w-xl',
 }: DialogProps) {
   useEffect(() => {
@@ -59,6 +61,11 @@ export function Dialog({
           </button>
         </div>
         <div className="px-6 py-5 overflow-y-auto">{children}</div>
+        {footer && (
+          <div className="shrink-0 border-t border-line-subtle px-6 py-3 flex items-center justify-end gap-2">
+            {footer}
+          </div>
+        )}
       </div>
     </div>
   );

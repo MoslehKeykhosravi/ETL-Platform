@@ -8,6 +8,7 @@ import {
   ExternalLink,
   Eye,
   Loader2,
+  GitMerge,
   Pencil,
   Plus,
   RefreshCw,
@@ -23,6 +24,8 @@ import {
   type ComponentConfigField,
 } from '../../server/domain/component-registry';
 import { apiRequest } from '../../shared/api/client';
+import { downloadTableCsv } from '../../shared/lib/export-table';
+import { useTableState } from '../../shared/lib/use-table-state';
 import type {
   ConnectionDTO,
   DiscoveryObjectType,
@@ -33,6 +36,8 @@ import type { GraphValidationIssue } from '../../server/domain/dag-engine';
 import { Button } from '../../shared/ui/Button';
 import { CONNECTOR_LABELS, ConnectorIcon, normalizeConnectorType, ObjectTypeIcon } from '../../shared/ui/ConnectorIcon';
 import {
+  AddActionButton,
+  AddActionGlyph,
   Table,
   TableBody,
   TableCell,
@@ -40,7 +45,10 @@ import {
   TableHead,
   TableHeaderCell,
   TableIdCell,
+  TablePagination,
   TableRow,
+  TableState,
+  TableToolbar,
 } from '../../shared/ui/DataTable';
 import { Field, inputClass } from '../../shared/ui/FormPrimitives';
 import { InlineEditActions } from '../../shared/ui/InlineEditActions';
@@ -227,6 +235,21 @@ export function NodeConfigPanel({
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [previewCols, setPreviewCols] = useState<string[]>([]);
   const [previewRows, setPreviewRows] = useState<Array<Record<string, unknown>>>([]);
+  type PreviewTableRow = { __id: number } & Record<string, unknown>;
+  const previewTableRows = useMemo(
+    () => previewRows.map((row, idx) => ({ __id: idx + 1, ...row }) as PreviewTableRow),
+    [previewRows],
+  );
+  const previewTable = useTableState<PreviewTableRow, string>({
+    rows: previewTableRows,
+    searchText: (row) => previewCols.map((col) => String(row[col] ?? '')).join(' '),
+    sortValue: (row, key) => {
+      if (key === 'id') return Number(row.__id);
+      return String(row[key] ?? '');
+    },
+    initialSort: 'id',
+    pageSize: 10,
+  });
   const [editingLabel, setEditingLabel] = useState(false);
   const [draftLabel, setDraftLabel] = useState(node.data.label);
 
@@ -901,8 +924,8 @@ export function NodeConfigPanel({
                     setEditingLabel(false);
                   }}
                   disabled={!draftLabel.trim()}
-                  saveLabel="Save node name"
-                  cancelLabel="Cancel rename"
+                  saveLabel="Apply"
+                  cancelLabel="Cancel"
                 />
               </div>
             ) : (
@@ -1276,15 +1299,12 @@ export function NodeConfigPanel({
                             onChange={(e) => setManualSchema(e.target.value)}
                             className="flex-1 px-2 py-1.5 text-xs font-mono rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
                           />
-                          <Button
-                            size="sm"
-                            variant="secondary"
+                          <AddActionButton
+                            icon={Database}
+                            label="Queue object"
                             disabled={!manualName.trim()}
                             onClick={addManualObjectToSelection}
-                          >
-                            <Plus className="w-3.5 h-3.5" />
-                            Queue
-                          </Button>
+                          />
                         </div>
                       </div>
 
@@ -1340,7 +1360,7 @@ export function NodeConfigPanel({
               disabled={selectedObjectsList.length === 0 || !selectedConnectionId || !selectedDatabase}
               onClick={confirmSelectedObjects}
             >
-              <Database className="w-3.5 h-3.5" />
+              <AddActionGlyph icon={Database} />
               Add Selected ({selectedObjectsList.length})
             </Button>
           </div>
@@ -1840,27 +1860,72 @@ export function NodeConfigPanel({
                 )}
 
                 {previewCols.length > 0 && previewRows.length > 0 && (
-                  <TableContainer className="max-h-56 overflow-y-auto">
+                  <TableContainer
+                    toolbar={
+                      <TableToolbar
+                        className="!border-0 !rounded-none !shadow-none !bg-transparent !p-0"
+                        searchValue={previewTable.search}
+                        onSearchChange={previewTable.onSearchChange}
+                        searchPlaceholder="Search preview rows..."
+                      />
+                    }
+                    footer={
+                      <TablePagination
+                        page={previewTable.page}
+                        pageSize={previewTable.pageSize}
+                        totalItems={previewTable.filtered.length}
+                        onPageChange={previewTable.setPage}
+                        onPageSizeChange={previewTable.setPageSize}
+                        exportLabel="Export displayed preview rows"
+                        onExport={() =>
+                          downloadTableCsv(
+                            'node-sample-preview',
+                            ['ID', ...previewCols],
+                            previewTable.pageRows.map((row) => [
+                              row.__id,
+                              ...previewCols.map((col) => (row[col] == null ? 'NULL' : String(row[col]))),
+                            ]),
+                          )
+                        }
+                      />
+                    }
+                  >
                     <Table>
                       <TableHead>
                         <tr>
-                          <TableHeaderCell className="w-[56px]">ID</TableHeaderCell>
+                          <TableHeaderCell
+                            className="w-[56px]"
+                            sortDir={previewTable.sortKey === 'id' ? previewTable.sortDir : null}
+                            onSort={() => previewTable.toggleSort('id')}
+                          >
+                            ID
+                          </TableHeaderCell>
                           {previewCols.map((col) => (
-                            <TableHeaderCell key={col}>{col}</TableHeaderCell>
+                            <TableHeaderCell
+                              key={col}
+                              sortDir={previewTable.sortKey === col ? previewTable.sortDir : null}
+                              onSort={() => previewTable.toggleSort(col)}
+                            >
+                              {col}
+                            </TableHeaderCell>
                           ))}
                         </tr>
                       </TableHead>
                       <TableBody>
-                        {previewRows.map((row, idx) => (
-                          <TableRow key={idx}>
-                            <TableIdCell id={idx + 1} />
-                            {previewCols.map((col) => (
-                              <TableCell key={col} mono className="whitespace-nowrap max-w-[180px] truncate">
-                                {row[col] == null ? 'NULL' : String(row[col])}
-                              </TableCell>
-                            ))}
-                          </TableRow>
-                        ))}
+                        {previewTable.pageRows.length === 0 ? (
+                          <TableState colSpan={previewCols.length + 1}>No preview rows match this search.</TableState>
+                        ) : (
+                          previewTable.pageRows.map((row) => (
+                            <TableRow key={String(row.__id)}>
+                              <TableIdCell id={Number(row.__id)} />
+                              {previewCols.map((col) => (
+                                <TableCell key={col} mono className="whitespace-nowrap max-w-[180px] truncate">
+                                  {row[col] == null ? 'NULL' : String(row[col])}
+                                </TableCell>
+                              ))}
+                            </TableRow>
+                          ))
+                        )}
                       </TableBody>
                     </Table>
                   </TableContainer>
@@ -2011,10 +2076,12 @@ export function NodeConfigPanel({
                             { leftColumn: '', operator: '=', rightColumn: '' },
                           ])
                         }
-                        className="inline-flex items-center gap-1 text-[11px] font-medium text-violet-700 dark:text-violet-400 hover:underline cursor-pointer"
+                        className="inline-flex items-center gap-1 text-ink-muted hover:text-ink cursor-pointer"
+                        title="Add Condition"
+                        aria-label="Add Condition"
                       >
-                        <Plus className="w-3 h-3" />
-                        Add Condition
+                        <Plus className="w-3 h-3" strokeWidth={1.9} />
+                        <GitMerge className="w-3 h-3" strokeWidth={1.7} />
                       </button>
                     </div>
 

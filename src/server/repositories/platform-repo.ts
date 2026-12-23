@@ -97,9 +97,11 @@ export async function findUserByUsername(username: string) {
     const rows = await db
       .select()
       .from(users)
-      .where(sql`LOWER(${users.username}) = ${normalized}`)
-      .limit(1);
-    return rows[0] ?? null;
+      .where(normalized.includes('@')
+        ? sql`LOWER(${users.email}) = ${normalized} AND ${users.username} IS NOT NULL`
+        : sql`LOWER(${users.username}) = ${normalized}`)
+      .limit(2);
+    return rows.length === 1 ? rows[0] : null;
   } catch (error) {
     throw sanitizeDbError('findUserByUsername', error);
   }
@@ -1431,7 +1433,7 @@ export async function listUsers(scope?: TenantScopeFilter) {
 
     return filtered.map((row) => ({
       ...sanitizeUserRow(row),
-      memberships: membershipMap.get(row.id) ?? [],
+      memberships: (membershipMap.get(row.id) ?? []).filter(m => !scope || scope.mode === 'all' || scope.tenantIds.includes(m.tenantId)),
       lastLoginAt: row.lastLoginAt ? row.lastLoginAt.toISOString() : null,
       createdAt: row.createdAt.toISOString(),
     }));
@@ -1533,7 +1535,7 @@ export async function replaceUserTenantAssignments(
   allowedTenantIds?: readonly number[],
 ) {
   try {
-    return await db.transaction(async (tx) => {
+    await db.transaction(async (tx) => {
       if (allowedTenantIds) {
         if (allowedTenantIds.length > 0) {
           await tx
@@ -1558,8 +1560,9 @@ export async function replaceUserTenantAssignments(
           })),
         );
       }
-      return getUserTenantMemberships(userId);
     });
+    const memberships = await getUserTenantMemberships(userId);
+    return memberships.filter(m => !allowedTenantIds || allowedTenantIds.includes(m.tenantId));
   } catch (error) {
     throw sanitizeDbError('replaceUserTenantAssignments', error);
   }
@@ -2134,12 +2137,13 @@ export async function saveDriftPollState(state: DriftPollState, actorEmail: stri
 export async function resolveSchemaChange(
   id: number,
   resolutionStatus: 'open' | 'approved' | 'blocked',
+  scope: TenantScopeFilter,
 ) {
   try {
     const [updated] = await db
       .update(schemaChanges)
       .set({ resolutionStatus })
-      .where(eq(schemaChanges.id, id))
+      .where(and(eq(schemaChanges.id, id), buildTenantScopeCondition(schemaChanges.tenantId, scope)))
       .returning();
     if (!updated) return null;
     return {

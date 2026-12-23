@@ -1,20 +1,26 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Activity, CalendarRange, RefreshCw, ShieldAlert, TerminalSquare } from 'lucide-react';
+import { Activity, CalendarRange, ShieldAlert, TerminalSquare } from 'lucide-react';
 import { apiRequest } from '../../shared/api/client';
 import { DEMO_EXECUTIONS, DEMO_PIPELINES } from '../../shared/api/demo-seed';
 import { DEMO_NODE_EXECUTIONS } from '../../shared/api/demo-seed-enterprise';
 import { useApp } from '../../shared/lib/app-context';
+import { downloadTableCsv } from '../../shared/lib/export-table';
 import { formatDateTime, formatDuration, formatNumber } from '../../shared/lib/format';
 import { useEntityTags } from '../../shared/lib/use-entity-tags';
 import type { NodeExecutionDTO } from '../../shared/types/enterprise';
 import type { ExecutionDTO, PipelineDTO } from '../../shared/types/platform';
 import { Button } from '../../shared/ui/Button';
+import { PipelineComponentIcon } from '../designer/component-icons';
+import { PIPELINE_ROLE_TONES, SEMANTIC_TONES } from '../../shared/ui/semantic-colors';
 import {
+  RefreshIconButton,
   SegmentedTabs,
   Table,
   TableBody,
   TableCell,
   TableContainer,
+  TableEntityGrid,
+  TableEntityGridCard,
   TableHead,
   TableHeaderCell,
   TableIdCell,
@@ -25,23 +31,28 @@ import {
 } from '../../shared/ui/DataTable';
 import { Drawer } from '../../shared/ui/Dialog';
 import { EmptyState } from '../../shared/ui/FormPrimitives';
-import { SectionHero } from '../../shared/ui/SectionHero';
+import { SectionHero, visibleCountLabel } from '../../shared/ui/SectionHero';
 import { SelectDropdown } from '../../shared/ui/SelectDropdown';
 import { StatusLabel } from '../../shared/ui/StatusLabel';
-import { TagFilterBar, TagList, TagPicker } from '../../shared/ui/TagManager';
+import { TagFilterBar } from '../../shared/ui/TagManager';
 import { BackfillModal } from '../pipelines/BackfillModal';
 import { CdcStreamsSection } from './CdcStreamsSection';
 import { CheckpointsSection } from './CheckpointsSection';
 
 export function ExecutionsPage() {
-  const { isLiveMode, locale, globalSearch, navigate, t } = useApp();
+  const { isLiveMode, locale, globalSearch, navigate, t, can, canAccessRoute, activeTenantId } = useApp();
+  const canReadPipelines = can('pipeline:read');
+  const canBackfill = canReadPipelines && can('execution:trigger');
+  const canViewCheckpoints = can('audit:read');
+  const canViewLogs = canAccessRoute('monitoring');
   const [nodeExecs, setNodeExecs] = useState<NodeExecutionDTO[]>([]);
   const [activeTab, setActiveTab] = useState<'runs' | 'checkpoints' | 'cdc'>('runs');
   const [executions, setExecutions] = useState<ExecutionDTO[]>([]);
   const [pipelines, setPipelines] = useState<PipelineDTO[]>([]);
   const [statusFilter, setStatusFilter] = useState('all');
   const [localSearch, setLocalSearch] = useState('');
-  const [sortKey, setSortKey] = useState<'id' | 'code' | 'rowsLoaded' | 'durationMs'>('id');
+  const [viewMode, setViewMode] = useState<'table' | 'grid'>('table');
+  const [sortKey, setSortKey] = useState<'id' | 'code' | 'pipeline' | 'trigger' | 'status' | 'rowsExtracted' | 'rowsLoaded' | 'durationMs'>('id');
   const [sortDir, setSortDir] = useState<SortDirection>('desc');
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(10);
@@ -51,16 +62,19 @@ export function ExecutionsPage() {
   const load = () => {
     if (!isLiveMode) {
       setExecutions(DEMO_EXECUTIONS);
-      setPipelines(DEMO_PIPELINES);
+      setPipelines(canReadPipelines ? DEMO_PIPELINES : []);
       return;
     }
+    const tenantQuery = typeof activeTenantId === 'number' ? `?tenantId=${activeTenantId}` : '';
     Promise.all([
-      apiRequest<{ executions: ExecutionDTO[] }>('/executions'),
-      apiRequest<{ pipelines: PipelineDTO[] }>('/pipelines'),
+      apiRequest<{ executions: ExecutionDTO[] }>(`/executions${tenantQuery}`),
+      canReadPipelines
+        ? apiRequest<{ pipelines: PipelineDTO[] }>(`/pipelines${tenantQuery}`).catch(() => null)
+        : null,
     ])
       .then(([eRes, pRes]) => {
         setExecutions(eRes.executions);
-        setPipelines(pRes.pipelines);
+        setPipelines(pRes?.pipelines ?? []);
       })
       .catch(() => {
         setExecutions([]);
@@ -70,21 +84,15 @@ export function ExecutionsPage() {
 
   useEffect(() => {
     load();
-  }, [isLiveMode]);
+  }, [isLiveMode, activeTenantId, canReadPipelines]);
 
   const executionIds = useMemo(() => executions.map((e) => e.id), [executions]);
-  const {
-    availableTags,
-    selectedTagId,
-    setSelectedTagId,
-    getTagsFor,
-    matchesTagFilter,
-    createTag,
-    assignTag,
-    unassignTag,
-  } = useEntityTags('execution', executionIds);
+  const { availableTags, selectedTagId, setSelectedTagId, matchesTagFilter } = useEntityTags(
+    'execution',
+    executionIds,
+  );
 
-  const toggleSort = (key: 'id' | 'code' | 'rowsLoaded' | 'durationMs') => {
+  const toggleSort = (key: typeof sortKey) => {
     if (sortKey !== key) {
       setSortKey(key);
       setSortDir('desc');
@@ -109,6 +117,10 @@ export function ExecutionsPage() {
     .sort((a, b) => {
       const dir = sortDir === 'desc' ? -1 : 1;
       if (sortKey === 'id') return (a.id - b.id) * dir;
+      if (sortKey === 'pipeline') return (a.pipelineName ?? a.pipelineCode ?? '').localeCompare(b.pipelineName ?? b.pipelineCode ?? '') * dir;
+      if (sortKey === 'trigger') return a.triggerType.localeCompare(b.triggerType) * dir;
+      if (sortKey === 'status') return a.status.localeCompare(b.status) * dir;
+      if (sortKey === 'rowsExtracted') return (a.rowsExtracted - b.rowsExtracted) * dir;
       if (sortKey === 'rowsLoaded') return (a.rowsLoaded - b.rowsLoaded) * dir;
       if (sortKey === 'durationMs') return ((a.durationMs ?? 0) - (b.durationMs ?? 0)) * dir;
       return a.executionCode.localeCompare(b.executionCode) * dir;
@@ -121,9 +133,9 @@ export function ExecutionsPage() {
         eyebrow={locale === 'fa' ? 'عملیات اجرا' : 'OPERATIONS'}
         title={t.nav.executions}
         description="Persisted execution instances, checkpoints, row reconciliation, and CDC log readers."
-        countLabel={`${formatNumber(executions.length, locale)} runs`}
+        countLabel={visibleCountLabel([{ count: executions.length, singular: 'run' }])}
         icon={Activity}
-        actions={
+        actions={canBackfill &&
           <Button size="sm" variant="primary" onClick={() => setBackfillOpen(true)}>
             <CalendarRange className="w-3.5 h-3.5" />
             Historical Backfill
@@ -138,13 +150,13 @@ export function ExecutionsPage() {
           onChange={(tab) => setActiveTab(tab)}
           options={[
             { id: 'runs', label: 'Execution Runs', count: executions.length },
-            { id: 'checkpoints', label: 'Checkpoints & Recovery' },
+            ...(canViewCheckpoints ? [{ id: 'checkpoints' as const, label: 'Checkpoints & Recovery' }] : []),
             { id: 'cdc', label: 'CDC Log Readers' },
           ]}
         />
       </div>
 
-      {activeTab === 'checkpoints' ? (
+      {activeTab === 'checkpoints' && canViewCheckpoints ? (
         <CheckpointsSection />
       ) : activeTab === 'cdc' ? (
         <CdcStreamsSection pipelines={pipelines} />
@@ -152,7 +164,6 @@ export function ExecutionsPage() {
         <div className="space-y-4 min-w-0 max-w-full">
           <TableContainer
             toolbar={
-              <div className="flex flex-col gap-3">
                 <TableToolbar
                   className="!border-0 !rounded-none !shadow-none !bg-transparent !p-0"
                   searchValue={localSearch}
@@ -161,7 +172,10 @@ export function ExecutionsPage() {
                     setPage(1);
                   }}
                   searchPlaceholder="Search executions by ID, code, or pipeline..."
+                  viewMode={viewMode === 'grid' ? 'grid' : 'list'}
+                  onViewModeChange={(mode) => setViewMode(mode === 'grid' ? 'grid' : 'table')}
                   filters={
+                    <div className="flex flex-wrap items-center gap-2.5">
                     <SelectDropdown
                       size="sm"
                       ariaLabel="Filter executions by status"
@@ -180,29 +194,26 @@ export function ExecutionsPage() {
                       ]}
                       className="min-w-[170px]"
                     />
+                    <TagFilterBar
+                      tags={availableTags}
+                      selectedTagId={selectedTagId}
+                      onSelect={(id) => {
+                        setSelectedTagId(id);
+                        setPage(1);
+                      }}
+                    />
+                    </div>
                   }
                   actions={
                     <>
-                      <Button size="sm" variant="secondary" onClick={load}>
-                        <RefreshCw className="w-3.5 h-3.5" />
-                        Refresh
-                      </Button>
-                      <Button size="sm" variant="primary" onClick={() => setBackfillOpen(true)}>
+                      {canBackfill && <Button size="sm" variant="secondary" onClick={() => setBackfillOpen(true)}>
                         <CalendarRange className="w-3.5 h-3.5" />
                         Backfill
-                      </Button>
+                      </Button>}
+                      <RefreshIconButton label="Refresh executions" onClick={load} />
                     </>
                   }
                 />
-                <TagFilterBar
-                  tags={availableTags}
-                  selectedTagId={selectedTagId}
-                  onSelect={(id) => {
-                    setSelectedTagId(id);
-                    setPage(1);
-                  }}
-                />
-              </div>
             }
             footer={
               filtered.length > 0 ? (
@@ -215,16 +226,60 @@ export function ExecutionsPage() {
                     setPageSize(n);
                     setPage(1);
                   }}
+                  onExport={() =>
+                    downloadTableCsv(
+                      'executions',
+                      ['ID', 'Code', 'Pipeline', 'Trigger', 'Status', 'Extracted', 'Loaded', 'Duration'],
+                      filtered.map((exe) => [
+                        exe.id,
+                        exe.executionCode,
+                        exe.pipelineName ?? exe.pipelineCode ?? '',
+                        exe.triggerType,
+                        exe.status,
+                        exe.rowsExtracted,
+                        exe.rowsLoaded,
+                        exe.durationMs,
+                      ]),
+                    )
+                  }
+                  exportLabel="Export displayed executions"
                 />
               ) : undefined
             }
           >
             {filtered.length === 0 ? (
               <EmptyState
-                title={t.common.noResults}
+                title={executions.length === 0 && !q && statusFilter === 'all' && !selectedTagId ? 'No executions yet' : t.common.noResults}
                 description="Execution records will appear here once pipelines are triggered or backfilled."
                 icon={Activity}
               />
+            ) : viewMode === 'grid' ? (
+              <TableEntityGrid>
+                {paged.map((exe) => (
+                  <TableEntityGridCard
+                    key={exe.id}
+                    selected={selected?.id === exe.id}
+                    onClick={() => {
+                      setSelected(exe);
+                      if (!isLiveMode) {
+                        setNodeExecs(DEMO_NODE_EXECUTIONS);
+                      } else {
+                        apiRequest<{ nodes: NodeExecutionDTO[] }>(`/executions/${exe.id}/nodes`)
+                          .then((res) => setNodeExecs(res.nodes))
+                          .catch(() => setNodeExecs([]));
+                      }
+                    }}
+                    title={exe.executionCode}
+                    subtitle={`#${exe.id} · ${exe.pipelineName ?? exe.pipelineCode ?? `#${exe.pipelineId}`}`}
+                    status={<StatusLabel status={exe.status} />}
+                    meta={
+                      <p className="text-ink-muted tabular-nums">
+                        {formatNumber(exe.rowsLoaded, locale)} loaded · {formatDuration(exe.durationMs)}
+                      </p>
+                    }
+                  />
+                ))}
+              </TableEntityGrid>
             ) : (
               <Table>
                 <TableHead>
@@ -233,13 +288,24 @@ export function ExecutionsPage() {
                       ID
                     </TableHeaderCell>
                     <TableHeaderCell sortDir={sortKey === 'code' ? sortDir : null} onSort={() => toggleSort('code')}>
-                      Execution
+                      Code
                     </TableHeaderCell>
-                    <TableHeaderCell>Pipeline / Stage</TableHeaderCell>
-                    <TableHeaderCell>Trigger</TableHeaderCell>
-                    <TableHeaderCell>Tags</TableHeaderCell>
-                    <TableHeaderCell>Status</TableHeaderCell>
-                    <TableHeaderCell align="end">Extracted</TableHeaderCell>
+                    <TableHeaderCell sortDir={sortKey === 'pipeline' ? sortDir : null} onSort={() => toggleSort('pipeline')}>
+                      Pipeline / Stage
+                    </TableHeaderCell>
+                    <TableHeaderCell sortDir={sortKey === 'trigger' ? sortDir : null} onSort={() => toggleSort('trigger')}>
+                      Trigger
+                    </TableHeaderCell>
+                    <TableHeaderCell sortDir={sortKey === 'status' ? sortDir : null} onSort={() => toggleSort('status')}>
+                      Status
+                    </TableHeaderCell>
+                    <TableHeaderCell
+                      align="end"
+                      sortDir={sortKey === 'rowsExtracted' ? sortDir : null}
+                      onSort={() => toggleSort('rowsExtracted')}
+                    >
+                      Extracted
+                    </TableHeaderCell>
                     <TableHeaderCell
                       align="end"
                       sortDir={sortKey === 'rowsLoaded' ? sortDir : null}
@@ -258,7 +324,6 @@ export function ExecutionsPage() {
                 </TableHead>
                 <TableBody>
                   {paged.map((exe) => {
-                    const rowTags = getTagsFor(exe.id);
                     return (
                       <TableRow
                         key={exe.id}
@@ -287,26 +352,6 @@ export function ExecutionsPage() {
                         </TableCell>
                         <TableCell className="text-xs text-ink-muted whitespace-nowrap">
                           {exe.triggerType} · {exe.workerId ?? 'unassigned'}
-                        </TableCell>
-                        <TableCell className="min-w-[130px]">
-                          <div className="flex items-center gap-1 flex-wrap" onClick={(e) => e.stopPropagation()}>
-                            <TagList
-                              tags={rowTags}
-                              maxVisible={2}
-                              emptyLabel=""
-                              onRemove={(tag) => void unassignTag(tag.id, 'execution', exe.id)}
-                            />
-                            <TagPicker
-                              entityType="execution"
-                              entityId={exe.id}
-                              availableTags={availableTags}
-                              assignedTags={rowTags}
-                              onAssign={assignTag}
-                              onUnassign={unassignTag}
-                              onCreateTag={createTag}
-                              align="start"
-                            />
-                          </div>
                         </TableCell>
                         <TableCell className="whitespace-nowrap">
                           <StatusLabel status={exe.status} />
@@ -386,14 +431,14 @@ export function ExecutionsPage() {
             )}
 
             <div className="flex flex-wrap gap-2">
-              <Button size="sm" variant="secondary" onClick={() => navigate('quarantine')}>
+              {canAccessRoute('quarantine') && <Button size="sm" variant="secondary" onClick={() => navigate('quarantine')}>
                 <ShieldAlert className="w-3.5 h-3.5" />
                 Inspect Quarantined Rows
-              </Button>
-              <Button size="sm" variant="secondary" onClick={() => navigate('monitoring')}>
+              </Button>}
+              {canViewLogs && <Button size="sm" variant="secondary" onClick={() => navigate('monitoring')}>
                 <TerminalSquare className="w-3.5 h-3.5" />
                 Open Filtered Logs
-              </Button>
+              </Button>}
             </div>
 
             {nodeExecs.length > 0 && (
@@ -401,15 +446,26 @@ export function ExecutionsPage() {
                 <h3 className="font-semibold text-slate-900 dark:text-slate-100">
                   Node-Level Execution Timeline
                 </h3>
-                <div className="space-y-2">
-                  {nodeExecs.map((ne) => (
-                    <div
+                <ol className="space-y-0">
+                  {nodeExecs.map((ne, index) => {
+                    const tone = SEMANTIC_TONES[PIPELINE_ROLE_TONES[ne.category] ?? 'slate'];
+                    return (
+                    <li
                       key={ne.id}
-                      onClick={() => navigate('monitoring')}
-                      className="rounded-lg border border-slate-200 dark:border-slate-800 p-2.5 hover:border-violet-400 cursor-pointer space-y-1"
+                      onClick={canViewLogs ? () => navigate('monitoring') : undefined}
+                      className={`flex items-start gap-3 ${canViewLogs ? 'cursor-pointer' : ''}`}
                     >
+                      <div className="flex flex-col items-center shrink-0">
+                        <span className={`rounded-full ${tone.iconCircle} p-0.5`}>
+                          <PipelineComponentIcon componentId={ne.componentId} category={ne.category} size="sm" />
+                        </span>
+                        {index < nodeExecs.length - 1 && (
+                          <span className="w-px flex-1 min-h-[16px] bg-line mt-1" aria-hidden="true" />
+                        )}
+                      </div>
+                      <div className="flex-1 min-w-0 rounded-2xl border border-line bg-surface-subtle/50 p-2.5 hover:border-violet-400 space-y-1 mb-2">
                       <div className="flex items-center justify-between gap-2">
-                        <span className="font-medium text-slate-800 dark:text-slate-200">{ne.nodeLabel}</span>
+                        <span className="font-medium text-ink">{ne.nodeLabel}</span>
                         <StatusLabel status={ne.status} />
                       </div>
                       <div className="flex flex-wrap gap-x-3 gap-y-0.5 font-mono text-[10px] text-slate-500 tabular-nums">
@@ -427,9 +483,11 @@ export function ExecutionsPage() {
                       {ne.errorMessage && (
                         <p className="text-[10px] text-red-700 dark:text-red-400">{ne.errorMessage}</p>
                       )}
-                    </div>
-                  ))}
-                </div>
+                      </div>
+                    </li>
+                    );
+                  })}
+                </ol>
               </div>
             )}
           </div>
@@ -437,7 +495,7 @@ export function ExecutionsPage() {
       </Drawer>
 
       <BackfillModal
-        open={backfillOpen}
+        open={canBackfill && backfillOpen}
         pipeline={null}
         pipelines={pipelines}
         onClose={() => setBackfillOpen(false)}

@@ -18,15 +18,19 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8.3.0"]
-duckdb = ["duckdb>=1.1.0"]
+duckdb = ["duckdb==2.0.1"]
 sqlserver-pyodbc = ["pyodbc>=5.1.0"]
-postgres = ["psycopg[binary]>=3.2.0"]
+sqlserver-adbc = ["adbc-driver-manager>=1.2.0"]
+postgres = ["psycopg[binary]>=3.2.0", "adbc-driver-postgresql>=1.2.0"]
 mysql = ["pymysql>=1.1.0"]
 pandas = ["pandas>=2.2.0"]
+excel = ["openpyxl>=3.1.0"]
 all-connectors = [
-  "duckdb>=1.1.0",
+  "duckdb==2.0.1",
   "pyodbc>=5.1.0",
   "psycopg[binary]>=3.2.0",
   "pymysql>=1.1.0",
   "pandas>=2.2.0",
+  "openpyxl>=3.1.0",
+  "adbc-driver-postgresql>=1.2.0",
 ]

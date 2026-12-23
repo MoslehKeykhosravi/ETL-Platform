@@ -3,6 +3,8 @@ import { ArrowRight, GitFork, Play } from 'lucide-react';
 import { apiRequest } from '../../shared/api/client';
 import { DEMO_COLUMN_LINEAGE } from '../../shared/api/demo-seed';
 import { useApp } from '../../shared/lib/app-context';
+import { downloadTableCsv } from '../../shared/lib/export-table';
+import { useTableState } from '../../shared/lib/use-table-state';
 import {
   parseSqlColumnLineage,
   traceColumnImpact,
@@ -15,10 +17,14 @@ import {
   TableBody,
   TableCell,
   TableContainer,
+  TableEntityGrid,
+  TableEntityGridCard,
   TableHead,
   TableHeaderCell,
   TableIdCell,
   TableRow,
+  TablePagination,
+  TableState,
   TableToolbar,
 } from '../../shared/ui/DataTable';
 import { Panel } from '../../shared/ui/Panel';
@@ -47,6 +53,7 @@ export function LineageSection() {
   const [parsedEdges, setParsedEdges] = useState<ColumnLineageEdge[]>([]);
   const [parseError, setParseError] = useState<string | null>(null);
   const [parsing, setParsing] = useState(false);
+  const [viewMode, setViewMode] = useState<'table' | 'grid'>('table');
   const [lineageRecords, setLineageRecords] = useState<LineageRecordDTO[]>(() =>
     isLiveMode ? [] : DEMO_LINEAGE_RECORDS,
   );
@@ -99,6 +106,39 @@ export function LineageSection() {
     const pool = parsedEdges.length > 0 ? [...edges, ...parsedEdges] : edges;
     return traceColumnImpact(pool, selectedEdge.sourceTable, selectedEdge.sourceColumn);
   }, [edges, parsedEdges, selectedEdge]);
+
+  const edgesTable = useTableState<ColumnLineageEdge, 'id' | 'source' | 'transform' | 'target'>({
+    rows: edges,
+    searchText: (edge) =>
+      `${edge.id} ${edge.sourceTable} ${edge.sourceColumn} ${edge.targetTable} ${edge.targetColumn} ${edge.transformType} ${edge.expression}`,
+    sortValue: (edge, key) => {
+      if (key === 'id') return edge.id;
+      if (key === 'source') return `${edge.sourceTable} ${edge.sourceColumn}`;
+      if (key === 'transform') return edge.transformType;
+      return `${edge.targetTable} ${edge.targetColumn}`;
+    },
+    initialSort: 'id',
+    initialDir: 'asc',
+  });
+
+  const parsedEdgesTable = useTableState<
+    ColumnLineageEdge,
+    'id' | 'sourceTable' | 'sourceColumn' | 'transform' | 'targetColumn' | 'expression'
+  >({
+    rows: parsedEdges,
+    searchText: (edge) =>
+      `${edge.id} ${edge.sourceTable} ${edge.sourceColumn} ${edge.targetTable} ${edge.targetColumn} ${edge.transformType} ${edge.expression}`,
+    sortValue: (edge, key) => {
+      if (key === 'id') return edge.id;
+      if (key === 'sourceTable') return edge.sourceTable;
+      if (key === 'sourceColumn') return edge.sourceColumn;
+      if (key === 'transform') return edge.transformType;
+      if (key === 'targetColumn') return edge.targetColumn;
+      return edge.expression;
+    },
+    initialSort: 'targetColumn',
+    initialDir: 'asc',
+  });
 
   const handleParseSql = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -212,27 +252,99 @@ export function LineageSection() {
             <TableToolbar
               className="!border-0 !rounded-none !shadow-none !bg-transparent !p-0"
               title="Column-Level Lineage Edges"
+              searchValue={edgesTable.search}
+              onSearchChange={edgesTable.onSearchChange}
+              searchPlaceholder="Search lineage edges..."
+              viewMode={viewMode === 'grid' ? 'grid' : 'list'}
+              onViewModeChange={(mode) => setViewMode(mode === 'grid' ? 'grid' : 'table')}
             />
           }
+          footer={
+            edges.length > 0 ? (
+              <TablePagination
+                page={edgesTable.page}
+                pageSize={edgesTable.pageSize}
+                totalItems={edgesTable.filtered.length}
+                onPageChange={edgesTable.setPage}
+                onPageSizeChange={edgesTable.setPageSize}
+                exportLabel="Export displayed lineage edges"
+                onExport={() =>
+                  downloadTableCsv(
+                    'column-lineage-edges',
+                    ['ID', 'Source', 'Transform', 'Target', 'Expression'],
+                    edgesTable.pageRows.map((edge) => [
+                      edge.id,
+                      `${edge.sourceTable}.${edge.sourceColumn}`,
+                      edge.transformType,
+                      `${edge.targetTable}.${edge.targetColumn}`,
+                      edge.expression,
+                    ]),
+                  )
+                }
+              />
+            ) : undefined
+          }
         >
+          {viewMode === 'grid' ? (
+            <TableEntityGrid>
+              {edgesTable.pageRows.length === 0 ? (
+                <p className="col-span-full px-5 py-10 text-center text-xs text-ink-muted">
+                  {edges.length === 0
+                    ? 'No column lineage edges derived yet. Register metadata assets or parse a SQL SELECT below.'
+                    : 'No lineage edges match this search.'}
+                </p>
+              ) : (
+              edgesTable.pageRows.map((edge) => (
+                <TableEntityGridCard
+                  key={edge.id}
+                  selected={selectedEdge?.id === edge.id}
+                  onClick={() => setSelectedEdge(edge)}
+                  title={edge.targetColumn}
+                  subtitle={`${edge.sourceColumn} → ${edge.targetColumn}`}
+                  meta={<p className="capitalize text-ink-muted">{edge.transformType.replace(/_/g, ' ')}</p>}
+                />
+              )))}
+            </TableEntityGrid>
+          ) : (
           <Table>
             <TableHead>
               <tr>
-                <TableHeaderCell className="w-[88px]">ID</TableHeaderCell>
-                <TableHeaderCell>Source Column</TableHeaderCell>
-                <TableHeaderCell>Transform</TableHeaderCell>
-                <TableHeaderCell>Target Column &amp; Expression</TableHeaderCell>
+                <TableHeaderCell
+                  className="w-[88px]"
+                  sortDir={edgesTable.sortKey === 'id' ? edgesTable.sortDir : null}
+                  onSort={() => edgesTable.toggleSort('id')}
+                >
+                  ID
+                </TableHeaderCell>
+                <TableHeaderCell
+                  sortDir={edgesTable.sortKey === 'source' ? edgesTable.sortDir : null}
+                  onSort={() => edgesTable.toggleSort('source')}
+                >
+                  Source Column
+                </TableHeaderCell>
+                <TableHeaderCell
+                  sortDir={edgesTable.sortKey === 'transform' ? edgesTable.sortDir : null}
+                  onSort={() => edgesTable.toggleSort('transform')}
+                >
+                  Transform
+                </TableHeaderCell>
+                <TableHeaderCell
+                  sortDir={edgesTable.sortKey === 'target' ? edgesTable.sortDir : null}
+                  onSort={() => edgesTable.toggleSort('target')}
+                >
+                  Target Column &amp; Expression
+                </TableHeaderCell>
               </tr>
             </TableHead>
             <TableBody>
               {edges.length === 0 ? (
-                <tr>
-                  <td colSpan={4} className="px-5 py-10 text-center text-xs text-ink-muted">
-                    No column lineage edges derived yet. Register metadata assets or parse a SQL SELECT below.
-                  </td>
-                </tr>
+                <TableState colSpan={4}>
+                  No column lineage edges derived yet. Register metadata assets or parse a SQL SELECT below.
+                </TableState>
+              ) : edgesTable.pageRows.length === 0 ? (
+                <TableState colSpan={4}>No lineage edges match this search.</TableState>
               ) : (
-                edges.map((edge) => {
+                edgesTable.pageRows.map((edge) => {
                   const active = selectedEdge?.id === edge.id;
                   return (
                     <TableRow
@@ -264,6 +376,7 @@ export function LineageSection() {
               )}
             </TableBody>
           </Table>
+          )}
         </TableContainer>
 
         <Panel
@@ -358,33 +471,102 @@ export function LineageSection() {
           )}
 
           {parsedEdges.length > 0 && (
-            <TableContainer>
+            <TableContainer
+              toolbar={
+                <TableToolbar
+                  className="!border-0 !rounded-none !shadow-none !bg-transparent !p-0"
+                  title="Parsed Column Lineage"
+                  searchValue={parsedEdgesTable.search}
+                  onSearchChange={parsedEdgesTable.onSearchChange}
+                  searchPlaceholder="Search parsed edges..."
+                />
+              }
+              footer={
+                <TablePagination
+                  page={parsedEdgesTable.page}
+                  pageSize={parsedEdgesTable.pageSize}
+                  totalItems={parsedEdgesTable.filtered.length}
+                  onPageChange={parsedEdgesTable.setPage}
+                  onPageSizeChange={parsedEdgesTable.setPageSize}
+                  exportLabel="Export displayed parsed edges"
+                  onExport={() =>
+                    downloadTableCsv(
+                      'parsed-column-lineage',
+                      ['Source Table', 'Source Column', 'Transform', 'Target Column', 'Expression'],
+                      parsedEdgesTable.pageRows.map((edge) => [
+                        edge.sourceTable,
+                        edge.sourceColumn,
+                        edge.transformType,
+                        edge.targetColumn,
+                        edge.expression,
+                      ]),
+                    )
+                  }
+                />
+              }
+            >
               <Table>
                 <TableHead>
                   <tr>
-                    <TableHeaderCell className="w-[88px]">ID</TableHeaderCell>
-                    <TableHeaderCell>Source Table</TableHeaderCell>
-                    <TableHeaderCell>Source Column</TableHeaderCell>
-                    <TableHeaderCell>Transform</TableHeaderCell>
-                    <TableHeaderCell>Target Column</TableHeaderCell>
-                    <TableHeaderCell align="end">Expression</TableHeaderCell>
+                    <TableHeaderCell
+                      className="w-[88px]"
+                      sortDir={parsedEdgesTable.sortKey === 'id' ? parsedEdgesTable.sortDir : null}
+                      onSort={() => parsedEdgesTable.toggleSort('id')}
+                    >
+                      ID
+                    </TableHeaderCell>
+                    <TableHeaderCell
+                      sortDir={parsedEdgesTable.sortKey === 'sourceTable' ? parsedEdgesTable.sortDir : null}
+                      onSort={() => parsedEdgesTable.toggleSort('sourceTable')}
+                    >
+                      Source Table
+                    </TableHeaderCell>
+                    <TableHeaderCell
+                      sortDir={parsedEdgesTable.sortKey === 'sourceColumn' ? parsedEdgesTable.sortDir : null}
+                      onSort={() => parsedEdgesTable.toggleSort('sourceColumn')}
+                    >
+                      Source Column
+                    </TableHeaderCell>
+                    <TableHeaderCell
+                      sortDir={parsedEdgesTable.sortKey === 'transform' ? parsedEdgesTable.sortDir : null}
+                      onSort={() => parsedEdgesTable.toggleSort('transform')}
+                    >
+                      Transform
+                    </TableHeaderCell>
+                    <TableHeaderCell
+                      sortDir={parsedEdgesTable.sortKey === 'targetColumn' ? parsedEdgesTable.sortDir : null}
+                      onSort={() => parsedEdgesTable.toggleSort('targetColumn')}
+                    >
+                      Target Column
+                    </TableHeaderCell>
+                    <TableHeaderCell
+                      align="end"
+                      sortDir={parsedEdgesTable.sortKey === 'expression' ? parsedEdgesTable.sortDir : null}
+                      onSort={() => parsedEdgesTable.toggleSort('expression')}
+                    >
+                      Expression
+                    </TableHeaderCell>
                   </tr>
                 </TableHead>
                 <TableBody>
-                  {parsedEdges.map((edge, idx) => (
-                    <TableRow key={edge.id}>
-                      <TableIdCell id={idx + 1} />
-                      <TableCell mono className="text-ink-muted">{edge.sourceTable}</TableCell>
-                      <TableCell mono className="text-ink">{edge.sourceColumn}</TableCell>
-                      <TableCell className="capitalize text-violet-700 dark:text-violet-400 font-medium">
-                        {edge.transformType.replace(/_/g, ' ')}
-                      </TableCell>
-                      <TableCell mono className="text-ink">{edge.targetColumn}</TableCell>
-                      <TableCell mono align="end" className="text-ink-muted max-w-[260px] truncate">
-                        {edge.expression}
-                      </TableCell>
-                    </TableRow>
-                  ))}
+                  {parsedEdgesTable.pageRows.length === 0 ? (
+                    <TableState colSpan={6}>No parsed edges match this search.</TableState>
+                  ) : (
+                    parsedEdgesTable.pageRows.map((edge, idx) => (
+                      <TableRow key={`${edge.id}-${idx}`}>
+                        <TableIdCell id={idx + 1} />
+                        <TableCell mono className="text-ink-muted">{edge.sourceTable}</TableCell>
+                        <TableCell mono className="text-ink">{edge.sourceColumn}</TableCell>
+                        <TableCell className="capitalize text-violet-700 dark:text-violet-400 font-medium">
+                          {edge.transformType.replace(/_/g, ' ')}
+                        </TableCell>
+                        <TableCell mono className="text-ink">{edge.targetColumn}</TableCell>
+                        <TableCell mono align="end" className="text-ink-muted max-w-[260px] truncate">
+                          {edge.expression}
+                        </TableCell>
+                      </TableRow>
+                    ))
+                  )}
                 </TableBody>
               </Table>
             </TableContainer>

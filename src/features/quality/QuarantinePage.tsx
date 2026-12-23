@@ -24,7 +24,9 @@ import {
   validateFieldValue,
   type ExpectedFieldRule,
 } from '../../server/domain/quarantine-logic';
+import { downloadTableCsv } from '../../shared/lib/export-table';
 import { useApp } from '../../shared/lib/app-context';
+import { useTableState } from '../../shared/lib/use-table-state';
 import { InlineEditActions } from '../../shared/ui/InlineEditActions';
 import { formatDateTime, formatNumber } from '../../shared/lib/format';
 import type { QuarantinedRecordDTO } from '../../shared/types/enterprise';
@@ -35,25 +37,30 @@ import {
   TableBody,
   TableCell,
   TableContainer,
+  TableEntityGrid,
+  TableEntityGridCard,
   TableHead,
   TableHeaderCell,
   TableIdCell,
+  TablePagination,
   TableRow,
+  TableState,
   TableToolbar,
 } from '../../shared/ui/DataTable';
 import { Drawer } from '../../shared/ui/Dialog';
 import { EmptyState, Field, inputClass } from '../../shared/ui/FormPrimitives';
-import { SectionHero } from '../../shared/ui/SectionHero';
+import { SectionHero, visibleCountLabel } from '../../shared/ui/SectionHero';
 import { Panel, PanelHeader } from '../../shared/ui/Panel';
 import { StatusLabel } from '../../shared/ui/StatusLabel';
 
 export function QuarantinePage({ embedded = false }: { embedded?: boolean }) {
-  const { isLiveMode, locale, notify } = useApp();
+  const { isLiveMode, locale, notify, can, activeTenantId } = useApp();
+  const canWrite = can('quality:write');
   const [records, setRecords] = useState<QuarantinedRecordDTO[]>(() =>
     isLiveMode ? [] : DEMO_QUARANTINED_RECORDS,
   );
   const [statusFilter, setStatusFilter] = useState('all');
-  const [search, setSearch] = useState('');
+  const [viewMode, setViewMode] = useState<'table' | 'grid'>('table');
   const [selected, setSelected] = useState<QuarantinedRecordDTO | null>(null);
   const [draftPayload, setDraftPayload] = useState<Record<string, string>>({});
   const [correctionNote, setCorrectionNote] = useState('');
@@ -65,7 +72,8 @@ export function QuarantinePage({ embedded = false }: { embedded?: boolean }) {
       return;
     }
     try {
-      const res = await apiRequest<{ records: QuarantinedRecordDTO[] }>('/data-quality/quarantine');
+      const tenantQuery = typeof activeTenantId === 'number' ? `?tenantId=${activeTenantId}` : '';
+      const res = await apiRequest<{ records: QuarantinedRecordDTO[] }>(`/data-quality/quarantine${tenantQuery}`);
       setRecords(res.records);
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Failed to load quarantined records.', 'error');
@@ -74,7 +82,7 @@ export function QuarantinePage({ embedded = false }: { embedded?: boolean }) {
 
   useEffect(() => {
     void load();
-  }, [isLiveMode]);
+  }, [isLiveMode, activeTenantId]);
 
   const openRecord = async (rec: QuarantinedRecordDTO) => {
     setSelected(rec);
@@ -98,19 +106,29 @@ export function QuarantinePage({ embedded = false }: { embedded?: boolean }) {
     }
   };
 
-  const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return records.filter((r) => {
-      if (statusFilter !== 'all' && r.status !== statusFilter) return false;
-      if (!q) return true;
-      return (
-        r.businessKey.toLowerCase().includes(q) ||
-        r.errorCode.toLowerCase().includes(q) ||
-        r.errorMessage.toLowerCase().includes(q) ||
-        r.sourceTable.toLowerCase().includes(q)
-      );
-    });
-  }, [records, statusFilter, search]);
+  const statusFiltered = useMemo(
+    () => records.filter((r) => statusFilter === 'all' || r.status === statusFilter),
+    [records, statusFilter],
+  );
+
+  const recordsTable = useTableState<
+    QuarantinedRecordDTO,
+    'id' | 'businessKey' | 'pipeline' | 'failure' | 'status' | 'detectedAt'
+  >({
+    rows: statusFiltered,
+    searchText: (r) =>
+      `${r.id} ${r.businessKey} ${r.errorCode} ${r.errorMessage} ${r.sourceTable} ${r.pipelineName ?? ''} ${r.pipelineCode ?? ''} ${r.status}`,
+    sortValue: (r, key) => {
+      if (key === 'id') return r.id;
+      if (key === 'businessKey') return r.businessKey;
+      if (key === 'pipeline') return r.pipelineName ?? r.pipelineCode ?? String(r.pipelineId);
+      if (key === 'failure') return `${r.errorCode} ${r.errorMessage}`;
+      if (key === 'status') return r.status;
+      return r.detectedAt;
+    },
+    initialSort: 'detectedAt',
+    initialDir: 'desc',
+  });
 
   const openCount = records.filter((r) => !['resolved', 'ignored'].includes(r.status)).length;
   const readyCount = records.filter((r) => r.status === 'ready_for_reprocessing').length;
@@ -258,13 +276,13 @@ export function QuarantinePage({ embedded = false }: { embedded?: boolean }) {
   };
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       {!embedded && (
         <SectionHero
           eyebrow="Data Quality"
           title="Quarantined Records"
           description="Isolated invalid rows from partial executions. Correct fields without mutating original payloads and reprocess idempotently without re-extracting the full source."
-          countLabel={`${openCount} open`}
+          countLabel={visibleCountLabel([{ count: openCount, singular: 'open record', plural: 'open' }])}
           icon={ShieldAlert}
         />
       )}
@@ -328,9 +346,11 @@ export function QuarantinePage({ embedded = false }: { embedded?: boolean }) {
         toolbar={
           <TableToolbar
             className="!border-0 !rounded-none !shadow-none !bg-transparent !p-0"
-            searchValue={search}
-            onSearchChange={setSearch}
+            searchValue={recordsTable.search}
+            onSearchChange={recordsTable.onSearchChange}
             searchPlaceholder="Search key, rule, error..."
+            viewMode={viewMode === 'grid' ? 'grid' : 'list'}
+            onViewModeChange={(mode) => setViewMode(mode === 'grid' ? 'grid' : 'table')}
             filters={
               <SegmentedTabs
                 ariaLabel="Filter quarantined records by status"
@@ -344,27 +364,71 @@ export function QuarantinePage({ embedded = false }: { embedded?: boolean }) {
             }
           />
         }
+        footer={
+          records.length > 0 ? (
+            <TablePagination
+              page={recordsTable.page}
+              pageSize={recordsTable.pageSize}
+              totalItems={recordsTable.filtered.length}
+              onPageChange={recordsTable.setPage}
+              onPageSizeChange={recordsTable.setPageSize}
+              exportLabel="Export displayed quarantined records"
+              onExport={() =>
+                downloadTableCsv(
+                  'quarantined-records',
+                  ['ID', 'Business Key', 'Pipeline', 'Source Table', 'Error Code', 'Error Message', 'Status', 'Detected'],
+                  recordsTable.pageRows.map((rec) => [
+                    rec.id,
+                    rec.businessKey,
+                    rec.pipelineName ?? rec.pipelineCode ?? `Pipeline #${rec.pipelineId}`,
+                    rec.sourceTable,
+                    rec.errorCode,
+                    rec.errorMessage,
+                    rec.status,
+                    rec.detectedAt,
+                  ]),
+                )
+              }
+            />
+          ) : undefined
+        }
       >
-        {filtered.length === 0 ? (
+        {records.length === 0 ? (
           <EmptyState
-            title="No quarantined records match"
-            description="No isolated records matched the active status filter or search query."
+            title="No quarantined records"
+            description="Isolated invalid rows from partial executions will appear here."
             icon={ShieldAlert}
           />
+        ) : viewMode === 'grid' ? (
+          <TableEntityGrid>
+            {recordsTable.pageRows.map((rec) => (
+              <TableEntityGridCard
+                key={rec.id}
+                selected={selected?.id === rec.id}
+                onClick={() => void openRecord(rec)}
+                title={rec.businessKey}
+                subtitle={`#${rec.id} · ${rec.pipelineName ?? rec.pipelineCode ?? `Pipeline #${rec.pipelineId}`}`}
+                status={<StatusLabel status={rec.status} />}
+                meta={<p className="font-mono text-red-700 dark:text-red-400 truncate">{rec.errorCode}</p>}
+              />
+            ))}
+          </TableEntityGrid>
         ) : (
           <Table>
             <TableHead>
               <tr>
-                <TableHeaderCell className="w-[76px]">ID</TableHeaderCell>
-                <TableHeaderCell>Business Key</TableHeaderCell>
-                <TableHeaderCell>Pipeline / Source</TableHeaderCell>
-                <TableHeaderCell>Validation Failure</TableHeaderCell>
-                <TableHeaderCell>Status</TableHeaderCell>
-                <TableHeaderCell align="end">Detected</TableHeaderCell>
+                <TableHeaderCell className="w-[76px]" sortDir={recordsTable.sortKey === 'id' ? recordsTable.sortDir : null} onSort={() => recordsTable.toggleSort('id')}>ID</TableHeaderCell>
+                <TableHeaderCell sortDir={recordsTable.sortKey === 'businessKey' ? recordsTable.sortDir : null} onSort={() => recordsTable.toggleSort('businessKey')}>Business Key</TableHeaderCell>
+                <TableHeaderCell sortDir={recordsTable.sortKey === 'pipeline' ? recordsTable.sortDir : null} onSort={() => recordsTable.toggleSort('pipeline')}>Pipeline / Source</TableHeaderCell>
+                <TableHeaderCell sortDir={recordsTable.sortKey === 'failure' ? recordsTable.sortDir : null} onSort={() => recordsTable.toggleSort('failure')}>Validation Failure</TableHeaderCell>
+                <TableHeaderCell sortDir={recordsTable.sortKey === 'status' ? recordsTable.sortDir : null} onSort={() => recordsTable.toggleSort('status')}>Status</TableHeaderCell>
+                <TableHeaderCell align="end" sortDir={recordsTable.sortKey === 'detectedAt' ? recordsTable.sortDir : null} onSort={() => recordsTable.toggleSort('detectedAt')}>Detected</TableHeaderCell>
               </tr>
             </TableHead>
             <TableBody>
-              {filtered.map((rec) => (
+              {recordsTable.pageRows.length === 0 ? (
+                <TableState colSpan={6}>No quarantined records match this search.</TableState>
+              ) : recordsTable.pageRows.map((rec) => (
                 <TableRow
                   key={rec.id}
                   interactive
@@ -426,9 +490,9 @@ export function QuarantinePage({ embedded = false }: { embedded?: boolean }) {
             <div className="space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <h3 className="text-[length:var(--gradian-fs-card-title)] font-semibold text-ink">
-                  Interactive Field Correction
+                  {canWrite ? 'Interactive Field Correction' : 'Record Fields'}
                 </h3>
-                <InlineEditActions
+                {canWrite && <InlineEditActions
                   onSave={() => void handleSaveCorrection()}
                   onCancel={() => {
                     const reset: Record<string, string> = {};
@@ -439,9 +503,9 @@ export function QuarantinePage({ embedded = false }: { embedded?: boolean }) {
                     setCorrectionNote('');
                   }}
                   saving={busy}
-                  saveLabel="Save correction"
-                  cancelLabel="Discard changes"
-                />
+                  saveLabel="Apply"
+                  cancelLabel="Cancel"
+                />}
               </div>
 
               {Object.keys(selected.originalPayload).map((col) => {
@@ -468,6 +532,7 @@ export function QuarantinePage({ embedded = false }: { embedded?: boolean }) {
                     </div>
                     <input
                       id={`qc-${col}`}
+                      readOnly={!canWrite}
                       dir="ltr"
                       className={`${inputClass} font-mono text-xs ${
                         liveErr ? '!border-red-500 focus:!ring-red-500' : ''
@@ -484,6 +549,7 @@ export function QuarantinePage({ embedded = false }: { embedded?: boolean }) {
                 );
               })}
 
+              {canWrite && <>
               <Field label="Correction Note (required for audit trail)" htmlFor="qc-note">
                 <textarea
                   id="qc-note"
@@ -507,6 +573,7 @@ export function QuarantinePage({ embedded = false }: { embedded?: boolean }) {
               <p className="text-[length:var(--gradian-fs-meta)] text-ink-muted">
                 Reprocessing executes an idempotent targeted upsert for this single business key without rerunning full source extraction.
               </p>
+              </>}
             </div>
 
             {/* Immutable Original Payload */}

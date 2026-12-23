@@ -108,7 +108,13 @@ class SqlServerAdbcConnector:
         dbapi = self._load_dbapi()
         try:
             # Never log URI because it may embed credentials or tokens.
-            self._conn = dbapi.connect(uri=uri)
+            module_name = getattr(dbapi, "__name__", "") or ""
+            package_name = getattr(dbapi, "__package__", "") or ""
+            if "adbc_driver_manager" in module_name or package_name.startswith("adbc_driver_manager"):
+                # The MSSQL ADBC driver is discovered by name; manager.dbapi requires driver=.
+                self._conn = dbapi.connect(driver="mssql", db_kwargs={"uri": uri})
+            else:
+                self._conn = dbapi.connect(uri=uri)
         except Exception as exc:
             raise _classify_connector_exception(exc) from exc
 

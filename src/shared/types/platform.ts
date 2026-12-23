@@ -1,11 +1,5 @@
-export type UserRole =
-  | 'platform_admin'
-  | 'tenant_admin'
-  | 'data_engineer'
-  | 'operator'
-  | 'data_analyst'
-  | 'data_steward'
-  | 'auditor';
+/** Stable key in access_roles, including administrator-defined roles. */
+export type UserRole = string;
 
 export type Locale = 'en' | 'fa';
 export type ThemeMode = 'light' | 'dark';
@@ -31,6 +25,8 @@ export interface TenantDTO {
 }
 
 export interface TenantMembershipDTO {
+  permissions?: string[];
+  roleName?: string;
   tenantId: number;
   tenantCode: string;
   tenantName: string;
@@ -42,6 +38,8 @@ export interface TenantMembershipDTO {
 export type AuthProviderType = 'local' | 'ldap';
 
 export interface UserDTO {
+  permissions?: string[];
+  roleName?: string;
   id: number;
   uid: string;
   username: string;

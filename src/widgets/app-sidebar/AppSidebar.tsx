@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Building2,
   Check,
@@ -9,8 +9,10 @@ import {
   Search,
   X,
 } from 'lucide-react';
-import { NAV_GROUPS, type NavItem, type RouteId } from '../../shared/config/navigation';
+import { NAV_GROUPS, flattenNavItems, type NavItem, type RouteId } from '../../shared/config/navigation';
+import { apiRequest } from '../../shared/api/client';
 import { useApp } from '../../shared/lib/app-context';
+import { NOTIFICATIONS_CHANGED_EVENT } from '../../shared/lib/notification-events';
 import { MeridianLogo } from '../../shared/ui/MeridianLogo';
 import { UserAccountMenu } from '../user-menu/UserAccountMenu';
 
@@ -28,11 +30,39 @@ export function AppSidebar({ mobileOpen, onCloseMobile }: AppSidebarProps) {
     t,
     locale,
     isPlatformAdmin,
-    isTenantAdmin,
+    canAccessRoute,
     accessibleTenants,
     activeTenantId,
     setActiveTenantId,
+    isLiveMode,
+    user,
   } = useApp();
+  const [unreadNotifications, setUnreadNotifications] = useState(0);
+
+  const loadUnread = useCallback(async () => {
+    if (!isLiveMode || !user) {
+      setUnreadNotifications(0);
+      return;
+    }
+    try {
+      const qs = typeof activeTenantId === 'number' ? `?tenantId=${encodeURIComponent(String(activeTenantId))}` : '';
+      const data = await apiRequest<{ unreadCount?: number }>(`/notifications/feed${qs}`);
+      setUnreadNotifications(typeof data.unreadCount === 'number' ? data.unreadCount : 0);
+    } catch {
+      setUnreadNotifications(0);
+    }
+  }, [activeTenantId, isLiveMode, user]);
+
+  useEffect(() => {
+    void loadUnread();
+    const timer = window.setInterval(() => void loadUnread(), 20000);
+    const onChanged = () => void loadUnread();
+    window.addEventListener(NOTIFICATIONS_CHANGED_EVENT, onChanged);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener(NOTIFICATIONS_CHANGED_EVENT, onChanged);
+    };
+  }, [loadUnread]);
 
   const [collapsed, setCollapsed] = useState<boolean>(() => {
     try {
@@ -64,12 +94,7 @@ export function AppSidebar({ mobileOpen, onCloseMobile }: AppSidebarProps) {
     });
   };
 
-  const canAccessItem = (item: NavItem) => {
-    if (!item.access || item.access === 'all') return true;
-    if (item.access === 'platform_admin') return isPlatformAdmin;
-    if (item.access === 'tenant_or_platform_admin') return isPlatformAdmin || isTenantAdmin;
-    return true;
-  };
+  const canAccessItem = (item: NavItem) => canAccessRoute(item.id);
 
   const visibleGroups = useMemo(() => {
     const q = navSearch.trim().toLowerCase();
@@ -77,9 +102,18 @@ export function AppSidebar({ mobileOpen, onCloseMobile }: AppSidebarProps) {
       ...group,
       items: group.items
         .filter(canAccessItem)
-        .filter((item) => !q || t.nav[item.id].toLowerCase().includes(q)),
+        .map((item) => ({
+          ...item,
+          children: item.children?.filter(canAccessItem),
+        }))
+        .filter((item) => {
+          if (!q) return true;
+          const selfMatch = t.nav[item.id].toLowerCase().includes(q);
+          const childMatch = item.children?.some((child) => t.nav[child.id].toLowerCase().includes(q));
+          return selfMatch || Boolean(childMatch);
+        }),
     })).filter((group) => group.items.length > 0);
-  }, [navSearch, isPlatformAdmin, isTenantAdmin, t]);
+  }, [navSearch, canAccessRoute, t]);
 
   const activeTenant =
     typeof activeTenantId === 'number'
@@ -197,7 +231,7 @@ export function AppSidebar({ mobileOpen, onCloseMobile }: AppSidebarProps) {
         ) : (
           visibleGroups.map((group) => {
             const isOverview = group.key === 'overview';
-            const hasActiveChild = group.items.some((i) => i.id === activeRoute);
+            const hasActiveChild = flattenNavItems(group.items).some((i) => i.id === activeRoute);
             const isExpanded =
               isCompact || isOverview || Boolean(navSearch.trim()) || (openGroups[group.key] ?? true);
 
@@ -227,7 +261,9 @@ export function AppSidebar({ mobileOpen, onCloseMobile }: AppSidebarProps) {
                   <ul className="space-y-0.5">
                     {group.items.map((item) => {
                       const Icon = item.icon;
+                      const childActive = item.children?.some((child) => child.id === activeRoute) ?? false;
                       const active = activeRoute === item.id;
+                      const showChildren = !isCompact && Boolean(item.children?.length) && (active || childActive || Boolean(navSearch.trim()));
                       return (
                         <li key={item.id}>
                           <button
@@ -235,14 +271,16 @@ export function AppSidebar({ mobileOpen, onCloseMobile }: AppSidebarProps) {
                             onClick={() => handleSelect(item.id)}
                             aria-current={active ? 'page' : undefined}
                             title={isCompact ? t.nav[item.id] : undefined}
-                            className={`w-full flex items-center ${
+                            className={`relative w-full flex items-center ${
                               isCompact
                                 ? 'w-9 h-9 mx-auto justify-center'
                                 : 'gap-2.5 px-3 h-8.5'
                             } rounded-[var(--gradian-radius-control)] text-[length:var(--gradian-fs-nav)] font-medium whitespace-nowrap transition-all duration-150 cursor-pointer ${
                               active
                                 ? 'bg-obsidian text-[var(--gradian-obsidian-fg)] shadow-[var(--gradian-shadow-active-nav)]'
-                                : 'text-ink-secondary hover:bg-surface-hover hover:text-ink'
+                                : childActive
+                                  ? 'bg-accent-soft/70 text-ink'
+                                  : 'text-ink-secondary hover:bg-surface-hover hover:text-ink'
                             }`}
                           >
                             <Icon
@@ -255,7 +293,45 @@ export function AppSidebar({ mobileOpen, onCloseMobile }: AppSidebarProps) {
                               aria-hidden="true"
                             />
                             {!isCompact && <span className="truncate">{t.nav[item.id]}</span>}
+                            {item.id === 'notifications' && unreadNotifications > 0 && (
+                              <span className={`${isCompact ? 'absolute -top-0.5 -end-0.5' : 'ms-auto'} min-w-4 h-4 px-1 rounded-full bg-amber-500 text-white text-[10px] font-semibold tabular-nums inline-flex items-center justify-center`}>
+                                {unreadNotifications > 99 ? '99+' : unreadNotifications}
+                              </span>
+                            )}
                           </button>
+                          {showChildren && (
+                            <ul className="mt-0.5 ms-4 ps-2 border-s border-line-subtle space-y-0.5">
+                              {item.children!.map((child) => {
+                                const ChildIcon = child.icon;
+                                const childIsActive = activeRoute === child.id;
+                                return (
+                                  <li key={child.id}>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleSelect(child.id)}
+                                      aria-current={childIsActive ? 'page' : undefined}
+                                      className={`w-full flex items-center gap-2 px-2 h-8 rounded-[var(--gradian-radius-control)] text-[length:var(--gradian-fs-nav)] font-medium whitespace-nowrap transition-all duration-150 cursor-pointer ${
+                                        childIsActive
+                                          ? 'bg-obsidian text-[var(--gradian-obsidian-fg)] shadow-[var(--gradian-shadow-active-nav)]'
+                                          : 'text-ink-secondary hover:bg-surface-hover hover:text-ink'
+                                      }`}
+                                    >
+                                      <ChildIcon
+                                        className={`w-4 h-4 shrink-0 ${
+                                          childIsActive
+                                            ? 'text-[var(--gradian-obsidian-fg)]'
+                                            : 'text-ink-muted'
+                                        }`}
+                                        strokeWidth={1.65}
+                                        aria-hidden="true"
+                                      />
+                                      <span className="truncate">{t.nav[child.id]}</span>
+                                    </button>
+                                  </li>
+                                );
+                              })}
+                            </ul>
+                          )}
                         </li>
                       );
                     })}

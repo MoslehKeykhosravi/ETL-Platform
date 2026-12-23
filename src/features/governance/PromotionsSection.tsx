@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useState } from 'react';
-import { ArrowRight, CheckCircle2, Plus, RefreshCw, Rocket, ShieldAlert, XCircle } from 'lucide-react';
+import { ArrowRight, CheckCircle2, RefreshCw, Rocket, ShieldAlert, XCircle } from 'lucide-react';
 import { apiRequest } from '../../shared/api/client';
 import { DEMO_PIPELINES, DEMO_PROMOTIONS } from '../../shared/api/demo-seed';
 import { useApp } from '../../shared/lib/app-context';
+import { downloadTableCsv } from '../../shared/lib/export-table';
 import { formatDateTime } from '../../shared/lib/format';
+import { useTableState } from '../../shared/lib/use-table-state';
 import {
   ENV_ORDER,
   validatePromotionRequest,
@@ -19,10 +21,16 @@ import {
   TableBody,
   TableCell,
   TableContainer,
+  TableEntityGrid,
+  TableEntityGridCard,
   TableHead,
   TableHeaderCell,
   TableIdCell,
   TableRow,
+  AddActionButton,
+  RefreshIconButton,
+  TablePagination,
+  TableState,
   TableToolbar,
 } from '../../shared/ui/DataTable';
 import { Panel } from '../../shared/ui/Panel';
@@ -41,11 +49,13 @@ export function PromotionsSection({
   pipelines: PipelineDTO[];
   onPromoted?: () => void;
 }) {
-  const { isLiveMode, locale, notify, user } = useApp();
+  const { isLiveMode, locale, notify, user, can } = useApp();
+  const canPublish = can('pipeline:publish');
   const [promotions, setPromotions] = useState<PromotionRequestDTO[]>(() =>
     isLiveMode ? [] : DEMO_PROMOTIONS,
   );
   const [dialogOpen, setDialogOpen] = useState(false);
+  const [viewMode, setViewMode] = useState<'table' | 'grid'>('table');
   const [busyId, setBusyId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
@@ -194,6 +204,24 @@ export function PromotionsSection({
     }
   };
 
+  const promotionsTable = useTableState<
+    PromotionRequestDTO,
+    'id' | 'pipeline' | 'path' | 'requester' | 'status'
+  >({
+    rows: promotions,
+    searchText: (p) =>
+      `${p.id} ${p.pipelineName} ${p.summary} ${p.fromEnvironment} ${p.toEnvironment} ${p.status} ${p.requestedBy} ${p.reviewedBy ?? ''}`,
+    sortValue: (p, key) => {
+      if (key === 'id') return p.id;
+      if (key === 'pipeline') return p.pipelineName;
+      if (key === 'path') return `${p.fromEnvironment} ${p.toEnvironment}`;
+      if (key === 'requester') return p.requestedBy;
+      return p.status;
+    },
+    initialSort: 'id',
+    initialDir: 'desc',
+  });
+
   const pendingCount = promotions.filter((p) => p.status === 'pending_approval').length;
   const approvedCount = promotions.filter((p) => p.status === 'approved').length;
   const promotedCount = promotions.filter((p) => p.status === 'promoted').length;
@@ -250,41 +278,108 @@ export function PromotionsSection({
             className="!border-0 !rounded-none !shadow-none !bg-transparent !p-0"
             title="Environment Promotion Approvals"
             subtitle="Audit-logged release gates between deployment environments."
+            searchValue={promotionsTable.search}
+            onSearchChange={promotionsTable.onSearchChange}
+            searchPlaceholder="Search promotions..."
+            viewMode={viewMode === 'grid' ? 'grid' : 'list'}
+            onViewModeChange={(mode) => setViewMode(mode === 'grid' ? 'grid' : 'table')}
             actions={
               <div className="flex items-center gap-2">
-                <Button size="sm" variant="secondary" onClick={() => void load()}>
-                  <RefreshCw className="w-3.5 h-3.5" />
-                  Refresh
-                </Button>
-                <Button size="sm" variant="primary" onClick={() => setDialogOpen(true)}>
-                  <Plus className="w-3.5 h-3.5" />
-                  Request Promotion
-                </Button>
+                {canPublish && <AddActionButton icon={Rocket} label="Request Promotion" onClick={() => setDialogOpen(true)} />}
+                <RefreshIconButton label="Refresh promotions" onClick={() => void load()} />
               </div>
             }
           />
         }
+        footer={
+          promotions.length > 0 ? (
+            <TablePagination
+              page={promotionsTable.page}
+              pageSize={promotionsTable.pageSize}
+              totalItems={promotionsTable.filtered.length}
+              onPageChange={promotionsTable.setPage}
+              onPageSizeChange={promotionsTable.setPageSize}
+              exportLabel="Export displayed promotions"
+              onExport={() =>
+                downloadTableCsv(
+                  'promotions',
+                  ['ID', 'Pipeline', 'Status', 'Source', 'Target', 'Summary'],
+                  promotionsTable.pageRows.map((p) => [
+                    p.id,
+                    p.pipelineName,
+                    p.status,
+                    p.fromEnvironment,
+                    p.toEnvironment,
+                    p.summary,
+                  ]),
+                )
+              }
+            />
+          ) : undefined
+        }
       >
+        {viewMode === 'grid' && promotions.length > 0 ? (
+          <TableEntityGrid>
+            {promotionsTable.pageRows.length === 0 ? (
+              <p className="col-span-full px-5 py-10 text-center text-xs text-ink-muted">
+                No promotions match this search.
+              </p>
+            ) : (
+            promotionsTable.pageRows.map((p) => (
+              <TableEntityGridCard
+                key={p.id}
+                title={p.pipelineName}
+                subtitle={p.id}
+                status={<StatusLabel status={p.status} />}
+                meta={<p className="text-ink-muted capitalize">{p.fromEnvironment} → {p.toEnvironment}</p>}
+              />
+            )))}
+          </TableEntityGrid>
+        ) : (
         <Table>
           <TableHead>
             <tr>
-              <TableHeaderCell className="w-[96px]">ID</TableHeaderCell>
-              <TableHeaderCell>Pipeline / Summary</TableHeaderCell>
-              <TableHeaderCell>Promotion Path</TableHeaderCell>
-              <TableHeaderCell>Requester / Reviewer</TableHeaderCell>
-              <TableHeaderCell>Status</TableHeaderCell>
+              <TableHeaderCell
+                className="w-[96px]"
+                sortDir={promotionsTable.sortKey === 'id' ? promotionsTable.sortDir : null}
+                onSort={() => promotionsTable.toggleSort('id')}
+              >
+                ID
+              </TableHeaderCell>
+              <TableHeaderCell
+                sortDir={promotionsTable.sortKey === 'pipeline' ? promotionsTable.sortDir : null}
+                onSort={() => promotionsTable.toggleSort('pipeline')}
+              >
+                Pipeline / Summary
+              </TableHeaderCell>
+              <TableHeaderCell
+                sortDir={promotionsTable.sortKey === 'path' ? promotionsTable.sortDir : null}
+                onSort={() => promotionsTable.toggleSort('path')}
+              >
+                Promotion Path
+              </TableHeaderCell>
+              <TableHeaderCell
+                sortDir={promotionsTable.sortKey === 'requester' ? promotionsTable.sortDir : null}
+                onSort={() => promotionsTable.toggleSort('requester')}
+              >
+                Requester / Reviewer
+              </TableHeaderCell>
+              <TableHeaderCell
+                sortDir={promotionsTable.sortKey === 'status' ? promotionsTable.sortDir : null}
+                onSort={() => promotionsTable.toggleSort('status')}
+              >
+                Status
+              </TableHeaderCell>
               <TableHeaderCell align="end">Actions</TableHeaderCell>
             </tr>
           </TableHead>
           <TableBody>
             {promotions.length === 0 ? (
-              <tr>
-                <td colSpan={6} className="px-5 py-10 text-center text-xs text-ink-muted">
-                  No environment promotion requests recorded yet.
-                </td>
-              </tr>
+              <TableState colSpan={6}>No environment promotion requests recorded yet.</TableState>
+            ) : promotionsTable.pageRows.length === 0 ? (
+              <TableState colSpan={6}>No promotions match this search.</TableState>
             ) : (
-              promotions.map((p) => (
+              promotionsTable.pageRows.map((p) => (
                 <TableRow key={p.id}>
                   <TableIdCell id={p.id} prefix="" className="max-w-[116px] truncate" />
                   <TableCell className="min-w-[220px] max-w-[340px]">
@@ -316,7 +411,7 @@ export function PromotionsSection({
                     <StatusLabel status={p.status} />
                   </TableCell>
                   <TableCell align="end" className="whitespace-nowrap">
-                    {p.status === 'pending_approval' && (
+                    {canPublish && p.status === 'pending_approval' && (
                       <div className="inline-flex items-center gap-1.5">
                         <Button
                           size="sm"
@@ -338,7 +433,7 @@ export function PromotionsSection({
                         </Button>
                       </div>
                     )}
-                    {p.status === 'approved' && (
+                    {canPublish && p.status === 'approved' && (
                       <Button
                         size="sm"
                         variant="primary"
@@ -364,6 +459,7 @@ export function PromotionsSection({
             )}
           </TableBody>
         </Table>
+        )}
       </TableContainer>
 
       <Dialog

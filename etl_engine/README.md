@@ -7,10 +7,51 @@ Independent Data Plane worker service built with **FastAPI**, **ADBC**, **PyArro
 - **Control Plane** (Node.js/Express + PostgreSQL): stores metadata, schedules, credentials references, and execution requests; dispatches jobs via REST to `/v1/executions`.
 - **Data Plane** (this package): extracts batches from SQL Server over ADBC, stages immutable Parquet files + SHA-256 manifests, executes declarative metadata-driven transforms (quarantining rejected rows), loads ClickHouse atomically (`EXCHANGE TABLES` / `REPLACE PARTITION`), reconciles counts, and commits watermarks monotonically only after full reconciliation passes.
 
+## Local Runtime Setup
+
+The Control Plane inspects `etl_engine/.venv` first, then `python` on Windows and `python3` elsewhere. Install the execution extras into that venv so workers can import the same drivers:
+
+```bash
+cd etl_engine
+python -m venv .venv
+# Windows: .venv\Scripts\activate
+# Linux/macOS: source .venv/bin/activate
+pip install -e ".[all-connectors]"
+pip install dbc
+dbc install mssql
+```
+
+SQL Server also needs a system ODBC driver (`ODBC Driver 18 for SQL Server` on Windows, `msodbcsql18` in the worker image). The MSSQL ADBC driver is installed with `dbc` because it is not published on PyPI.
+
+Required extras:
+
+| Connector / engine | Packages |
+| --- | --- |
+| SQL Server | `pyodbc`, `adbc-driver-manager`, MSSQL ADBC driver, Microsoft ODBC Driver 18 |
+| PostgreSQL | `psycopg`, `adbc-driver-postgresql` |
+| MySQL | `pymysql` |
+| ClickHouse | `clickhouse-connect` |
+| DuckDB / transforms | `duckdb==2.0.1`, `polars`, `pyarrow` |
+| Excel | `openpyxl` |
+| CSV / JSON / Parquet | stdlib + `pyarrow` / `polars` |
+
 ## Local Verification (stdlib unit tests)
 
 ```bash
 python3 -m unittest discover -s etl_engine/tests -v
+```
+
+Driver and engine checks should run with the worker interpreter:
+
+```bash
+etl_engine/.venv/Scripts/python -m unittest etl_engine.tests.test_enterprise_modules -v
+```
+
+Start the local worker from the venv so execution uses the same drivers. On some Windows hosts, port `8080` is reserved by Hyper-V; bind another free port and point `ETL_WORKER_API_URL` at that address.
+
+```bash
+cd etl_engine
+.venv\Scripts\python -m uvicorn app.main:app --host 127.0.0.1 --port 8090
 ```
 
 ## Production Deployment
@@ -23,6 +64,16 @@ docker compose up --build -d
 ```
 
 Then configure `ETL_WORKER_API_URL` and `ETL_WORKER_API_TOKEN` on the Control Plane service.
+
+## Optional Airflow Orchestration
+
+Meridian keeps pipeline execution on the Python Data Plane worker. Apache Airflow is an optional external scheduler for DAG sync, trigger, and pause/resume. It does not run a second ETL engine.
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.airflow.yml --profile airflow up -d
+```
+
+Then set `AIRFLOW_API_URL=http://127.0.0.1:8088` and Airflow basic-auth credentials on the Control Plane. The bridge DAG `meridian_runtime_bridge` only checks control-plane and worker health.
 
 ## Required Environment Variables
 

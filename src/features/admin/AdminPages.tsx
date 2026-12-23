@@ -1,65 +1,74 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Building2, KeyRound, Pencil, Plus, RefreshCw, Server, Settings, ShieldCheck, Trash2, Users } from 'lucide-react';
+import { Building2, Pencil, Server, Settings, ShieldCheck, Trash2, Users } from 'lucide-react';
 import { apiRequest } from '../../shared/api/client';
 import { DEMO_AUDIT, DEMO_WORKERS } from '../../shared/api/demo-seed';
 import { useApp } from '../../shared/lib/app-context';
+import { downloadTableCsv } from '../../shared/lib/export-table';
 import { formatDateTime } from '../../shared/lib/format';
+import { useTableState } from '../../shared/lib/use-table-state';
 import type { WorkerHeartbeatDTO } from '../../shared/lib/phase4-ops';
 import type {
   AuditLogDTO,
   AuthProviderType,
   TenantDTO,
-  TenantMembershipDTO,
   UserDTO,
-  UserRole,
 } from '../../shared/types/platform';
 import { Button } from '../../shared/ui/Button';
 import {
   ActionIconButton,
+  AddActionButton,
+  EditSessionActions,
+  RefreshIconButton,
   Table,
   TableBody,
   TableCell,
   TableContainer,
+  TableEntityGrid,
+  TableEntityGridCard,
+  TableExportBar,
   TableHead,
   TableHeaderCell,
   TableIdCell,
   TablePagination,
   TableRow,
+  TableState,
   TableToolbar,
+  type SortDirection,
 } from '../../shared/ui/DataTable';
 import { Dialog } from '../../shared/ui/Dialog';
 import { EmptyState, Field, inputClass } from '../../shared/ui/FormPrimitives';
 import { InlineEditActions } from '../../shared/ui/InlineEditActions';
 import { Panel } from '../../shared/ui/Panel';
-import { SectionHero } from '../../shared/ui/SectionHero';
+import { SectionHero, visibleCountLabel } from '../../shared/ui/SectionHero';
 import { StatusLabel } from '../../shared/ui/StatusLabel';
 import { QuotasBenchmarksSection } from './QuotasBenchmarksSection';
 
-const PLATFORM_ROLES: UserRole[] = [
-  'platform_admin',
-  'tenant_admin',
-  'data_engineer',
-  'operator',
-  'data_analyst',
-  'data_steward',
-  'auditor',
-];
+type RoleOption = { id: string; name: string; description: string };
 
-const TENANT_ROLES: Exclude<UserRole, 'platform_admin'>[] = [
-  'tenant_admin',
-  'data_engineer',
-  'operator',
-  'data_analyst',
-  'data_steward',
-  'auditor',
-];
+function RoleOptions({ roles, current }: { roles: RoleOption[]; current: string }) {
+  return (
+    <>
+      {!current && <option value="" disabled>{roles.length ? 'Choose a role' : 'No roles available'}</option>}
+      {current && !roles.some((role) => role.id === current) && (
+        <option value={current} disabled>{current.replace(/_/g, ' ')} (current)</option>
+      )}
+      {roles.map(({ id, name, description }) => (
+        <option key={id} value={id} title={description}>{name}</option>
+      ))}
+    </>
+  );
+}
+
+const roleScopeHint = 'Each tenant can have a different role. The account role applies without memberships. Platform administrators have global access.';
 
 export function UsersRolesPage() {
   const { locale, notify, isPlatformAdmin, accessibleTenants, globalSearch, t } = useApp();
   const [users, setUsers] = useState<UserDTO[]>([]);
   const [tenants, setTenants] = useState<TenantDTO[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [roles, setRoles] = useState<RoleOption[]>([]);
+  const [loading, setLoading] = useState(true);
   const [localSearch, setLocalSearch] = useState('');
+  const [viewMode, setViewMode] = useState<'table' | 'grid'>('table');
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(10);
 
@@ -72,18 +81,22 @@ export function UsersRolesPage() {
     email: '',
     initialPassword: '',
     status: 'active' as 'active' | 'disabled',
-    role: 'data_analyst' as UserRole,
-    tenantId: '' as string,
-    tenantRole: 'data_analyst' as Exclude<UserRole, 'platform_admin'>,
+    role: '',
+    tenantId: '',
+    tenantRole: '',
   });
 
+  const [viewTarget, setViewTarget] = useState<UserDTO | null>(null);
+  const [detailMode, setDetailMode] = useState<'view' | 'edit'>('view');
   const [editTarget, setEditTarget] = useState<UserDTO | null>(null);
+  const [sortKey, setSortKey] = useState<'id' | 'uid' | 'username' | 'displayName' | 'status' | 'role' | 'lastLogin' | 'auth' | 'tenants'>('id');
+  const [sortDir, setSortDir] = useState<SortDirection>('asc');
   const [editForm, setEditForm] = useState({
     displayName: '',
     email: '',
     authProvider: 'local' as AuthProviderType,
     ldapDn: '',
-    role: 'data_analyst' as UserRole,
+    role: '',
     status: 'active' as 'active' | 'disabled',
   });
 
@@ -91,20 +104,25 @@ export function UsersRolesPage() {
   const [newPassword, setNewPassword] = useState('');
 
   const [assignTarget, setAssignTarget] = useState<UserDTO | null>(null);
-  const [assignments, setAssignments] = useState<Array<{ tenantId: number; role: Exclude<UserRole, 'platform_admin'> }>>([]);
+  const [assignments, setAssignments] = useState<Array<{ tenantId: number; role: string }>>([]);
   const [submitting, setSubmitting] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const [uRes, tRes] = await Promise.all([
+      const [uRes, tRes, rRes] = await Promise.all([
         apiRequest<{ users: UserDTO[] }>('/users'),
         apiRequest<{ tenants: TenantDTO[] }>('/tenants'),
+        apiRequest<{ roles: RoleOption[] }>('/roles/options'),
       ]);
       setUsers(uRes.users);
+      setViewTarget((prev) => prev ? uRes.users.find((u) => u.id === prev.id) ?? null : null);
       setTenants(tRes.tenants);
+      setRoles(rRes.roles);
       setCreateForm((prev) => ({
         ...prev,
+        role: rRes.roles.some((r) => r.id === prev.role) ? prev.role : '',
+        tenantRole: rRes.roles.some((r) => r.id === prev.tenantRole) ? prev.tenantRole : '',
         tenantId: prev.tenantId || (tRes.tenants[0] ? String(tRes.tenants[0].id) : ''),
       }));
     } catch (err) {
@@ -119,18 +137,51 @@ export function UsersRolesPage() {
   }, [load]);
 
   const tenantList = tenants.length > 0 ? tenants : accessibleTenants;
+  const tenantRoles = roles.filter((role) => role.id !== 'platform_admin');
+  const accountRoles = isPlatformAdmin ? roles : tenantRoles;
+  const roleNames = new Map(roles.map(({ id, name }) => [id, name]));
+  const roleName = (id: string) => roleNames.get(id) ?? id.replace(/_/g, ' ');
 
-  const filtered = users.filter((u) => {
-    const q = (localSearch || globalSearch).trim().toLowerCase();
-    if (!q) return true;
-    return (
-      String(u.id).includes(q) ||
-      (u.username ?? '').toLowerCase().includes(q) ||
-      (u.email ?? '').toLowerCase().includes(q) ||
-      (u.displayName ?? '').toLowerCase().includes(q) ||
-      u.role.toLowerCase().includes(q)
-    );
-  });
+  const toggleSort = (key: typeof sortKey) => {
+    if (sortKey !== key) {
+      setSortKey(key);
+      setSortDir('asc');
+    } else {
+      setSortDir((prev) => (prev === 'asc' ? 'desc' : 'asc'));
+    }
+  };
+
+  const filtered = users
+    .filter((u) => {
+      const q = (localSearch || globalSearch).trim().toLowerCase();
+      if (!q) return true;
+      return (
+        String(u.id).includes(q) ||
+        (u.uid ?? '').toLowerCase().includes(q) ||
+        (u.username ?? '').toLowerCase().includes(q) ||
+        (u.email ?? '').toLowerCase().includes(q) ||
+        (u.displayName ?? '').toLowerCase().includes(q) ||
+        u.role.toLowerCase().includes(q) ||
+        roleName(u.role).toLowerCase().includes(q) ||
+        u.memberships?.some((m) => roleName(m.role).toLowerCase().includes(q))
+      );
+    })
+    .sort((a, b) => {
+      const dir = sortDir === 'desc' ? -1 : 1;
+      if (sortKey === 'id') return (a.id - b.id) * dir;
+      if (sortKey === 'uid') return (a.uid ?? '').localeCompare(b.uid ?? '') * dir;
+      if (sortKey === 'username') return (a.username ?? '').localeCompare(b.username ?? '') * dir;
+      if (sortKey === 'displayName') return (a.displayName ?? '').localeCompare(b.displayName ?? '') * dir;
+      if (sortKey === 'status') return a.status.localeCompare(b.status) * dir;
+      if (sortKey === 'auth') return a.authProvider.localeCompare(b.authProvider) * dir;
+      if (sortKey === 'role') return roleName(a.role).localeCompare(roleName(b.role)) * dir;
+      if (sortKey === 'tenants') {
+        const left = (a.memberships ?? []).map((m) => m.tenantName || String(m.tenantId)).join(', ');
+        const right = (b.memberships ?? []).map((m) => m.tenantName || String(m.tenantId)).join(', ');
+        return left.localeCompare(right) * dir;
+      }
+      return (a.lastLoginAt ?? '').localeCompare(b.lastLoginAt ?? '') * dir;
+    });
   const pagedUsers = filtered.slice((page - 1) * pageSize, page * pageSize);
 
   const handleCreateUser = async (e: React.FormEvent) => {
@@ -144,7 +195,7 @@ export function UsersRolesPage() {
         ldapDn: createForm.ldapDn.trim(),
         email: createForm.email.trim().toLowerCase(),
         status: createForm.status,
-        role: isPlatformAdmin ? createForm.role : 'data_analyst',
+        role: createForm.role,
         tenantAssignments:
           createForm.tenantId && createForm.role !== 'platform_admin'
             ? [
@@ -162,10 +213,8 @@ export function UsersRolesPage() {
         method: 'POST',
         body: JSON.stringify(payload),
       });
-      notify(
-        res.warning ? `User created. ${res.warning}` : `User "${res.user.username}" created.`,
-        res.warning ? 'warning' : 'success',
-      );
+      const warning = createForm.authProvider === 'local' && res.warning;
+      notify(warning ? `User created. ${warning}` : `User "${res.user.username}" created.`, warning ? 'warning' : 'success');
       setCreateOpen(false);
       setCreateForm((prev) => ({
         ...prev,
@@ -174,6 +223,8 @@ export function UsersRolesPage() {
         ldapDn: '',
         email: '',
         initialPassword: '',
+        role: '',
+        tenantRole: '',
       }));
       await load();
     } catch (err) {
@@ -183,8 +234,16 @@ export function UsersRolesPage() {
     }
   };
 
+  const openViewUser = (u: UserDTO) => {
+    setViewTarget(u);
+    setEditTarget(null);
+    setDetailMode('view');
+  };
+
   const openEditUser = (u: UserDTO) => {
+    setViewTarget(u);
     setEditTarget(u);
+    setDetailMode('edit');
     setEditForm({
       displayName: u.displayName || '',
       email: u.email || '',
@@ -195,9 +254,19 @@ export function UsersRolesPage() {
     });
   };
 
-  const handleUpdateUser = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const cancelEditUser = () => {
+    setEditTarget(null);
+    setViewTarget(null);
+    setDetailMode('view');
+  };
+
+  const handleUpdateUser = async (e?: React.FormEvent) => {
+    e?.preventDefault();
     if (!editTarget) return;
+    if (!editForm.displayName.trim()) {
+      notify('Full name is required.', 'warning');
+      return;
+    }
     setSubmitting(true);
     try {
       const body: Record<string, unknown> = {
@@ -207,13 +276,13 @@ export function UsersRolesPage() {
         ldapDn: editForm.ldapDn.trim(),
         status: editForm.status,
       };
-      if (isPlatformAdmin) body.role = editForm.role;
+      if (editForm.role !== editTarget.role) body.role = editForm.role;
       await apiRequest(`/users/${editTarget.id}`, {
         method: 'PATCH',
         body: JSON.stringify(body),
       });
       notify(`Updated "${editTarget.username}".`, 'success');
-      setEditTarget(null);
+      cancelEditUser();
       await load();
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Failed to update user.', 'error');
@@ -241,28 +310,11 @@ export function UsersRolesPage() {
     }
   };
 
-  const handleToggleStatus = async (u: UserDTO) => {
-    const nextStatus = u.status === 'disabled' ? 'active' : 'disabled';
-    try {
-      await apiRequest(`/users/${u.id}`, {
-        method: 'PATCH',
-        body: JSON.stringify({ status: nextStatus }),
-      });
-      notify(`User "${u.username}" set to ${nextStatus}.`, 'success');
-      await load();
-    } catch (err) {
-      notify(err instanceof Error ? err.message : 'Status update failed.', 'error');
-    }
-  };
-
   const openTenantAssignments = (u: UserDTO) => {
     setAssignTarget(u);
-    const existing = (u.memberships ?? []).map((m: TenantMembershipDTO) => ({
-      tenantId: m.tenantId,
-      role: (TENANT_ROLES.includes(m.role as Exclude<UserRole, 'platform_admin'>)
-        ? m.role
-        : 'data_analyst') as Exclude<UserRole, 'platform_admin'>,
-    }));
+    const existing = (u.memberships ?? [])
+      .filter((m) => isPlatformAdmin || tenantList.some((tenant) => tenant.id === m.tenantId))
+      .map(({ tenantId, role }) => ({ tenantId, role }));
     setAssignments(existing);
   };
 
@@ -298,16 +350,16 @@ export function UsersRolesPage() {
   const addAssignmentRow = () => {
     const unused = tenantList.find((item) => !assignments.some((a) => a.tenantId === item.id));
     if (!unused) return;
-    setAssignments((prev) => [...prev, { tenantId: unused.id, role: 'data_analyst' }]);
+    setAssignments((prev) => [...prev, { tenantId: unused.id, role: '' }]);
   };
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       <SectionHero
         eyebrow="Administration"
         title={t.nav.iam}
-        description="Manage local and future LDAP / Active Directory accounts, password resets, and multi-tenant role assignments."
-        countLabel={`${filtered.length} ${filtered.length === 1 ? 'user' : 'users'}`}
+        description="Create local accounts or grant LDAP access. Sign-in uses the account type automatically. Assign a tenant role for each workspace; tenant users can hold different roles."
+        countLabel={visibleCountLabel([{ count: filtered.length, singular: 'user' }])}
         icon={Users}
       />
 
@@ -321,16 +373,12 @@ export function UsersRolesPage() {
               setPage(1);
             }}
             searchPlaceholder="Search users by ID, username, name, or role..."
+            viewMode={viewMode === 'grid' ? 'grid' : 'list'}
+            onViewModeChange={(mode) => setViewMode(mode === 'grid' ? 'grid' : 'table')}
             actions={
               <>
-                <Button size="sm" variant="secondary" onClick={() => void load()} disabled={loading}>
-                  <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-                  Refresh
-                </Button>
-                <Button size="sm" variant="primary" onClick={() => setCreateOpen(true)}>
-                  <Plus className="w-3.5 h-3.5" />
-                  Create User
-                </Button>
+                <AddActionButton icon={Users} label="Create User" onClick={() => setCreateOpen(true)} />
+                <RefreshIconButton label="Refresh users" onClick={() => void load()} spinning={loading} disabled={loading} />
               </>
             }
           />
@@ -346,6 +394,23 @@ export function UsersRolesPage() {
                 setPageSize(n);
                 setPage(1);
               }}
+              onExport={() =>
+                downloadTableCsv(
+                  'users',
+                  ['ID', 'Code', 'Username', 'Full Name', 'Auth', 'Status', 'Account Role', 'Last Login'],
+                  filtered.map((u) => [
+                    u.id,
+                    u.uid,
+                    u.username,
+                    u.displayName,
+                    u.authProvider,
+                    u.status,
+                    roleName(u.role),
+                    u.lastLoginAt,
+                  ]),
+                )
+              }
+              exportLabel="Export displayed users"
             />
           ) : undefined
         }
@@ -358,33 +423,92 @@ export function UsersRolesPage() {
             description="Create a user account and assign it to one or more tenants."
             icon={Users}
             action={
-              <Button variant="primary" onClick={() => setCreateOpen(true)}>
-                Create User
-              </Button>
+              <AddActionButton icon={Users} label="Create User" onClick={() => setCreateOpen(true)} />
             }
           />
+        ) : viewMode === 'grid' ? (
+          <TableEntityGrid>
+            {pagedUsers.map((u) => (
+              <TableEntityGridCard
+                key={u.id}
+                selected={viewTarget?.id === u.id}
+                onClick={() => openViewUser(u)}
+                title={u.displayName || u.username}
+                subtitle={`#${u.id} · ${u.username}`}
+                status={<StatusLabel status={u.status} />}
+                meta={
+                  <>
+                    <p className="text-ink-secondary">Account: {roleName(u.role)}</p>
+                    {u.role !== 'platform_admin' && u.memberships?.map((m) => (
+                      <p key={m.tenantId} className="text-ink-muted">{m.tenantName || m.tenantCode}: {roleName(m.role)}</p>
+                    ))}
+                    <p className="text-ink-muted">
+                      {u.authProvider === 'ldap' ? 'LDAP / AD' : 'Local'} · {formatDateTime(u.lastLoginAt, locale)}
+                    </p>
+                  </>
+                }
+                actions={
+                  <ActionIconButton label={`Edit ${u.username}`} onClick={() => openEditUser(u)}>
+                    <Pencil className="w-4 h-4" strokeWidth={1.7} />
+                  </ActionIconButton>
+                }
+              />
+            ))}
+          </TableEntityGrid>
         ) : (
           <Table>
             <TableHead>
               <tr>
-                <TableHeaderCell className="w-[76px]">ID</TableHeaderCell>
-                <TableHeaderCell>Username</TableHeaderCell>
-                <TableHeaderCell>Full Name</TableHeaderCell>
-                <TableHeaderCell>Auth</TableHeaderCell>
-                <TableHeaderCell>Status</TableHeaderCell>
-                <TableHeaderCell>Assigned Tenant(s)</TableHeaderCell>
-                <TableHeaderCell>Role</TableHeaderCell>
-                <TableHeaderCell align="end">Last Login</TableHeaderCell>
+                <TableHeaderCell
+                  className="w-[76px]"
+                  sortDir={sortKey === 'id' ? sortDir : null}
+                  onSort={() => toggleSort('id')}
+                >
+                  ID
+                </TableHeaderCell>
+                <TableHeaderCell sortDir={sortKey === 'uid' ? sortDir : null} onSort={() => toggleSort('uid')}>
+                  Code
+                </TableHeaderCell>
+                <TableHeaderCell sortDir={sortKey === 'username' ? sortDir : null} onSort={() => toggleSort('username')}>
+                  Username
+                </TableHeaderCell>
+                <TableHeaderCell sortDir={sortKey === 'displayName' ? sortDir : null} onSort={() => toggleSort('displayName')}>
+                  Full Name
+                </TableHeaderCell>
+                <TableHeaderCell sortDir={sortKey === 'auth' ? sortDir : null} onSort={() => toggleSort('auth')}>
+                  Auth
+                </TableHeaderCell>
+                <TableHeaderCell sortDir={sortKey === 'status' ? sortDir : null} onSort={() => toggleSort('status')}>
+                  Status
+                </TableHeaderCell>
+                <TableHeaderCell sortDir={sortKey === 'tenants' ? sortDir : null} onSort={() => toggleSort('tenants')}>Assigned Tenant(s)</TableHeaderCell>
+                <TableHeaderCell sortDir={sortKey === 'role' ? sortDir : null} onSort={() => toggleSort('role')}>
+                  Account Role
+                </TableHeaderCell>
+                <TableHeaderCell
+                  align="end"
+                  sortDir={sortKey === 'lastLogin' ? sortDir : null}
+                  onSort={() => toggleSort('lastLogin')}
+                >
+                  Last Login
+                </TableHeaderCell>
                 <TableHeaderCell align="end">Actions</TableHeaderCell>
               </tr>
             </TableHead>
             <TableBody>
               {pagedUsers.map((u) => {
                 const membershipList = u.memberships ?? [];
-                const roleLabel = u.role === 'platform_admin' ? 'Administrator' : u.role.replace(/_/g, ' ');
                 return (
-                  <TableRow key={u.id}>
+                  <TableRow
+                    key={u.id}
+                    interactive
+                    selected={viewTarget?.id === u.id}
+                    onClick={() => openViewUser(u)}
+                  >
                     <TableIdCell id={u.id} />
+                    <TableCell mono className="whitespace-nowrap">
+                      {u.uid || '—'}
+                    </TableCell>
                     <TableCell mono className="font-medium text-ink whitespace-nowrap max-w-[180px] truncate">
                       <span title={u.username || u.email}>{u.username || u.email}</span>
                     </TableCell>
@@ -407,47 +531,26 @@ export function UsersRolesPage() {
                           {membershipList.map((m) => (
                             <div key={m.tenantId} className="whitespace-nowrap">
                               <span className="font-medium">{m.tenantName || m.tenantCode || `Tenant #${m.tenantId}`}</span>
-                              <span className="text-ink-subtle ms-1.5 capitalize">({m.role.replace(/_/g, ' ')})</span>
+                              <span className="text-ink-subtle ms-1.5">({roleName(m.role)})</span>
                             </div>
                           ))}
                         </div>
                       )}
                     </TableCell>
-                    <TableCell className="text-xs capitalize text-ink-secondary whitespace-nowrap">
-                      {roleLabel}
+                    <TableCell className="text-xs text-ink-secondary whitespace-nowrap">
+                      {roleName(u.role)}
                     </TableCell>
                     <TableCell align="end" mono className="text-ink-muted whitespace-nowrap">
                       {formatDateTime(u.lastLoginAt, locale)}
                     </TableCell>
                     <TableCell align="end" className="whitespace-nowrap">
-                      <div className="inline-flex items-center gap-1">
-                        <ActionIconButton
-                          tone="accent"
-                          label={`Assign tenants for ${u.username}`}
-                          onClick={() => openTenantAssignments(u)}
-                        >
-                          <Building2 className="w-4 h-4" strokeWidth={1.7} />
-                        </ActionIconButton>
-                        {u.authProvider !== 'ldap' && (
-                          <ActionIconButton
-                            label={`Reset password for ${u.username}`}
-                            onClick={() => {
-                              setResetTarget(u);
-                              setNewPassword('');
-                            }}
-                          >
-                            <KeyRound className="w-4 h-4" strokeWidth={1.7} />
-                          </ActionIconButton>
-                        )}
+                      <div className="inline-flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
                         <ActionIconButton
                           label={`Edit ${u.username}`}
                           onClick={() => openEditUser(u)}
                         >
                           <Pencil className="w-4 h-4" strokeWidth={1.7} />
                         </ActionIconButton>
-                        <Button size="sm" variant="ghost" onClick={() => void handleToggleStatus(u)}>
-                          {u.status === 'disabled' ? 'Enable' : 'Disable'}
-                        </Button>
                       </div>
                     </TableCell>
                   </TableRow>
@@ -458,11 +561,182 @@ export function UsersRolesPage() {
         )}
       </TableContainer>
 
+      <Dialog
+        open={Boolean(viewTarget)}
+        title={viewTarget ? viewTarget.displayName || viewTarget.username : ''}
+        description={viewTarget ? `User ID: #${viewTarget.id} · Code: ${viewTarget.uid || '—'}` : ''}
+        onClose={cancelEditUser}
+        maxWidthClass="max-w-lg"
+        footer={
+          viewTarget ? (
+            detailMode === 'edit' ? (
+              <EditSessionActions saving={submitting} onCancel={cancelEditUser} onApply={() => void handleUpdateUser()} />
+            ) : (
+              <div className="flex flex-wrap justify-end gap-2">
+                <Button variant="secondary" onClick={cancelEditUser}>
+                  Close
+                </Button>
+                {viewTarget.role !== 'platform_admin' && (
+                  <Button variant="secondary" onClick={() => openTenantAssignments(viewTarget)}>
+                    Assign Tenants
+                  </Button>
+                )}
+                {viewTarget.authProvider !== 'ldap' && (
+                  <Button
+                    variant="secondary"
+                    onClick={() => {
+                      setResetTarget(viewTarget);
+                      setNewPassword('');
+                    }}
+                  >
+                    Reset Password
+                  </Button>
+                )}
+                <Button variant="secondary" onClick={() => openEditUser(viewTarget)}>
+                  Edit User
+                </Button>
+              </div>
+            )
+          ) : null
+        }
+      >
+        {viewTarget && (
+          <form
+            className="space-y-4"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (detailMode === 'edit') void handleUpdateUser();
+            }}
+          >
+            {detailMode === 'edit' ? (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <Field label="Full Name" htmlFor="edit-user-name">
+                  <input
+                    id="edit-user-name"
+                    required
+                    className={inputClass}
+                    value={editForm.displayName}
+                    onChange={(e) => setEditForm({ ...editForm, displayName: e.target.value })}
+                  />
+                </Field>
+                <Field label="Email" htmlFor="edit-user-email">
+                  <input
+                    id="edit-user-email"
+                    type="email"
+                    className={inputClass}
+                    value={editForm.email}
+                    onChange={(e) => setEditForm({ ...editForm, email: e.target.value })}
+                  />
+                </Field>
+                <Field label="Auth Provider" htmlFor="edit-user-auth">
+                  <select
+                    id="edit-user-auth"
+                    className={inputClass}
+                    value={editForm.authProvider}
+                    onChange={(e) => setEditForm({ ...editForm, authProvider: e.target.value as AuthProviderType })}
+                  >
+                    <option value="local">Local Account</option>
+                    <option value="ldap">LDAP / Active Directory</option>
+                  </select>
+                </Field>
+                {editForm.authProvider === 'ldap' && (
+                  <Field label="LDAP DN" htmlFor="edit-user-ldap">
+                    <input
+                      id="edit-user-ldap"
+                      className={inputClass}
+                      value={editForm.ldapDn}
+                      onChange={(e) => setEditForm({ ...editForm, ldapDn: e.target.value })}
+                    />
+                  </Field>
+                )}
+                <Field label="Account Role" htmlFor="edit-user-role">
+                  <select
+                    id="edit-user-role"
+                    className={inputClass}
+                    value={editForm.role}
+                    onChange={(e) => setEditForm({ ...editForm, role: e.target.value })}
+                  >
+                    <RoleOptions roles={accountRoles} current={editForm.role} />
+                  </select>
+                </Field>
+                <Field label="Status" htmlFor="edit-user-status">
+                  <select
+                    id="edit-user-status"
+                    className={inputClass}
+                    value={editForm.status}
+                    onChange={(e) => setEditForm({ ...editForm, status: e.target.value as 'active' | 'disabled' })}
+                  >
+                    <option value="active">Active</option>
+                    <option value="disabled">Disabled</option>
+                  </select>
+                </Field>
+              </div>
+            ) : (
+              <div className="grid grid-cols-2 gap-3 text-xs">
+                <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3">
+                  <p className="text-slate-500">Username</p>
+                  <p className="mt-1 font-mono text-slate-900 dark:text-slate-100">{viewTarget.username}</p>
+                </div>
+                <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3">
+                  <p className="text-slate-500">Full Name</p>
+                  <p className="mt-1 font-medium text-slate-900 dark:text-slate-100">{viewTarget.displayName || '—'}</p>
+                </div>
+                <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3">
+                  <p className="text-slate-500">Email</p>
+                  <p className="mt-1 font-medium text-slate-900 dark:text-slate-100">{viewTarget.email || '—'}</p>
+                </div>
+                <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3">
+                  <p className="text-slate-500">Auth Provider</p>
+                  <p className="mt-1 font-medium text-slate-900 dark:text-slate-100">
+                    {viewTarget.authProvider === 'ldap' ? 'LDAP / AD' : 'Local'}
+                  </p>
+                </div>
+                {viewTarget.authProvider === 'ldap' && (
+                  <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3 col-span-2">
+                    <p className="text-slate-500">LDAP DN</p>
+                    <p className="mt-1 font-mono text-slate-900 dark:text-slate-100">{viewTarget.ldapDn || '—'}</p>
+                  </div>
+                )}
+                <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3">
+                  <p className="text-slate-500">Account Role</p>
+                  <p className="mt-1 font-medium text-slate-900 dark:text-slate-100">{roleName(viewTarget.role)}</p>
+                </div>
+                <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3">
+                  <p className="text-slate-500">Status</p>
+                  <div className="mt-1">
+                    <StatusLabel status={viewTarget.status} />
+                  </div>
+                </div>
+                <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3 col-span-2">
+                  <p className="text-slate-500">Assigned Tenants</p>
+                  <p className="mt-1 text-slate-900 dark:text-slate-100">
+                    {viewTarget.role === 'platform_admin'
+                      ? 'All Tenants (Global)'
+                      : (viewTarget.memberships ?? []).length === 0
+                        ? 'Unassigned'
+                        : (viewTarget.memberships ?? [])
+                            .map((m) => `${m.tenantName || m.tenantCode} (${roleName(m.role)})`)
+                            .join(', ')}
+                  </p>
+                </div>
+                <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3 col-span-2">
+                  <p className="text-slate-500">Last Login</p>
+                  <p className="mt-1 font-mono text-slate-900 dark:text-slate-100">
+                    {formatDateTime(viewTarget.lastLoginAt, locale)}
+                  </p>
+                </div>
+              </div>
+            )}
+          </form>
+        )}
+        <p className="mt-3 text-xs text-ink-muted">{roleScopeHint}</p>
+      </Dialog>
+
       {/* Create User Modal */}
       <Dialog
         open={createOpen}
         title="Create User"
-        description="Provision a local account (hashed with scrypt) or pre-register an LDAP / Active Directory username."
+        description="Create a local or LDAP / Active Directory account."
         onClose={() => setCreateOpen(false)}
         maxWidthClass="max-w-lg"
       >
@@ -551,22 +825,21 @@ export function UsersRolesPage() {
                 <option value="disabled">Disabled</option>
               </select>
             </Field>
-            {isPlatformAdmin && (
-              <Field label="Role" htmlFor="user-platform-role">
-                <select
-                  id="user-platform-role"
-                  className={inputClass}
-                  value={createForm.role}
-                  onChange={(e) => setCreateForm({ ...createForm, role: e.target.value as UserRole })}
-                >
-                  {PLATFORM_ROLES.map((r) => (
-                    <option key={r} value={r}>
-                      {r === 'platform_admin' ? 'Administrator' : r.replace(/_/g, ' ')}
-                    </option>
-                  ))}
-                </select>
-              </Field>
-            )}
+            <Field label="Account Role" htmlFor="user-platform-role">
+              <select
+                id="user-platform-role"
+                required
+                className={inputClass}
+                value={createForm.role}
+                onChange={(e) => {
+                  const role = e.target.value;
+                  const tenantRole = createForm.tenantRole || role;
+                  setCreateForm({ ...createForm, role, tenantRole: role === 'platform_admin' ? '' : tenantRole });
+                }}
+              >
+                <RoleOptions roles={accountRoles} current={createForm.role} />
+              </select>
+            </Field>
           </div>
           {createForm.role !== 'platform_admin' && (
             <div className="grid grid-cols-2 gap-3 pt-1 border-t border-slate-100 dark:border-slate-800">
@@ -574,10 +847,11 @@ export function UsersRolesPage() {
                 <select
                   id="user-tenant"
                   className={inputClass}
+                  required={!isPlatformAdmin}
                   value={createForm.tenantId}
                   onChange={(e) => setCreateForm({ ...createForm, tenantId: e.target.value })}
                 >
-                  <option value="">No tenant yet</option>
+                  <option value="" disabled={!isPlatformAdmin}>{isPlatformAdmin ? 'No tenant yet' : 'Choose tenant'}</option>
                   {tenantList.map((ten) => (
                     <option key={ten.id} value={ten.id}>
                       {ten.name} ({ten.code})
@@ -589,115 +863,23 @@ export function UsersRolesPage() {
                 <select
                   id="user-tenant-role"
                   className={inputClass}
+                  disabled={!createForm.tenantId}
+                  required={Boolean(createForm.tenantId)}
                   value={createForm.tenantRole}
-                  onChange={(e) =>
-                    setCreateForm({
-                      ...createForm,
-                      tenantRole: e.target.value as Exclude<UserRole, 'platform_admin'>,
-                    })
-                  }
+                  onChange={(e) => setCreateForm({ ...createForm, tenantRole: e.target.value })}
                 >
-                  {TENANT_ROLES.map((r) => (
-                    <option key={r} value={r}>
-                      {r.replace(/_/g, ' ')}
-                    </option>
-                  ))}
+                  <RoleOptions roles={tenantRoles} current={createForm.tenantRole} />
                 </select>
               </Field>
             </div>
           )}
+          <p className="text-xs text-ink-muted">{roleScopeHint}</p>
           <div className="flex justify-end gap-2 pt-2">
             <Button variant="secondary" onClick={() => setCreateOpen(false)}>
               {t.common.cancel}
             </Button>
             <Button variant="primary" type="submit" disabled={submitting}>
               {submitting ? 'Creating...' : 'Create User'}
-            </Button>
-          </div>
-        </form>
-      </Dialog>
-
-      {/* Edit User Modal */}
-      <Dialog
-        open={Boolean(editTarget)}
-        title={editTarget ? `Edit User — ${editTarget.username}` : 'Edit User'}
-        onClose={() => setEditTarget(null)}
-        maxWidthClass="max-w-md"
-      >
-        <form onSubmit={handleUpdateUser} className="space-y-4">
-          <Field label="Full Name" htmlFor="edit-user-name">
-            <input
-              id="edit-user-name"
-              required
-              className={inputClass}
-              value={editForm.displayName}
-              onChange={(e) => setEditForm({ ...editForm, displayName: e.target.value })}
-            />
-          </Field>
-          <Field label="Email (optional)" htmlFor="edit-user-email">
-            <input
-              id="edit-user-email"
-              type="email"
-              className={inputClass}
-              value={editForm.email}
-              onChange={(e) => setEditForm({ ...editForm, email: e.target.value })}
-              placeholder="Optional contact address"
-            />
-          </Field>
-          <Field label="Auth Provider" htmlFor="edit-user-provider">
-            <select
-              id="edit-user-provider"
-              className={inputClass}
-              value={editForm.authProvider}
-              onChange={(e) => setEditForm({ ...editForm, authProvider: e.target.value as AuthProviderType })}
-            >
-              <option value="local">Local Account</option>
-              <option value="ldap">LDAP / Active Directory</option>
-            </select>
-          </Field>
-          {editForm.authProvider === 'ldap' && (
-            <Field label="LDAP Distinguished Name (optional)" htmlFor="edit-user-ldap-dn">
-              <input
-                id="edit-user-ldap-dn"
-                className={inputClass}
-                value={editForm.ldapDn}
-                onChange={(e) => setEditForm({ ...editForm, ldapDn: e.target.value })}
-              />
-            </Field>
-          )}
-          {isPlatformAdmin && (
-            <Field label="Role" htmlFor="edit-user-role">
-              <select
-                id="edit-user-role"
-                className={inputClass}
-                value={editForm.role}
-                onChange={(e) => setEditForm({ ...editForm, role: e.target.value as UserRole })}
-              >
-                {PLATFORM_ROLES.map((r) => (
-                  <option key={r} value={r}>
-                    {r === 'platform_admin' ? 'Administrator' : r.replace(/_/g, ' ')}
-                  </option>
-                ))}
-              </select>
-            </Field>
-          )}
-          <Field label="Status" htmlFor="edit-user-status">
-            <select
-              id="edit-user-status"
-              className={inputClass}
-              value={editForm.status}
-              onChange={(e) => setEditForm({ ...editForm, status: e.target.value as 'active' | 'disabled' })}
-            >
-              <option value="active">Active</option>
-              <option value="disabled">Disabled</option>
-            </select>
-          </Field>
-          <div className="flex justify-end gap-2 pt-2">
-            <Button variant="secondary" onClick={() => setEditTarget(null)}>
-              {t.common.cancel}
-            </Button>
-            <Button variant="primary" type="submit" disabled={submitting}>
-              {submitting ? 'Saving...' : 'Save Changes'}
             </Button>
           </div>
         </form>
@@ -749,7 +931,7 @@ export function UsersRolesPage() {
       <Dialog
         open={Boolean(assignTarget)}
         title={assignTarget ? `Tenant Assignments — ${assignTarget.displayName || assignTarget.username}` : 'Tenant Assignments'}
-        description="Assign this user to one or more tenants and configure their tenant-scoped role."
+        description="Choose a role for each tenant. It takes precedence over the account role in that tenant."
         onClose={() => setAssignTarget(null)}
         maxWidthClass="max-w-lg"
       >
@@ -776,7 +958,7 @@ export function UsersRolesPage() {
                       }
                     >
                       {tenantList.map((ten) => (
-                        <option key={ten.id} value={ten.id}>
+                        <option key={ten.id} value={ten.id} disabled={assignments.some((a, i) => i !== idx && a.tenantId === ten.id)}>
                           {ten.name} ({ten.code})
                         </option>
                       ))}
@@ -788,18 +970,12 @@ export function UsersRolesPage() {
                       onChange={(e) =>
                         setAssignments((prev) =>
                           prev.map((item, i) =>
-                            i === idx
-                              ? { ...item, role: e.target.value as Exclude<UserRole, 'platform_admin'> }
-                              : item,
+                            i === idx ? { ...item, role: e.target.value } : item,
                           ),
                         )
                       }
                     >
-                      {TENANT_ROLES.map((r) => (
-                        <option key={r} value={r}>
-                          {r.replace(/_/g, ' ')}
-                        </option>
-                      ))}
+                      <RoleOptions roles={tenantRoles} current={row.role} />
                     </select>
                     <button
                       type="button"
@@ -821,20 +997,17 @@ export function UsersRolesPage() {
               </div>
             )}
             <div className="flex items-center justify-between pt-2 border-t border-slate-100 dark:border-slate-800">
-              <Button
-                variant="secondary"
-                size="sm"
+              <AddActionButton
+                icon={Building2}
+                label="Add Tenant"
                 onClick={addAssignmentRow}
-                disabled={assignments.length >= tenantList.length}
-              >
-                <Plus className="w-3.5 h-3.5" />
-                Add Tenant
-              </Button>
+                disabled={!tenantRoles.length || assignments.length >= tenantList.length}
+              />
               <div className="flex items-center gap-2">
                 <Button variant="secondary" onClick={() => setAssignTarget(null)}>
                   {t.common.cancel}
                 </Button>
-                <Button variant="primary" disabled={submitting} onClick={() => void handleSaveAssignments()}>
+                <Button variant="primary" disabled={submitting || assignments.some((a) => !a.role)} onClick={() => void handleSaveAssignments()}>
                   {submitting ? 'Saving...' : 'Save Assignments'}
                 </Button>
               </div>
@@ -850,9 +1023,25 @@ export function SecurityAuditPage() {
   const { isLiveMode, locale, t } = useApp();
   const [events, setEvents] = useState<AuditLogDTO[]>(() => (isLiveMode ? [] : DEMO_AUDIT));
   const [loading, setLoading] = useState<boolean>(isLiveMode);
-  const [localSearch, setLocalSearch] = useState('');
-  const [page, setPage] = useState(1);
-  const [pageSize, setPageSize] = useState(10);
+  const [viewMode, setViewMode] = useState<'table' | 'grid'>('table');
+  const auditTable = useTableState<
+    AuditLogDTO,
+    'id' | 'timestamp' | 'actor' | 'action' | 'resource' | 'summary'
+  >({
+    rows: events,
+    searchText: (evt) =>
+      `${evt.id} ${evt.timestamp} ${evt.actorEmail} ${evt.action} ${evt.resourceType} ${evt.resourceId} ${evt.summary}`,
+    sortValue: (evt, key) => {
+      if (key === 'id') return evt.id;
+      if (key === 'timestamp') return evt.timestamp;
+      if (key === 'actor') return evt.actorEmail;
+      if (key === 'action') return evt.action;
+      if (key === 'resource') return `${evt.resourceType}:${evt.resourceId}`;
+      return evt.summary;
+    },
+    initialSort: 'timestamp',
+    initialDir: 'desc',
+  });
 
   const loadEvents = useCallback(() => {
     if (!isLiveMode) {
@@ -871,83 +1060,127 @@ export function SecurityAuditPage() {
     loadEvents();
   }, [loadEvents]);
 
-  const filteredEvents = events.filter((evt) => {
-    const q = localSearch.trim().toLowerCase();
-    if (!q) return true;
-    return (
-      String(evt.id).includes(q) ||
-      evt.actorEmail.toLowerCase().includes(q) ||
-      evt.action.toLowerCase().includes(q) ||
-      evt.resourceType.toLowerCase().includes(q) ||
-      evt.summary.toLowerCase().includes(q)
-    );
-  });
-  const pagedEvents = filteredEvents.slice((page - 1) * pageSize, page * pageSize);
-
   return (
-    <div className="space-y-6 min-w-0 max-w-full">
+    <div className="space-y-5 min-w-0 max-w-full">
       <SectionHero
         eyebrow="Governance & Security"
         title={t.nav.security}
         description="Immutable security and governance audit trail stored in PostgreSQL audit_logs."
-        countLabel={`${events.length} ${events.length === 1 ? 'event' : 'events'}`}
+        countLabel={visibleCountLabel([{ count: events.length, singular: 'event' }])}
         icon={ShieldCheck}
       />
       <TableContainer
         toolbar={
           <TableToolbar
             className="!border-0 !rounded-none !shadow-none !bg-transparent !p-0"
-            searchValue={localSearch}
-            onSearchChange={(val) => {
-              setLocalSearch(val);
-              setPage(1);
-            }}
+            searchValue={auditTable.search}
+            onSearchChange={auditTable.onSearchChange}
             searchPlaceholder="Search audit events by ID, actor, action, or summary..."
+            viewMode={viewMode === 'grid' ? 'grid' : 'list'}
+            onViewModeChange={(mode) => setViewMode(mode === 'grid' ? 'grid' : 'table')}
             actions={
-              <Button size="sm" variant="secondary" onClick={loadEvents} disabled={loading}>
-                <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-                Refresh
-              </Button>
+              <RefreshIconButton label="Refresh audit events" onClick={loadEvents} spinning={loading} disabled={loading} />
             }
           />
         }
         footer={
-          filteredEvents.length > 0 ? (
+          auditTable.filtered.length > 0 ? (
             <TablePagination
-              page={page}
-              pageSize={pageSize}
-              totalItems={filteredEvents.length}
-              onPageChange={setPage}
-              onPageSizeChange={(n) => {
-                setPageSize(n);
-                setPage(1);
-              }}
+              page={auditTable.page}
+              pageSize={auditTable.pageSize}
+              totalItems={auditTable.filtered.length}
+              onPageChange={auditTable.setPage}
+              onPageSizeChange={auditTable.setPageSize}
+              onExport={() =>
+                downloadTableCsv(
+                  'audit-events',
+                  ['ID', 'Timestamp', 'Actor', 'Action', 'Resource', 'Summary'],
+                  auditTable.pageRows.map((evt) => [
+                    evt.id,
+                    evt.timestamp,
+                    evt.actorEmail,
+                    evt.action,
+                    `${evt.resourceType}:${evt.resourceId}`,
+                    evt.summary,
+                  ]),
+                )
+              }
+              exportLabel="Export displayed audit events"
             />
           ) : undefined
         }
       >
         {loading ? (
           <div className="px-6 py-12 text-center text-sm text-ink-muted">{t.common.loading}</div>
-        ) : filteredEvents.length === 0 ? (
+        ) : auditTable.filtered.length === 0 ? (
           <EmptyState
             title="No audit events recorded"
             description="Security and governance actions will appear here automatically."
             icon={ShieldCheck}
           />
+        ) : viewMode === 'grid' ? (
+          <TableEntityGrid>
+            {auditTable.pageRows.map((evt) => (
+              <TableEntityGridCard
+                key={evt.id}
+                title={evt.action}
+                subtitle={`#${evt.id} · ${formatDateTime(evt.timestamp, locale)}`}
+                meta={
+                  <>
+                    <p className="text-ink-secondary truncate">{evt.actorEmail}</p>
+                    <p className="text-ink-muted truncate">{evt.summary}</p>
+                  </>
+                }
+              />
+            ))}
+          </TableEntityGrid>
         ) : (
           <Table>
             <TableHead>
               <tr>
-                <TableHeaderCell className="w-[76px]">ID</TableHeaderCell>
-                <TableHeaderCell>Timestamp</TableHeaderCell>
-                <TableHeaderCell>Actor</TableHeaderCell>
-                <TableHeaderCell>Action</TableHeaderCell>
-                <TableHeaderCell>Resource</TableHeaderCell>
-                <TableHeaderCell>Summary</TableHeaderCell>
+                <TableHeaderCell
+                  className="w-[76px]"
+                  sortDir={auditTable.sortKey === 'id' ? auditTable.sortDir : null}
+                  onSort={() => auditTable.toggleSort('id')}
+                >
+                  ID
+                </TableHeaderCell>
+                <TableHeaderCell
+                  sortDir={auditTable.sortKey === 'timestamp' ? auditTable.sortDir : null}
+                  onSort={() => auditTable.toggleSort('timestamp')}
+                >
+                  Timestamp
+                </TableHeaderCell>
+                <TableHeaderCell
+                  sortDir={auditTable.sortKey === 'actor' ? auditTable.sortDir : null}
+                  onSort={() => auditTable.toggleSort('actor')}
+                >
+                  Actor
+                </TableHeaderCell>
+                <TableHeaderCell
+                  sortDir={auditTable.sortKey === 'action' ? auditTable.sortDir : null}
+                  onSort={() => auditTable.toggleSort('action')}
+                >
+                  Action
+                </TableHeaderCell>
+                <TableHeaderCell
+                  sortDir={auditTable.sortKey === 'resource' ? auditTable.sortDir : null}
+                  onSort={() => auditTable.toggleSort('resource')}
+                >
+                  Resource
+                </TableHeaderCell>
+                <TableHeaderCell
+                  sortDir={auditTable.sortKey === 'summary' ? auditTable.sortDir : null}
+                  onSort={() => auditTable.toggleSort('summary')}
+                >
+                  Summary
+                </TableHeaderCell>
               </tr>
             </TableHead>
             <TableBody>
-              {pagedEvents.map((evt) => (
+              {auditTable.pageRows.length === 0 ? (
+                <TableState colSpan={6}>No audit events match this search.</TableState>
+              ) : auditTable.pageRows.map((evt) => (
                 <TableRow key={evt.id}>
                   <TableIdCell id={evt.id} />
                   <TableCell mono className="text-ink-muted whitespace-nowrap">
@@ -979,6 +1212,35 @@ export function InfrastructurePage() {
   const { isLiveMode, infrastructure, locale, t } = useApp();
   const [workers, setWorkers] = useState<WorkerHeartbeatDTO[]>(() => (isLiveMode ? [] : DEMO_WORKERS));
   const [loadingWorkers, setLoadingWorkers] = useState<boolean>(isLiveMode);
+  const [workerViewMode, setWorkerViewMode] = useState<'table' | 'grid'>('table');
+  const [infraViewMode, setInfraViewMode] = useState<'table' | 'grid'>('table');
+  const infraTable = useTableState({
+    rows: infrastructure,
+    searchText: (row) => `${row.id} ${row.name} ${row.plane} ${row.configuredVia} ${row.detail} ${row.status}`,
+    sortValue: (row, key) => {
+      if (key === 'id') return row.id;
+      if (key === 'name') return row.name;
+      if (key === 'plane') return row.plane;
+      if (key === 'config') return row.configuredVia;
+      if (key === 'detail') return row.detail;
+      return row.status;
+    },
+    initialSort: 'name',
+  });
+  const workerTable = useTableState({
+    rows: workers,
+    searchText: (row) => `${row.workerId} ${row.hostname} ${row.health} ${row.version} ${row.queue} ${row.capabilities.join(' ')}`,
+    sortValue: (row, key) => {
+      if (key === 'id') return row.workerId;
+      if (key === 'hostname') return row.hostname;
+      if (key === 'health') return row.health;
+      if (key === 'version') return row.version;
+      if (key === 'load') return row.activeJobs;
+      if (key === 'capabilities') return row.capabilities.join(', ');
+      return row.lastHeartbeatAt ?? '';
+    },
+    initialSort: 'hostname',
+  });
 
   const loadWorkers = useCallback(async () => {
     if (!isLiveMode) {
@@ -1001,12 +1263,12 @@ export function InfrastructurePage() {
   }, [loadWorkers]);
 
   return (
-    <div className="space-y-6 min-w-0 max-w-full">
+    <div className="space-y-5 min-w-0 max-w-full">
       <SectionHero
         eyebrow="Operations"
         title={t.nav.infrastructure}
         description="Transparent architectural plane health and live Python Data Plane worker heartbeat registry."
-        countLabel={`${workers.length} ${workers.length === 1 ? 'worker' : 'workers'}`}
+        countLabel={visibleCountLabel([{ count: workers.length, singular: 'worker' }])}
         icon={Server}
       />
       <TableContainer
@@ -1015,22 +1277,59 @@ export function InfrastructurePage() {
             className="!border-0 !rounded-none !shadow-none !bg-transparent !p-0"
             title="Service & Integration Matrix"
             subtitle="Configured infrastructure planes and runtime dependencies."
+            searchValue={infraTable.search}
+            onSearchChange={infraTable.onSearchChange}
+            searchPlaceholder="Search infrastructure..."
+            viewMode={infraViewMode === 'grid' ? 'grid' : 'list'}
+            onViewModeChange={(mode) => setInfraViewMode(mode === 'grid' ? 'grid' : 'table')}
+          />
+        }
+        footer={
+          <TablePagination
+            page={infraTable.page}
+            pageSize={infraTable.pageSize}
+            totalItems={infraTable.filtered.length}
+            onPageChange={infraTable.setPage}
+            onPageSizeChange={infraTable.setPageSize}
+            exportLabel="Export displayed infrastructure"
+            onExport={() =>
+              downloadTableCsv(
+                'infrastructure',
+                ['ID', 'Component', 'Plane', 'Configuration', 'Detail', 'Status'],
+                infraTable.pageRows.map((svc) => [svc.id, svc.name, svc.plane, svc.configuredVia, svc.detail, svc.status]),
+              )
+            }
           />
         }
       >
+        {infraViewMode === 'grid' ? (
+          <TableEntityGrid>
+            {infraTable.pageRows.map((svc) => (
+              <TableEntityGridCard
+                key={svc.id}
+                title={svc.name}
+                subtitle={`${svc.id} · ${svc.plane}`}
+                status={<StatusLabel status={svc.status} />}
+                meta={<p className="text-ink-muted truncate">{svc.detail}</p>}
+              />
+            ))}
+          </TableEntityGrid>
+        ) : (
         <Table>
           <TableHead>
             <tr>
-              <TableHeaderCell className="w-[120px]">ID</TableHeaderCell>
-              <TableHeaderCell>Component</TableHeaderCell>
-              <TableHeaderCell>Plane</TableHeaderCell>
-              <TableHeaderCell>Configuration</TableHeaderCell>
-              <TableHeaderCell>Detail</TableHeaderCell>
-              <TableHeaderCell align="end">Status</TableHeaderCell>
+              <TableHeaderCell className="w-[120px]" sortDir={infraTable.sortKey === 'id' ? infraTable.sortDir : null} onSort={() => infraTable.toggleSort('id')}>ID</TableHeaderCell>
+              <TableHeaderCell sortDir={infraTable.sortKey === 'name' ? infraTable.sortDir : null} onSort={() => infraTable.toggleSort('name')}>Component</TableHeaderCell>
+              <TableHeaderCell sortDir={infraTable.sortKey === 'plane' ? infraTable.sortDir : null} onSort={() => infraTable.toggleSort('plane')}>Plane</TableHeaderCell>
+              <TableHeaderCell sortDir={infraTable.sortKey === 'config' ? infraTable.sortDir : null} onSort={() => infraTable.toggleSort('config')}>Configuration</TableHeaderCell>
+              <TableHeaderCell sortDir={infraTable.sortKey === 'detail' ? infraTable.sortDir : null} onSort={() => infraTable.toggleSort('detail')}>Detail</TableHeaderCell>
+              <TableHeaderCell align="end" sortDir={infraTable.sortKey === 'status' ? infraTable.sortDir : null} onSort={() => infraTable.toggleSort('status')}>Status</TableHeaderCell>
             </tr>
           </TableHead>
           <TableBody>
-            {infrastructure.map((svc) => (
+            {infraTable.pageRows.length === 0 ? (
+              <TableState colSpan={6}>No infrastructure components match this search.</TableState>
+            ) : infraTable.pageRows.map((svc) => (
               <TableRow key={svc.id}>
                 <TableIdCell id={svc.id} prefix="" className="w-[120px]" />
                 <TableCell className="text-xs font-medium text-ink whitespace-nowrap">
@@ -1052,6 +1351,7 @@ export function InfrastructurePage() {
             ))}
           </TableBody>
         </Table>
+        )}
       </TableContainer>
 
       <TableContainer
@@ -1060,13 +1360,39 @@ export function InfrastructurePage() {
             className="!border-0 !rounded-none !shadow-none !bg-transparent !p-0"
             title="Worker Heartbeat Registry"
             subtitle="Workers register via POST /api/v1/workers/heartbeat using ETL_WORKER_API_TOKEN (online <= 90s, stale <= 5m)."
+            searchValue={workerTable.search}
+            onSearchChange={workerTable.onSearchChange}
+            searchPlaceholder="Search workers..."
+            viewMode={workerViewMode === 'grid' ? 'grid' : 'list'}
+            onViewModeChange={(mode) => setWorkerViewMode(mode === 'grid' ? 'grid' : 'table')}
             actions={
-              <Button variant="secondary" size="sm" onClick={loadWorkers} disabled={loadingWorkers}>
-                <RefreshCw className={`w-3.5 h-3.5 ${loadingWorkers ? 'animate-spin' : ''}`} />
-                Refresh
-              </Button>
+              <RefreshIconButton
+                label="Refresh workers"
+                onClick={loadWorkers}
+                spinning={loadingWorkers}
+                disabled={loadingWorkers}
+              />
             }
           />
+        }
+        footer={
+          workerTable.filtered.length > 0 ? (
+            <TablePagination
+              page={workerTable.page}
+              pageSize={workerTable.pageSize}
+              totalItems={workerTable.filtered.length}
+              onPageChange={workerTable.setPage}
+              onPageSizeChange={workerTable.setPageSize}
+              exportLabel="Export displayed workers"
+              onExport={() =>
+                downloadTableCsv(
+                  'workers',
+                  ['ID', 'Hostname', 'Health', 'Version', 'Queue', 'Last Heartbeat'],
+                  workerTable.pageRows.map((w) => [w.workerId, w.hostname, w.health, w.version, w.queue, w.lastHeartbeatAt ?? '']),
+                )
+              }
+            />
+          ) : undefined
         }
       >
         {workers.length === 0 ? (
@@ -1075,21 +1401,40 @@ export function InfrastructurePage() {
             description="No workers have reported a heartbeat yet. Point Python workers to POST /api/v1/workers/heartbeat with ETL_WORKER_API_TOKEN."
             icon={Server}
           />
+        ) : workerViewMode === 'grid' ? (
+          <TableEntityGrid>
+            {workerTable.pageRows.map((w) => (
+              <TableEntityGridCard
+                key={w.workerId}
+                title={w.hostname}
+                subtitle={w.workerId}
+                status={<StatusLabel status={w.health} />}
+                meta={
+                  <>
+                    <p className="font-mono text-ink-muted">v{w.version} · {w.queue}</p>
+                    <p className="text-ink-muted">{w.activeJobs} active · {formatDateTime(w.lastHeartbeatAt, locale)}</p>
+                  </>
+                }
+              />
+            ))}
+          </TableEntityGrid>
         ) : (
           <Table>
             <TableHead>
               <tr>
-                <TableHeaderCell className="w-[140px]">ID</TableHeaderCell>
-                <TableHeaderCell>Hostname</TableHeaderCell>
-                <TableHeaderCell>Health</TableHeaderCell>
-                <TableHeaderCell>Version / Queue</TableHeaderCell>
-                <TableHeaderCell>Load</TableHeaderCell>
-                <TableHeaderCell>Capabilities</TableHeaderCell>
-                <TableHeaderCell align="end">Last Heartbeat</TableHeaderCell>
+                <TableHeaderCell className="w-[140px]" sortDir={workerTable.sortKey === 'id' ? workerTable.sortDir : null} onSort={() => workerTable.toggleSort('id')}>ID</TableHeaderCell>
+                <TableHeaderCell sortDir={workerTable.sortKey === 'hostname' ? workerTable.sortDir : null} onSort={() => workerTable.toggleSort('hostname')}>Hostname</TableHeaderCell>
+                <TableHeaderCell sortDir={workerTable.sortKey === 'health' ? workerTable.sortDir : null} onSort={() => workerTable.toggleSort('health')}>Health</TableHeaderCell>
+                <TableHeaderCell sortDir={workerTable.sortKey === 'version' ? workerTable.sortDir : null} onSort={() => workerTable.toggleSort('version')}>Version / Queue</TableHeaderCell>
+                <TableHeaderCell sortDir={workerTable.sortKey === 'load' ? workerTable.sortDir : null} onSort={() => workerTable.toggleSort('load')}>Load</TableHeaderCell>
+                <TableHeaderCell sortDir={workerTable.sortKey === 'capabilities' ? workerTable.sortDir : null} onSort={() => workerTable.toggleSort('capabilities')}>Capabilities</TableHeaderCell>
+                <TableHeaderCell align="end" sortDir={workerTable.sortKey === 'heartbeat' ? workerTable.sortDir : null} onSort={() => workerTable.toggleSort('heartbeat')}>Last Heartbeat</TableHeaderCell>
               </tr>
             </TableHead>
             <TableBody>
-              {workers.map((w) => (
+              {workerTable.pageRows.length === 0 ? (
+                <TableState colSpan={7}>No workers match this search.</TableState>
+              ) : workerTable.pageRows.map((w) => (
                 <TableRow key={w.workerId}>
                   <TableIdCell id={w.workerId} prefix="" className="w-[140px] max-w-[160px] truncate" />
                   <TableCell mono className="text-xs text-ink whitespace-nowrap">
@@ -1195,7 +1540,7 @@ export function SettingsPage() {
   };
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       <SectionHero
         eyebrow="Administration"
         title={t.nav.settings}
@@ -1204,15 +1549,15 @@ export function SettingsPage() {
       />
       <Panel
         title="ETL Execution Defaults"
-        subtitle={editing ? 'Editing defaults — click check to save or X to discard.' : 'Click edit to modify default execution parameters.'}
+        subtitle={editing ? 'Editing defaults — Apply saves changes, Cancel restores the previous values.' : 'Click edit to modify default execution parameters.'}
         action={
           editing ? (
             <InlineEditActions
               onSave={() => void handleSave()}
               onCancel={handleCancelEdit}
               saving={saving}
-              saveLabel="Save defaults"
-              cancelLabel="Discard changes"
+              saveLabel="Apply"
+              cancelLabel="Cancel"
             />
           ) : (
             <button
@@ -1295,8 +1640,8 @@ export function SettingsPage() {
                 saveType="submit"
                 onCancel={handleCancelEdit}
                 saving={saving}
-                saveLabel="Save changes"
-                cancelLabel="Cancel editing"
+                saveLabel="Apply"
+                cancelLabel="Cancel"
               />
             </div>
           )}

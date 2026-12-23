@@ -3,16 +3,22 @@ import { Gauge, Layers } from 'lucide-react';
 import { apiRequest } from '../../shared/api/client';
 import { DEMO_BENCHMARK_RUNS, DEMO_TENANT_QUOTAS } from '../../shared/api/demo-seed-phase11';
 import { useApp } from '../../shared/lib/app-context';
+import { downloadTableCsv } from '../../shared/lib/export-table';
+import { useTableState } from '../../shared/lib/use-table-state';
 import type { BenchmarkRunDTO, TenantResourceQuotaDTO } from '../../shared/types/phase11';
 import {
   Table,
   TableBody,
   TableCell,
   TableContainer,
+  TableEntityGrid,
+  TableEntityGridCard,
   TableHead,
   TableHeaderCell,
   TableIdCell,
   TableRow,
+  TablePagination,
+  TableState,
   TableToolbar,
 } from '../../shared/ui/DataTable';
 
@@ -24,6 +30,8 @@ export function QuotasBenchmarksSection() {
   const [benchmarks, setBenchmarks] = useState<BenchmarkRunDTO[]>(() =>
     isLiveMode ? [] : DEMO_BENCHMARK_RUNS,
   );
+  const [quotaViewMode, setQuotaViewMode] = useState<'table' | 'grid'>('table');
+  const [benchViewMode, setBenchViewMode] = useState<'table' | 'grid'>('table');
 
   const load = useCallback(async () => {
     if (!isLiveMode) {
@@ -48,6 +56,46 @@ export function QuotasBenchmarksSection() {
     void load();
   }, [load]);
 
+  const quotasTable = useTableState<
+    TenantResourceQuotaDTO,
+    'id' | 'tenant' | 'pipelines' | 'workers' | 'memory' | 'batch' | 'timeout'
+  >({
+    rows: quotas,
+    searchText: (q) =>
+      `${q.id} ${q.tenantId} ${q.tenantName ?? ''} ${q.maxConcurrentPipelines} ${q.workerCount} ${q.memoryLimitMb}`,
+    sortValue: (q, key) => {
+      if (key === 'id') return q.id;
+      if (key === 'tenant') return q.tenantName ?? String(q.tenantId);
+      if (key === 'pipelines') return q.maxConcurrentPipelines;
+      if (key === 'workers') return q.workerCount;
+      if (key === 'memory') return q.memoryLimitMb;
+      if (key === 'batch') return q.maxBatchSize;
+      return q.executionTimeoutSeconds;
+    },
+    initialSort: 'tenant',
+    initialDir: 'asc',
+  });
+
+  const benchmarksTable = useTableState<
+    BenchmarkRunDTO,
+    'id' | 'engine' | 'config' | 'timing' | 'rowsPerSec' | 'peakMem' | 'fileSize'
+  >({
+    rows: benchmarks,
+    searchText: (b) =>
+      `${b.id} ${b.engineLabel} ${b.suiteName} ${b.driver} ${b.compression} ${b.batchSize}`,
+    sortValue: (b, key) => {
+      if (key === 'id') return b.id;
+      if (key === 'engine') return b.engineLabel;
+      if (key === 'config') return `${b.driver} ${b.batchSize}`;
+      if (key === 'timing') return b.extractMs + b.transformMs + b.loadMs;
+      if (key === 'rowsPerSec') return b.rowsPerSec;
+      if (key === 'peakMem') return b.peakMemoryMb;
+      return b.fileSizeKb;
+    },
+    initialSort: 'rowsPerSec',
+    initialDir: 'desc',
+  });
+
   return (
     <div className="space-y-6 min-w-0 max-w-full">
       <TableContainer
@@ -56,24 +104,124 @@ export function QuotasBenchmarksSection() {
             className="!border-0 !rounded-none !shadow-none !bg-transparent !p-0"
             title="Tenant Resource Quotas & Backpressure Limits"
             subtitle="Prevents any single tenant or pipeline from saturating shared worker memory, CPU, disk, or queue capacity."
+            searchValue={quotasTable.search}
+            onSearchChange={quotasTable.onSearchChange}
+            searchPlaceholder="Search quotas..."
+            viewMode={quotaViewMode === 'grid' ? 'grid' : 'list'}
+            onViewModeChange={(mode) => setQuotaViewMode(mode === 'grid' ? 'grid' : 'table')}
             actions={<Layers className="w-4 h-4 text-ink-subtle" />}
           />
         }
+        footer={
+          quotas.length > 0 ? (
+            <TablePagination
+              page={quotasTable.page}
+              pageSize={quotasTable.pageSize}
+              totalItems={quotasTable.filtered.length}
+              onPageChange={quotasTable.setPage}
+              onPageSizeChange={quotasTable.setPageSize}
+              exportLabel="Export displayed quotas"
+              onExport={() =>
+                downloadTableCsv(
+                  'tenant-quotas',
+                  ['ID', 'Tenant', 'Pipelines', 'Nodes', 'Workers', 'CPU', 'Memory MB', 'Disk GB'],
+                  quotasTable.pageRows.map((q) => [
+                    q.id,
+                    q.tenantName ?? `Tenant #${q.tenantId}`,
+                    q.maxConcurrentPipelines,
+                    q.maxConcurrentNodes,
+                    q.workerCount,
+                    q.cpuLimitCores,
+                    q.memoryLimitMb,
+                    q.tempDiskLimitGb,
+                  ]),
+                )
+              }
+            />
+          ) : undefined
+        }
       >
+        {quotaViewMode === 'grid' ? (
+          <TableEntityGrid>
+            {quotasTable.pageRows.length === 0 ? (
+              <p className="col-span-full px-5 py-10 text-center text-xs text-ink-muted">
+                {quotas.length === 0 ? 'No tenant quotas configured.' : 'No quotas match this search.'}
+              </p>
+            ) : (
+            quotasTable.pageRows.map((q) => (
+              <TableEntityGridCard
+                key={q.id}
+                title={q.tenantName ?? `Tenant #${q.tenantId}`}
+                subtitle={`#${q.id}`}
+                meta={
+                  <p className="text-ink-muted tabular-nums">
+                    {q.maxConcurrentPipelines} pipelines · {q.workerCount} workers · {q.memoryLimitMb.toLocaleString()} MB
+                  </p>
+                }
+              />
+            )))}
+          </TableEntityGrid>
+        ) : (
         <Table>
           <TableHead>
             <tr>
-              <TableHeaderCell className="w-[76px]">ID</TableHeaderCell>
-              <TableHeaderCell>Tenant</TableHeaderCell>
-              <TableHeaderCell align="end">Pipelines / Nodes</TableHeaderCell>
-              <TableHeaderCell align="end">Workers / CPU</TableHeaderCell>
-              <TableHeaderCell align="end">Memory / Disk</TableHeaderCell>
-              <TableHeaderCell align="end">Batch / Queue Cap</TableHeaderCell>
-              <TableHeaderCell align="end">Timeout / Retries</TableHeaderCell>
+              <TableHeaderCell
+                className="w-[76px]"
+                sortDir={quotasTable.sortKey === 'id' ? quotasTable.sortDir : null}
+                onSort={() => quotasTable.toggleSort('id')}
+              >
+                ID
+              </TableHeaderCell>
+              <TableHeaderCell
+                sortDir={quotasTable.sortKey === 'tenant' ? quotasTable.sortDir : null}
+                onSort={() => quotasTable.toggleSort('tenant')}
+              >
+                Tenant
+              </TableHeaderCell>
+              <TableHeaderCell
+                align="end"
+                sortDir={quotasTable.sortKey === 'pipelines' ? quotasTable.sortDir : null}
+                onSort={() => quotasTable.toggleSort('pipelines')}
+              >
+                Pipelines / Nodes
+              </TableHeaderCell>
+              <TableHeaderCell
+                align="end"
+                sortDir={quotasTable.sortKey === 'workers' ? quotasTable.sortDir : null}
+                onSort={() => quotasTable.toggleSort('workers')}
+              >
+                Workers / CPU
+              </TableHeaderCell>
+              <TableHeaderCell
+                align="end"
+                sortDir={quotasTable.sortKey === 'memory' ? quotasTable.sortDir : null}
+                onSort={() => quotasTable.toggleSort('memory')}
+              >
+                Memory / Disk
+              </TableHeaderCell>
+              <TableHeaderCell
+                align="end"
+                sortDir={quotasTable.sortKey === 'batch' ? quotasTable.sortDir : null}
+                onSort={() => quotasTable.toggleSort('batch')}
+              >
+                Batch / Queue Cap
+              </TableHeaderCell>
+              <TableHeaderCell
+                align="end"
+                sortDir={quotasTable.sortKey === 'timeout' ? quotasTable.sortDir : null}
+                onSort={() => quotasTable.toggleSort('timeout')}
+              >
+                Timeout / Retries
+              </TableHeaderCell>
             </tr>
           </TableHead>
           <TableBody>
-            {quotas.map((q) => (
+            {quotas.length === 0 ? (
+              <TableState colSpan={7}>No tenant quotas configured.</TableState>
+            ) : quotasTable.pageRows.length === 0 ? (
+              <TableState colSpan={7}>No quotas match this search.</TableState>
+            ) : (
+            quotasTable.pageRows.map((q) => (
               <TableRow key={q.id}>
                 <TableIdCell id={q.id} />
                 <TableCell className="font-medium text-ink whitespace-nowrap">
@@ -95,9 +243,10 @@ export function QuotasBenchmarksSection() {
                   {q.executionTimeoutSeconds}s · {q.maxRetries}x
                 </TableCell>
               </TableRow>
-            ))}
+            )))}
           </TableBody>
         </Table>
+        )}
       </TableContainer>
 
       <TableContainer
@@ -106,24 +255,118 @@ export function QuotasBenchmarksSection() {
             className="!border-0 !rounded-none !shadow-none !bg-transparent !p-0"
             title="ETL Performance Benchmarks"
             subtitle="Historical comparisons across drivers (ADBC vs PyODBC), engines (Polars, DuckDB, Pandas), batch sizes, concurrency, and Parquet compression."
+            searchValue={benchmarksTable.search}
+            onSearchChange={benchmarksTable.onSearchChange}
+            searchPlaceholder="Search benchmarks..."
+            viewMode={benchViewMode === 'grid' ? 'grid' : 'list'}
+            onViewModeChange={(mode) => setBenchViewMode(mode === 'grid' ? 'grid' : 'table')}
             actions={<Gauge className="w-4 h-4 text-ink-subtle" />}
           />
         }
+        footer={
+          benchmarks.length > 0 ? (
+            <TablePagination
+              page={benchmarksTable.page}
+              pageSize={benchmarksTable.pageSize}
+              totalItems={benchmarksTable.filtered.length}
+              onPageChange={benchmarksTable.setPage}
+              onPageSizeChange={benchmarksTable.setPageSize}
+              exportLabel="Export displayed benchmarks"
+              onExport={() =>
+                downloadTableCsv(
+                  'etl-benchmarks',
+                  ['ID', 'Engine', 'Suite', 'Driver', 'Rows/s', 'Peak MB', 'File KB'],
+                  benchmarksTable.pageRows.map((b) => [
+                    b.id,
+                    b.engineLabel,
+                    b.suiteName,
+                    b.driver,
+                    b.rowsPerSec,
+                    b.peakMemoryMb,
+                    b.fileSizeKb,
+                  ]),
+                )
+              }
+            />
+          ) : undefined
+        }
       >
+        {benchViewMode === 'grid' ? (
+          <TableEntityGrid>
+            {benchmarksTable.pageRows.length === 0 ? (
+              <p className="col-span-full px-5 py-10 text-center text-xs text-ink-muted">
+                {benchmarks.length === 0 ? 'No benchmark runs recorded.' : 'No benchmarks match this search.'}
+              </p>
+            ) : (
+            benchmarksTable.pageRows.map((b) => (
+              <TableEntityGridCard
+                key={b.id}
+                title={b.engineLabel}
+                subtitle={`#${b.id} · ${b.suiteName}`}
+                meta={<p className="text-ink-muted tabular-nums">{b.rowsPerSec.toLocaleString()} rows/s · {b.peakMemoryMb} MB</p>}
+              />
+            )))}
+          </TableEntityGrid>
+        ) : (
         <Table>
           <TableHead>
             <tr>
-              <TableHeaderCell className="w-[76px]">ID</TableHeaderCell>
-              <TableHeaderCell>Engine / Suite</TableHeaderCell>
-              <TableHeaderCell>Config</TableHeaderCell>
-              <TableHeaderCell align="end">Ext / Tr / Load (ms)</TableHeaderCell>
-              <TableHeaderCell align="end">Rows/s</TableHeaderCell>
-              <TableHeaderCell align="end">Peak Mem</TableHeaderCell>
-              <TableHeaderCell align="end">Size (KB)</TableHeaderCell>
+              <TableHeaderCell
+                className="w-[76px]"
+                sortDir={benchmarksTable.sortKey === 'id' ? benchmarksTable.sortDir : null}
+                onSort={() => benchmarksTable.toggleSort('id')}
+              >
+                ID
+              </TableHeaderCell>
+              <TableHeaderCell
+                sortDir={benchmarksTable.sortKey === 'engine' ? benchmarksTable.sortDir : null}
+                onSort={() => benchmarksTable.toggleSort('engine')}
+              >
+                Engine / Suite
+              </TableHeaderCell>
+              <TableHeaderCell
+                sortDir={benchmarksTable.sortKey === 'config' ? benchmarksTable.sortDir : null}
+                onSort={() => benchmarksTable.toggleSort('config')}
+              >
+                Config
+              </TableHeaderCell>
+              <TableHeaderCell
+                align="end"
+                sortDir={benchmarksTable.sortKey === 'timing' ? benchmarksTable.sortDir : null}
+                onSort={() => benchmarksTable.toggleSort('timing')}
+              >
+                Ext / Tr / Load (ms)
+              </TableHeaderCell>
+              <TableHeaderCell
+                align="end"
+                sortDir={benchmarksTable.sortKey === 'rowsPerSec' ? benchmarksTable.sortDir : null}
+                onSort={() => benchmarksTable.toggleSort('rowsPerSec')}
+              >
+                Rows/s
+              </TableHeaderCell>
+              <TableHeaderCell
+                align="end"
+                sortDir={benchmarksTable.sortKey === 'peakMem' ? benchmarksTable.sortDir : null}
+                onSort={() => benchmarksTable.toggleSort('peakMem')}
+              >
+                Peak Mem
+              </TableHeaderCell>
+              <TableHeaderCell
+                align="end"
+                sortDir={benchmarksTable.sortKey === 'fileSize' ? benchmarksTable.sortDir : null}
+                onSort={() => benchmarksTable.toggleSort('fileSize')}
+              >
+                Size (KB)
+              </TableHeaderCell>
             </tr>
           </TableHead>
           <TableBody>
-            {benchmarks.map((b) => (
+            {benchmarks.length === 0 ? (
+              <TableState colSpan={7}>No benchmark runs recorded.</TableState>
+            ) : benchmarksTable.pageRows.length === 0 ? (
+              <TableState colSpan={7}>No benchmarks match this search.</TableState>
+            ) : (
+            benchmarksTable.pageRows.map((b) => (
               <TableRow key={b.id}>
                 <TableIdCell id={b.id} />
                 <TableCell className="max-w-[220px]">
@@ -146,9 +389,10 @@ export function QuotasBenchmarksSection() {
                   {b.fileSizeKb.toLocaleString()}
                 </TableCell>
               </TableRow>
-            ))}
+            )))}
           </TableBody>
         </Table>
+        )}
       </TableContainer>
     </div>
   );
