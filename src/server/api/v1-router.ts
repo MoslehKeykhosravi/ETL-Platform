@@ -66,6 +66,7 @@ import {
   summarizeVersionDiff,
 } from '../../shared/lib/pipeline-phase3.ts';
 import {
+  defaultStrategiesForPipelineType,
   validateStrategyConfiguration,
 } from '../domain/etl-logic.ts';
 import {
@@ -1993,17 +1994,34 @@ v1Router.post('/pipelines', async (req: AuthRequest, res) => {
       denyTenant(res);
       return;
     }
-    const strategyCheck = validateStrategyConfiguration({
-      extractionStrategy: parsed.data.extractionStrategy,
-      watermarkColumn: parsed.data.watermarkColumn,
-      primaryKeyColumn: parsed.data.primaryKeyColumn,
-      loadStrategy: parsed.data.loadStrategy,
-    });
-    if (!strategyCheck.valid) {
-      sendError(res, 400, strategyCheck.errors.join(' '));
-      return;
+    const requested = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const typeDefaults = defaultStrategiesForPipelineType(parsed.data.pipelineType);
+    const extractionStrategy =
+      typeof requested.extractionStrategy === 'string' ? parsed.data.extractionStrategy : typeDefaults.extractionStrategy;
+    const loadStrategy =
+      typeof requested.loadStrategy === 'string' ? parsed.data.loadStrategy : typeDefaults.loadStrategy;
+    // Draft workspaces are designed in the DAG editor. Watermark and primary-key columns
+    // are required once a source table is configured, and again during node validation.
+    if (parsed.data.sourceTable.trim()) {
+      const strategyCheck = validateStrategyConfiguration({
+        extractionStrategy,
+        watermarkColumn: parsed.data.watermarkColumn,
+        primaryKeyColumn: parsed.data.primaryKeyColumn,
+        loadStrategy,
+      });
+      if (!strategyCheck.valid) {
+        sendError(res, 400, strategyCheck.errors.join(' '));
+        return;
+      }
     }
-    const created = await createPipeline(parsed.data, actor.user.email);
+    const created = await createPipeline(
+      {
+        ...parsed.data,
+        extractionStrategy,
+        loadStrategy,
+      },
+      actor.user.email,
+    );
     await writeAuditLog({
       tenantId: created.tenantId,
       actorEmail: actor.user.email,

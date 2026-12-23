@@ -3,9 +3,25 @@ import assert from 'node:assert/strict';
 import {
   canCommitWatermark,
   classifySchemaChangeSeverity,
+  defaultStrategiesForPipelineType,
   hasPermission,
   validateStrategyConfiguration,
 } from './etl-logic';
+
+test('defaultStrategiesForPipelineType keeps incremental drafts on watermark upsert', () => {
+  assert.deepEqual(defaultStrategiesForPipelineType('incremental'), {
+    extractionStrategy: 'watermark',
+    loadStrategy: 'upsert',
+  });
+  assert.deepEqual(defaultStrategiesForPipelineType('full'), {
+    extractionStrategy: 'full',
+    loadStrategy: 'replace',
+  });
+  assert.deepEqual(defaultStrategiesForPipelineType('cdc'), {
+    extractionStrategy: 'cdc',
+    loadStrategy: 'upsert',
+  });
+});
 
 test('validateStrategyConfiguration requires watermark column for incremental strategies', () => {
   const invalid = validateStrategyConfiguration({

@@ -1,7 +1,13 @@
 import unittest
 
 from app.connectors.clickhouse import build_load_plan
-from app.connectors.sqlserver_adbc import SqlServerAdbcConfig, SqlServerAdbcConnector
+from urllib.parse import parse_qs, urlparse
+
+from app.connectors.sqlserver_adbc import (
+    SqlServerAdbcConfig,
+    SqlServerAdbcConnector,
+    build_sqlserver_adbc_uri,
+)
 from app.exceptions import DependencyUnavailableError, PermanentConfigurationError
 from app.extraction.strategies import (
     build_extraction_plan,
@@ -144,6 +150,29 @@ class TestExtractionAndSql(unittest.TestCase):
             execution_code="EXE-103",
         )
         self.assertTrue(upsert.requires_replacing_merge_tree)
+
+    def test_sqlserver_adbc_uri_supports_named_instance_and_reserved_password_chars(self):
+        uri = build_sqlserver_adbc_uri(
+            host=r"cg-bi-dev\gradian",
+            port=1433,
+            database="master",
+            username="biuser",
+            password="p@ss:word",
+            ssl_enabled=True,
+            timeout_seconds=30,
+        )
+        self.assertNotIn("\\", uri)
+        parsed = urlparse(uri)
+        self.assertEqual(parsed.scheme, "sqlserver")
+        self.assertEqual(parsed.hostname, "cg-bi-dev")
+        self.assertEqual(parsed.port, 1433)
+        self.assertEqual(parsed.path, "/gradian")
+        query = parse_qs(parsed.query)
+        self.assertEqual(query.get("database"), ["master"])
+        self.assertEqual(query.get("encrypt"), ["true"])
+        self.assertEqual(query.get("TrustServerCertificate"), ["true"])
+        self.assertNotIn("p@ss:word", uri)
+        self.assertIn("p%40ss%3Aword", uri)
 
     def test_sqlserver_adbc_connector_with_fake_driver_and_missing_env(self):
         cursor = _FakeCursor([(1, "alpha"), (2, "beta")], [("id",), ("name",)])

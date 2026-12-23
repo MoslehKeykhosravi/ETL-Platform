@@ -8,7 +8,11 @@ from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException
 
 from .config import EngineSettings
 from .connectors.clickhouse import ClickHouseConfig, ClickHouseLoader
-from .connectors.sqlserver_adbc import SqlServerAdbcConfig, SqlServerAdbcConnector
+from .connectors.sqlserver_adbc import (
+    SqlServerAdbcConfig,
+    SqlServerAdbcConnector,
+    build_sqlserver_adbc_uri,
+)
 from .contracts import (
     BenchmarkRunRequest,
     ConnectionTestV2Request,
@@ -43,7 +47,6 @@ settings = EngineSettings.from_env()
 
 
 def _build_source_connector(spec: ExecutionSpec) -> SqlServerAdbcConnector:
-    from urllib.parse import quote_plus
     from .exceptions import PermanentConfigurationError
 
     if spec.source_credentials is not None:
@@ -59,10 +62,14 @@ def _build_source_connector(spec: ExecutionSpec) -> SqlServerAdbcConnector:
         password = str(creds.get("password") or "")
         ssl_enabled = bool(creds.get("sslEnabled", True))
         timeout = int(creds.get("timeoutSeconds") or settings.query_timeout_seconds)
-        encrypt_param = "yes" if ssl_enabled else "no"
-        direct_uri = (
-            f"sqlserver://{quote_plus(username)}:{quote_plus(password)}@{host}:{port}"
-            f"/{quote_plus(database)}?encrypt={encrypt_param}&login_timeout={timeout}"
+        direct_uri = build_sqlserver_adbc_uri(
+            host=host,
+            port=port,
+            database=database,
+            username=username,
+            password=password,
+            ssl_enabled=ssl_enabled,
+            timeout_seconds=timeout,
         )
         return SqlServerAdbcConnector(
             SqlServerAdbcConfig(
@@ -440,7 +447,6 @@ def v2_connections_test(req: ConnectionTestV2Request):
 
 
 def _open_sqlserver_discovery_connector(payload: dict[str, Any]) -> SqlServerAdbcConnector:
-    from urllib.parse import quote_plus
     import os
 
     connector_type = str(payload.get("connectorType") or "").lower()
@@ -460,10 +466,14 @@ def _open_sqlserver_discovery_connector(payload: dict[str, Any]) -> SqlServerAdb
     if not host:
         raise HTTPException(status_code=400, detail="Connection host is required.")
 
-    encrypt_param = "yes" if ssl_enabled else "no"
-    uri = (
-        f"sqlserver://{quote_plus(username)}:{quote_plus(password)}@{host}:{port}"
-        f"/{quote_plus(database)}?encrypt={encrypt_param}&login_timeout={timeout}"
+    uri = build_sqlserver_adbc_uri(
+        host=host,
+        port=port,
+        database=database,
+        username=username,
+        password=password,
+        ssl_enabled=ssl_enabled,
+        timeout_seconds=timeout,
     )
 
     class _InlineEnvGetter:

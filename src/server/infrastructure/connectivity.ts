@@ -9,33 +9,23 @@ export interface ConnectivityResult {
   message: string;
 }
 
-const PRIVATE_IP_PATTERNS = [
-  /^127\./,
-  /^10\./,
-  /^192\.168\./,
-  /^172\.(1[6-9]|2\d|3[0-1])\./,
+const METADATA_OR_LINK_LOCAL_PATTERNS = [
   /^169\.254\./,
-  /^0\./,
-  /^::1$/,
-  /^::$/,
   /^fe80:/i,
-  /^fc00:/i,
-  /^fd[0-9a-f]{2}:/i,
-  /^::ffff:(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[0-1])\.|169\.254\.|0\.)/i,
+  /^::ffff:169\.254\./i,
 ];
 
 export function isBlockedOutboundAddress(host: string): boolean {
   const lower = host.trim().toLowerCase();
   if (
-    lower === 'localhost' ||
-    lower.endsWith('.localhost') ||
     lower === 'metadata.google.internal' ||
     lower === 'metadata.goog' ||
-    lower === 'metadata'
+    lower === 'metadata' ||
+    lower === '169.254.169.254'
   ) {
     return true;
   }
-  return PRIVATE_IP_PATTERNS.some((pattern) => pattern.test(lower));
+  return METADATA_OR_LINK_LOCAL_PATTERNS.some((pattern) => pattern.test(lower));
 }
 
 export async function probeTcpConnection(
@@ -67,14 +57,13 @@ export async function probeTcpConnection(
   if (isBlockedOutboundAddress(probeHost)) {
     return {
       reachable: false,
-      status: 'warning',
+      status: 'error',
       latencyMs: null,
-      message:
-        'Private/loopback hosts cannot be probed directly from the control plane container. Use a deployed Python Data Plane worker inside your private VPC.',
+      message: 'Cloud metadata and link-local addresses cannot be probed.',
     };
   }
 
-  // Resolve once prior to connecting to defend against DNS rebinding onto private/metadata IPs.
+  // Resolve once prior to connecting so a public hostname cannot rebind onto metadata or link-local addresses.
   let connectTarget = probeHost;
   if (net.isIP(probeHost) === 0) {
     try {
@@ -91,10 +80,9 @@ export async function probeTcpConnection(
         if (isBlockedOutboundAddress(entry.address)) {
           return {
             reachable: false,
-            status: 'warning',
+            status: 'error',
             latencyMs: null,
-            message:
-              'Hostname resolves to a private, loopback, or link-local address and cannot be probed directly from the control plane.',
+            message: 'Hostname resolves to a cloud metadata or link-local address and cannot be probed.',
           };
         }
       }
@@ -105,7 +93,7 @@ export async function probeTcpConnection(
         status: 'error',
         latencyMs: null,
         message: isNamedInstance
-          ? `DNS resolution failed for host "${probeHost}" (from named instance "${trimmedHost}"). Internal/private SQL Server instances must be probed via a Python Data Plane worker inside your network.`
+          ? `DNS resolution failed for host "${probeHost}" (from named instance "${trimmedHost}").`
           : `DNS resolution failed: ${err instanceof Error ? err.message : 'unknown error'}`,
       };
     }
@@ -131,7 +119,7 @@ export async function probeTcpConnection(
         reachable: true,
         status: 'healthy',
         latencyMs,
-        message: `TCP handshake succeeded in ${latencyMs}ms (driver auth verified by Python worker).`,
+        message: `TCP handshake succeeded in ${latencyMs}ms.`,
       });
     });
 

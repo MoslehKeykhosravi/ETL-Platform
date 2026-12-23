@@ -613,11 +613,16 @@ export function ConnectionsPage() {
         <Field label="Port" htmlFor="conn-port">
           <input
             id="conn-port"
-            type="number"
+            type="text"
+            inputMode="numeric"
+            pattern="[0-9]*"
             required
             className={inputClass}
-            value={form.port}
-            onChange={(e) => setForm({ ...form, port: Number(e.target.value) })}
+            value={form.port || ''}
+            onChange={(e) => {
+              const digits = e.target.value.replace(/[^\d]/g, '');
+              setForm({ ...form, port: digits === '' ? 0 : Number(digits) });
+            }}
           />
         </Field>
       )}
@@ -687,44 +692,6 @@ export function ConnectionsPage() {
           </label>
         </div>
       )}
-      <Field label="Timeout (seconds)" htmlFor="conn-timeout">
-        <input
-          id="conn-timeout"
-          type="number"
-          min={5}
-          max={300}
-          className={inputClass}
-          value={form.timeoutSeconds}
-          onChange={(e) => setForm({ ...form, timeoutSeconds: Number(e.target.value) })}
-        />
-      </Field>
-      <Field label="Pool Size" htmlFor="conn-pool">
-        <input
-          id="conn-pool"
-          type="number"
-          min={1}
-          max={100}
-          className={inputClass}
-          value={form.poolSize}
-          onChange={(e) => setForm({ ...form, poolSize: Number(e.target.value) })}
-        />
-      </Field>
-      <Field label="Owner" htmlFor="conn-owner">
-        <input
-          id="conn-owner"
-          className={inputClass}
-          value={form.owner}
-          onChange={(e) => setForm({ ...form, owner: e.target.value })}
-        />
-      </Field>
-      <Field label="Description" htmlFor="conn-description">
-        <input
-          id="conn-description"
-          className={inputClass}
-          value={form.description}
-          onChange={(e) => setForm({ ...form, description: e.target.value })}
-        />
-      </Field>
     </div>
   );
 

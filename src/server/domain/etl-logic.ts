@@ -70,6 +70,29 @@ export const EXTRACTION_STRATEGIES: Record<ExtractionStrategy, StrategyDocumenta
   },
 };
 
+export function defaultStrategiesForPipelineType(pipelineType: string): {
+  extractionStrategy: ExtractionStrategy;
+  loadStrategy: LoadStrategy;
+} {
+  switch (pipelineType) {
+    case 'cdc':
+      return { extractionStrategy: 'cdc', loadStrategy: 'upsert' };
+    case 'snapshot':
+      return { extractionStrategy: 'snapshot', loadStrategy: 'replace' };
+    case 'full':
+    case 'file':
+    case 'api':
+    case 'transformation':
+    case 'validation':
+      return { extractionStrategy: 'full', loadStrategy: 'replace' };
+    case 'replication':
+      return { extractionStrategy: 'full', loadStrategy: 'upsert' };
+    case 'incremental':
+    default:
+      return { extractionStrategy: 'watermark', loadStrategy: 'upsert' };
+  }
+}
+
 export function validateStrategyConfiguration(params: {
   extractionStrategy: ExtractionStrategy;
   watermarkColumn?: string | null;

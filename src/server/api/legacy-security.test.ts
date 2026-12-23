@@ -135,30 +135,21 @@ test('tenant scope helpers isolate foreign tenants and zero-membership users', (
   assert.ok(buildTenantScopeCondition(connections.tenantId, emptyScope));
 });
 
-test('legacy SSRF protections block IPv4-mapped IPv6, link-local, ULA, and metadata hosts', () => {
+test('connection probes block metadata and link-local hosts while allowing private database hosts', () => {
   const blocked = [
-    'localhost',
-    'sub.localhost',
-    '127.0.0.1',
-    '10.0.0.5',
-    '172.16.0.1',
-    '192.168.1.10',
     '169.254.169.254',
     'metadata.google.internal',
     'metadata.goog',
     'metadata',
-    '::1',
-    '::',
     'fe80::1',
-    'fc00::1',
-    'fd12:3456::1',
-    '::ffff:127.0.0.1',
     '::ffff:169.254.169.254',
   ];
   for (const host of blocked) {
     assert.equal(isBlockedOutboundAddress(host), true, `Expected ${host} to be blocked`);
   }
-  assert.equal(isBlockedOutboundAddress('db.example.com'), false);
+  for (const host of ['localhost', '127.0.0.1', '10.0.0.5', '172.16.0.1', '172.20.200.48', '192.168.1.10', 'db.example.com']) {
+    assert.equal(isBlockedOutboundAddress(host), false, `Expected ${host} to be probeable`);
+  }
   assert.equal(isAllowedConnectionHost('[fe80::1]').valid, false);
   assert.equal(isAllowedConnectionHost('::ffff:169.254.169.254').valid, false);
   assert.equal(isAllowedConnectionHost('metadata').valid, false);
@@ -208,11 +199,11 @@ test('legacy crypto.ts supports multi-version AES-256-GCM key rotation and fails
   }
 });
 
-test('probeTcpConnection handles SQL Server named instances safely and blocks private instance hosts', async () => {
-  const privateInst = await probeTcpConnection('127.0.0.1\\SQLEXPRESS', 1433, 500);
-  assert.equal(privateInst.reachable, false);
-  assert.equal(privateInst.status, 'warning');
-  assert.match(privateInst.message, /Private\/loopback/);
+test('probeTcpConnection handles SQL Server named instances and still blocks metadata hosts', async () => {
+  const metadataInst = await probeTcpConnection('169.254.169.254\\SQLEXPRESS', 1433, 500);
+  assert.equal(metadataInst.reachable, false);
+  assert.equal(metadataInst.status, 'error');
+  assert.match(metadataInst.message, /metadata|link-local/i);
 
   const emptyHost = await probeTcpConnection('\\SQLEXPRESS', 1433, 500);
   assert.equal(emptyHost.reachable, false);

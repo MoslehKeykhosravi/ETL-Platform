@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from typing import Any, Callable, Iterator, Sequence
+from urllib.parse import quote
 
 from ..exceptions import (
     DependencyUnavailableError,
@@ -39,6 +40,60 @@ def _classify_connector_exception(exc: Exception) -> Exception:
     if any(marker in lowered for marker in _TRANSIENT_SQL_MARKERS):
         return TransientConnectorError(f"Transient SQL Server ADBC error: {message}")
     return PermanentConfigurationError(f"SQL Server ADBC error: {message}")
+
+
+def split_sqlserver_host(host: str) -> tuple[str, str | None]:
+    """Split SQL Server host and optional named instance (`host\\instance`)."""
+    raw = host.strip()
+    if "\\" not in raw:
+        return raw, None
+    server, instance = raw.split("\\", 1)
+    server = server.strip()
+    instance = instance.strip()
+    if not server:
+        raise PermanentConfigurationError("SQL Server host before the instance separator (\\) is empty.")
+    return server, instance or None
+
+
+def build_sqlserver_adbc_uri(
+    *,
+    host: str,
+    port: int,
+    database: str,
+    username: str,
+    password: str,
+    ssl_enabled: bool,
+    timeout_seconds: int,
+) -> str:
+    """Build an ADBC SQL Server URI that accepts named instances and reserved characters.
+
+    ADBC follows the Go MSSQL URL grammar: the path is the instance name, and the
+    database is a query parameter. A raw `host\\instance` value is not a valid URL.
+    """
+    server, instance = split_sqlserver_host(host)
+    if not server:
+        raise PermanentConfigurationError("SQL Server host is required.")
+
+    host_part = server
+    if ":" in server and not server.startswith("["):
+        host_part = f"[{server}]"
+
+    userinfo = ""
+    if username or password:
+        userinfo = f"{quote(username, safe='')}:{quote(password, safe='')}@"
+
+    safe_port = int(port) if int(port) > 0 else 1433
+    path = f"/{quote(instance, safe='')}" if instance else ""
+    database_name = (database or "master").strip() or "master"
+    encrypt = "true" if ssl_enabled else "false"
+    timeout = max(1, int(timeout_seconds))
+    query = (
+        f"database={quote(database_name, safe='')}"
+        f"&encrypt={encrypt}"
+        f"&TrustServerCertificate=true"
+        f"&login_timeout={timeout}"
+    )
+    return f"sqlserver://{userinfo}{host_part}:{safe_port}{path}?{query}"
 
 
 @dataclass(frozen=True)
