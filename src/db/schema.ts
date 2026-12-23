@@ -993,11 +993,15 @@ export const workerIdentities = pgTable(
     createdBy: text('created_by'),
     rotatedAt: timestamp('rotated_at', { withTimezone: true }),
     revokedAt: timestamp('revoked_at', { withTimezone: true }),
+    expiresAt: timestamp('expires_at', { withTimezone: true }),
     lastSeenAt: timestamp('last_seen_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
   },
-  (table) => [index('worker_identities_status_idx').on(table.status)],
+  (table) => [
+    index('worker_identities_status_idx').on(table.status),
+    index('worker_identities_expires_at_idx').on(table.expiresAt),
+  ],
 );
 
 // 10. Reusable Persistent Tagging System

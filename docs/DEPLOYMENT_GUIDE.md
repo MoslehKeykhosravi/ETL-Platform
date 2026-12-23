@@ -70,13 +70,13 @@ Copy `.env.example` to `.env` and populate all secrets from your secret manager 
    ```bash
    npx tsx scripts/verify-migrations.ts --strict-journal
    ```
-   Expected result: **43 tables**, **7 migrations** (`0000`–`0006`), `0` warnings.
+   Expected result: **43 tables**, **8 migrations** (`0000`–`0007`), `0` warnings.
 3. Apply migrations using the advisory-locked runner:
    ```bash
    npx tsx scripts/apply-migrations.ts
    ```
    The runner acquires PostgreSQL advisory lock `7483920192837465` so concurrent container startups cannot race.
-4. Confirm schema readiness: verify `worker_identities`, `tags`, `entity_tags`, `execution_jobs.lease_generation`, and `execution_jobs.lease_token` exist.
+4. Confirm schema readiness: verify `worker_identities` (including `expires_at` + `worker_identities_expires_at_idx`), `tags`, `entity_tags`, `execution_jobs.lease_generation`, and `execution_jobs.lease_token` exist.
 
 ---
 
@@ -91,9 +91,10 @@ Copy `.env.example` to `.env` and populate all secrets from your secret manager 
    ```
 4. Verify via `GET /api/v1/health`:
    - `securityReadiness.rateLimitBackend` should be `"redis"`.
-   - `securityReadiness.rateLimitMode` should be `"distributed_redis"`.
-   - Response headers include `X-RateLimit-Mode: distributed_redis`.
-5. **Failure behavior**: When Redis is unreachable, times out, or fails auth in production, the limiter explicitly switches to its configured degraded/fail-closed mode and reports it in `X-RateLimit-Mode` and `/api/v1/health` — it never silently claims distributed protection.
+   - `securityReadiness.rateLimitMode` should be `"redis_distributed"` (when attached via HTTP Redis REST endpoint in Edge middleware or `NodeRedisRateLimitStore` in Node.js handlers).
+   - **Important runtime caveat**: Next.js Edge middleware cannot open raw TCP sockets (`redis://`). Self-hosted TCP Redis without an HTTP REST gateway causes Edge middleware to report `redis_configured_unattached` (and `status: "degraded"` on `/api/v1/health`) rather than silently claiming distributed protection.
+   - Response headers include `X-RateLimit-Mode`.
+5. **Failure behavior**: When Redis is unreachable, times out, or fails auth, the limiter transitions visibly to `redis_degraded_local_fallback` or `redis_degraded_fail_closed` (per `RATE_LIMIT_FAILURE_MODE`).
 
 ---
 
@@ -117,7 +118,8 @@ Create a unique identity for every worker instance or pool:
 # Create worker identity in PostgreSQL (prints the plaintext mwrk_ token ONCE)
 npx tsx scripts/provision-worker.ts create \
   --worker-id worker-prod-01 \
-  --scopes jobs:claim,jobs:heartbeat,jobs:complete,executions:credentials,executions:events
+  --scopes jobs:claim,jobs:heartbeat,jobs:complete,executions:credentials,executions:events \
+  --expires-at 2027-01-01T00:00:00Z
 
 # List registered identities (never prints secrets)
 npx tsx scripts/provision-worker.ts list
@@ -206,8 +208,8 @@ When placing `web` behind Nginx, Envoy, Caddy, or a cloud load balancer:
 
 | Service | Endpoint / Probe | Expected Result |
 | --- | --- | --- |
-| Control Plane | `GET /api/v1/health` | HTTP `200`, `status: "ok"` / `"degraded"`, `securityReadiness` booleans & `rateLimitMode` |
-| ETL Worker | `GET http://etl-worker:8000/health` | HTTP `200` |
+| Control Plane | `GET /api/v1/health` | HTTP `200` + `status: "ok"` when healthy; HTTP `503` + `status: "degraded"` when configured PostgreSQL fails `SELECT 1`; `status: "degraded"` if rate limiter is unattached/degraded |
+| ETL Worker | `GET http://etl-worker:8080/health` | HTTP `200` |
 | PostgreSQL | `pg_isready -U $SQL_USER -d $SQL_DB_NAME` | Exit `0` |
 | Redis | `redis-cli ping` (with auth if set) | `PONG` |
 | ClickHouse | `GET http://clickhouse:8123/ping` | `Ok.` |

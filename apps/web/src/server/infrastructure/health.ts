@@ -13,13 +13,18 @@ export function buildHealthReport(): HealthReport {
   const keyReadiness = validateEncryptionKeyReadiness();
   const rlDiagnostics = getRateLimitDiagnostics();
 
+  const rlDegraded =
+    rlDiagnostics.activeMode === 'redis_degraded_local_fallback' ||
+    rlDiagnostics.activeMode === 'redis_degraded_fail_closed' ||
+    rlDiagnostics.activeMode === 'redis_configured_unattached';
+
   const infrastructure: ServiceHealthItem[] = [
     {
       id: 'api',
       name: 'Control Plane API',
       plane: 'Control Plane',
       status: 'connected',
-      detail: 'Next.js 15 App Router Route Handlers operational (56 /api/v1/* route files, 55 protected, rate-limited, traced).',
+      detail: 'Next.js 15 App Router Route Handlers operational (93 /api/v1/* route files, 92 protected, rate-limited, traced).',
       configuredVia: 'runtime',
     },
     {
@@ -66,10 +71,16 @@ export function buildHealthReport(): HealthReport {
       id: 'redis',
       name: 'Redis Coordination / Queue',
       plane: 'Orchestration',
-      status: env.redisConfigured ? 'connected' : 'not_configured',
-      detail: env.redisConfigured
-        ? 'Redis connection environment variable present.'
-        : 'REDIS_URL / REDIS_HOST not configured.',
+      status: rlDegraded
+        ? 'degraded'
+        : env.redisConfigured
+          ? 'connected'
+          : 'not_configured',
+      detail: rlDegraded
+        ? `Distributed rate limiter active mode: ${rlDiagnostics.activeMode}.`
+        : env.redisConfigured
+          ? `Redis configured (rate limiter mode: ${rlDiagnostics.activeMode}).`
+          : 'REDIS_URL / REDIS_HOST not configured.',
       configuredVia: 'REDIS_URL, REDIS_HOST',
     },
     {
@@ -99,7 +110,7 @@ export function buildHealthReport(): HealthReport {
     runtime: 'nextjs-app-router',
     frameworkVersion: '15.5.31',
     migrationPhase: '7',
-    status: 'ok',
+    status: rlDegraded ? 'degraded' : 'ok',
     timestamp: new Date().toISOString(),
     postgresConfigured: env.postgresConfigured,
     infrastructure,
@@ -122,4 +133,49 @@ export function buildHealthReport(): HealthReport {
       metricsEndpoint: '/api/v1/metrics',
     },
   };
+}
+
+/**
+ * Live readiness probe used by `GET /api/v1/health`.
+ * Performs a lightweight `SELECT 1` ping against PostgreSQL when configured,
+ * returning HTTP 503 when the operational database is unreachable.
+ */
+export async function buildLiveHealthReport(): Promise<{
+  report: HealthReport;
+  httpStatus: number;
+}> {
+  const report = buildHealthReport();
+  if (!report.postgresConfigured) {
+    return { report, httpStatus: 200 };
+  }
+
+  let dbHealthy = false;
+  let dbDetail = 'PostgreSQL connectivity check passed.';
+  try {
+    const { getAppPool } = await import('@/server/database');
+    const pool = getAppPool();
+    await Promise.race([
+      pool.query('SELECT 1'),
+      new Promise((_, reject) => {
+        setTimeout(() => reject(new Error('PostgreSQL health probe timed out')), 2000).unref?.();
+      }),
+    ]);
+    dbHealthy = true;
+  } catch (err) {
+    dbHealthy = false;
+    dbDetail = `PostgreSQL unreachable: ${err instanceof Error ? err.message : 'connection_error'}`;
+  }
+
+  const pgItem = report.infrastructure.find((item) => item.id === 'postgres');
+  if (pgItem) {
+    pgItem.status = dbHealthy ? 'connected' : 'degraded';
+    pgItem.detail = dbDetail;
+  }
+
+  if (!dbHealthy) {
+    report.status = 'degraded';
+    return { report, httpStatus: 503 };
+  }
+
+  return { report, httpStatus: 200 };
 }

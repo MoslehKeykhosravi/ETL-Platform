@@ -31,7 +31,7 @@ Worker authentication (`apps/web/src/server/security/worker-auth.ts`) enforces a
 
 1. **PostgreSQL `worker_identities` (`db_identity`) — always authoritative when a record exists**:
    - Tokens formatted as `mwrk_<workerId>_<secret>` are SHA-256 hashed and compared in constant time against PostgreSQL.
-   - Validates identity binding (token worker ID vs. header/payload `workerId`; mismatches return `403`), active/revoked status, optional expiration metadata, and required scopes (`jobs:claim`, `jobs:heartbeat`, `jobs:complete`, `executions:credentials`, `executions:events`, `logs:purge`).
+   - Validates identity binding (token worker ID vs. header/payload `workerId`; mismatches return `403`), active/revoked/inactive status, formal `worker_identities.expires_at` timestamp (added in migration `0007`), and required scopes (`jobs:claim`, `jobs:heartbeat`, `jobs:complete`, `executions:credentials`, `executions:events`, `logs:purge`).
    - **Revocation dominance**: If a database record exists for a worker ID and is revoked, inactive, or expired, authentication immediately fails with `401` and **never** falls back to `ETL_WORKER_TOKENS_JSON` or `ETL_WORKER_API_TOKEN` — even if the same worker ID is configured elsewhere.
    - When a database row is simply absent (unregistered worker ID), `mwrk_` tokens still never fall back to the legacy shared token; an explicitly registered environment entry for that exact worker ID may be evaluated next.
 2. **Environment Registry (`env_registry` via `ETL_WORKER_TOKENS_JSON`)**:
@@ -46,14 +46,14 @@ Worker authentication (`apps/web/src/server/security/worker-auth.ts`) enforces a
 4. **PostgreSQL Unavailable**:
    - Logs a warning; only matching `ETL_WORKER_TOKENS_JSON` entries may authenticate during a transient DB outage (legacy shared fallback remains disabled in production).
 
-- **Worker provisioning**: Managed via `platform_admin`-only endpoints (`GET/POST /api/v1/workers/identities`, `POST /api/v1/workers/identities/[workerId]/rotate`, `POST /api/v1/workers/identities/[workerId]/revoke`) and CLI `npx tsx scripts/provision-worker.ts` (`create`, `rotate`, `revoke`, `list`, `generate-env`).
+- **Worker provisioning**: Managed via `platform_admin`-only endpoints (`GET/POST /api/v1/workers/identities`, `POST /api/v1/workers/identities/[workerId]/rotate`, `POST /api/v1/workers/identities/[workerId]/revoke`) and CLI `npx tsx scripts/provision-worker.ts` (`create`, `rotate`, `revoke`, `list`, `generate-env`), supporting optional `--expires-at <ISO-8601>`.
 
 ### 2.3 Credential Envelope Key Separation & Rotation
-`apps/web/src/server/security/credential-envelope.ts` enforces:
-- In production, `CREDENTIAL_ENVELOPE_KEY` must be configured, at least 24 characters long, and **distinct** from `ETL_WORKER_API_TOKEN`.
-- Key rotation is supported via comma-separated `CREDENTIAL_ENVELOPE_PREVIOUS_KEYS`: new envelopes are encrypted with the primary key while decryption attempts previous keys in order.
+`apps/web/src/server/security/credential-envelope.ts` and `etl_engine/app/security_envelopes.py` enforce:
+- In production, `CREDENTIAL_ENVELOPE_KEY` must be configured, at least 24 characters long, and **distinct** from `ETL_WORKER_API_TOKEN` (Python `main.py` also refuses to fall back to `ETL_WORKER_API_TOKEN` when `ETL_ENV=production`).
+- Key rotation is supported on **both** Node.js and Python workers via comma-separated `CREDENTIAL_ENVELOPE_PREVIOUS_KEYS`: new envelopes are encrypted with the primary key while decryption attempts previous keys in order.
 - Cross-runtime decryption compatibility between Node.js (`credential-envelope.ts`) and Python (`etl_engine/app/security_envelopes.py`) preserves the HKDF salt wire constant (`meridian-dataops-credential-envelope-salt`).
-- `GET /api/v1/health` exposes non-sensitive readiness booleans (`credentialEnvelopeKeyConfigured`, `credentialEnvelopeKeyIndependent`) without revealing secret material.
+- `GET /api/v1/health` performs a live bounded `SELECT 1` probe against PostgreSQL (returning HTTP `503` + `status: "degraded"` if unreachable), reports degraded Redis limiter modes, and exposes non-sensitive readiness booleans (`credentialEnvelopeKeyConfigured`, `credentialEnvelopeKeyIndependent`) without revealing secret material.
 
 ## 3. Durable Execution Queue & Lease Fencing Lifecycle
 
@@ -105,7 +105,7 @@ Default dispatch mode is **pull** (`ETL_WORKER_DISPATCH_MODE=pull`) to prevent p
 ## 6. Database Migrations & Deployment
 
 - Single schema definition: `src/db/schema.ts` (**43 tables**).
-- Sequential forward SQL migrations: `drizzle/0000` through `drizzle/0006` (**7 migrations**), all registered in `drizzle/meta/_journal.json`.
+- Sequential forward SQL migrations: `drizzle/0000` through `drizzle/0007` (**8 migrations**, including formal `worker_identities.expires_at` + index), all registered in `drizzle/meta/_journal.json`.
 - Offline integrity check: `npx tsx scripts/verify-migrations.ts --strict-journal`.
 - Authoritative runner: `scripts/apply-migrations.ts`, wrapped in a PostgreSQL session advisory lock (`pg_advisory_lock(7483920192837465)` / `pg_advisory_unlock`) to prevent concurrent container startup races.
 - Container packaging: `apps/web/Dockerfile` (pinned `node:22.14.0-alpine`) bundles `drizzle/`, `scripts/`, and `src/server/domain`. `etl_engine/Dockerfile` uses a multi-stage pinned `python:3.12.8-slim` build copying a virtualenv to a non-root `nobody` runtime stage with an HTTP `/health` check.
@@ -114,16 +114,17 @@ Default dispatch mode is **pull** (`ETL_WORKER_DISPATCH_MODE=pull`) to prevent p
 ## 7. Distributed Rate Limiting, Proxy & Network Security
 
 - **Distributed sliding-window limiter** (`apps/web/src/server/security/rate-limit.ts` + zero-dependency Node.js RESP2 TCP/TLS client `rate-limit-redis-node.ts`):
-  - Configured via `RATE_LIMIT_BACKEND` (`memory` | `redis` | `upstash`), `REDIS_URL`, `RATE_LIMIT_MULTIPLIER`, `TRUST_PROXY_HEADERS`, and `TRUSTED_PROXY_HOPS`.
+  - Configured via `RATE_LIMIT_BACKEND` (`memory` | `redis`), `REDIS_URL`, `RATE_LIMIT_FAILURE_MODE` (`fail_open_local` | `fail_closed`), `RATE_LIMIT_MULTIPLIER`, `TRUST_PROXY_HEADERS`, and `TRUSTED_PROXY_HOPS`.
   - Preserves isolated categories (`health`, `read`, `mutation`, `probe`, `worker`, `metrics`) so interactive user limits never throttle worker execution traffic.
-  - Executes atomic sliding-window operations (`EVAL` Lua script on self-hosted Redis; pipelined `ZREMRANGEBYSCORE`/`ZADD`/`ZCARD`/`PEXPIRE` on HTTP Redis).
-  - Never silently claims distributed protection when falling back locally: exposes active `rateLimitBackend` and `rateLimitMode` (e.g., `distributed_redis`, `process_local_memory`, `degraded_local_fallback`, `fail_closed`) in `X-RateLimit-Mode` response headers and `HealthReport.securityReadiness`.
+  - Executes atomic sliding-window operations (`EVAL` Lua script on self-hosted Redis via `NodeRedisRateLimitStore`; pipelined `ZREMRANGEBYSCORE`/`ZADD`/`ZCARD`/`PEXPIRE` via `HttpRedisRateLimitStore`).
+  - **Runtime caveat (discovered in Phase 4)**: Next.js Edge `middleware.ts` cannot open raw TCP sockets (`net.connect`), so when `RATE_LIMIT_BACKEND=redis` points at self-hosted TCP Redis (`redis://redis:6379`) without an HTTP Redis REST endpoint, middleware reports `redis_configured_unattached` (degraded process-local memory) and `/api/v1/health` reflects `status: "degraded"` rather than claiming distributed enforcement. Use an HTTP Redis REST gateway for Edge middleware or attach `NodeRedisRateLimitStore` in Node.js route handlers for multi-replica enforcement.
+  - Active modes reported in `X-RateLimit-Mode` and `HealthReport.securityReadiness.rateLimitMode`: `memory_local`, `redis_distributed`, `redis_configured_unattached`, `redis_degraded_local_fallback`, `redis_degraded_fail_closed`.
 - **Trusted proxy IP extraction**:
   - `X-Forwarded-For` and `X-Real-IP` are ignored unless `TRUST_PROXY_HEADERS=true`.
   - When enabled, extracts the client IP from the right side of `X-Forwarded-For` indexed by `TRUSTED_PROXY_HOPS` so spoofed leading client headers cannot bypass limits.
 - **Container & Compose hardening**:
   - Pinned image tags (`postgres:16.6-alpine`, `clickhouse/clickhouse-server:24.8.8.17-alpine`, `redis:7.4.2-alpine`, `otel/opentelemetry-collector-contrib:0.114.0`).
   - Loopback-only host port bindings (`127.0.0.1:...`) for PostgreSQL, ClickHouse, Redis, and OTel collector.
-  - `no-new-privileges:true`, fail-fast secret references, `ETL_ALLOW_LEGACY_SHARED_WORKER_TOKEN: "false"`, healthchecks on all services, and `etl-worker` startup dependency on healthy `web`.
+  - `no-new-privileges:true`, fail-fast secret references, `ETL_ALLOW_LEGACY_SHARED_WORKER_TOKEN: "false"`, healthchecks on all services, `etl-worker` startup dependency on healthy `web`, and `CREDENTIAL_ENVELOPE_PREVIOUS_KEYS` passed to both `web` and `etl-worker`.
   - Node version alignment enforced via `.nvmrc` (`22`) and `engines` (`>=22.12.0`). `apps/web/Dockerfile` and `.github/workflows/ci.yml` run strict `npm ci` (no `--legacy-peer-deps`).
 

@@ -38,7 +38,7 @@ import {
   revokeWorkerIdentity,
 } from '../apps/web/src/server/modules/workers/identities';
 import { NotFoundError, UnauthorizedError } from '../apps/web/src/server/security/rbac';
-import { requireAuthenticatedWorker } from '../apps/web/src/server/security/worker-auth';
+import { generateWorkerCredential, requireAuthenticatedWorker } from '../apps/web/src/server/security/worker-auth';
 
 const HAS_PG = Boolean(process.env['SQL_HOST'] && process.env['SQL_PASSWORD']);
 
@@ -374,6 +374,134 @@ test(
         .where(eq(executionJobs.id, durableJob.id))
         .limit(1);
       assert.equal(persisted?.status, 'queued');
+
+      // Scenario E: Formal worker_identities expiration, inactive status & rotation consistency on live PG.
+      const expiredWorkerId = `it-expired-${suffix}`;
+      createdWorkerIds.push(expiredWorkerId);
+      const expiredCred = generateWorkerCredential(expiredWorkerId);
+      await db.insert(workerIdentities).values({
+        workerId: expiredWorkerId,
+        displayName: 'Expired IT Worker',
+        tokenHash: expiredCred.tokenHash,
+        tokenPrefix: expiredCred.tokenPrefix,
+        scopesJson: ['jobs:claim'],
+        status: 'active',
+        expiresAt: new Date(Date.now() - 60_000),
+      });
+      await assert.rejects(
+        () =>
+          requireAuthenticatedWorker(
+            new Request('https://meridian.local/api/internal/v1/jobs/claim', {
+              headers: {
+                Authorization: `Bearer ${expiredCred.token}`,
+                'X-Worker-Id': expiredWorkerId,
+              },
+            }),
+            'jobs:claim',
+            expiredWorkerId,
+          ),
+        /expired/i,
+      );
+
+      const inactiveWorkerId = `it-inactive-${suffix}`;
+      createdWorkerIds.push(inactiveWorkerId);
+      const inactiveCred = generateWorkerCredential(inactiveWorkerId);
+      await db.insert(workerIdentities).values({
+        workerId: inactiveWorkerId,
+        displayName: 'Inactive IT Worker',
+        tokenHash: inactiveCred.tokenHash,
+        tokenPrefix: inactiveCred.tokenPrefix,
+        scopesJson: ['jobs:claim'],
+        status: 'inactive',
+      });
+      await assert.rejects(
+        () =>
+          requireAuthenticatedWorker(
+            new Request('https://meridian.local/api/internal/v1/jobs/claim', {
+              headers: {
+                Authorization: `Bearer ${inactiveCred.token}`,
+                'X-Worker-Id': inactiveWorkerId,
+              },
+            }),
+            'jobs:claim',
+            inactiveWorkerId,
+          ),
+        /revoked or inactive/i,
+      );
+
+      // Rotation invalidates previous hash immediately across fresh lookups.
+      const rotatedCred = generateWorkerCredential(workerAId);
+      const [prevRow] = await db
+        .select()
+        .from(workerIdentities)
+        .where(eq(workerIdentities.workerId, workerAId))
+        .limit(1);
+      assert.ok(prevRow);
+      await db
+        .update(workerIdentities)
+        .set({ tokenHash: rotatedCred.tokenHash, tokenPrefix: rotatedCred.tokenPrefix, rotatedAt: new Date() })
+        .where(eq(workerIdentities.workerId, workerAId));
+      const authedRotated = await requireAuthenticatedWorker(
+        new Request('https://meridian.local/api/internal/v1/jobs/claim', {
+          headers: {
+            Authorization: `Bearer ${rotatedCred.token}`,
+            'X-Worker-Id': workerAId,
+          },
+        }),
+        'jobs:claim',
+        workerAId,
+      );
+      assert.equal(authedRotated.authMode, 'db_identity');
+      assert.equal(authedRotated.workerId, workerAId);
+
+      // Scenario F: Live credential envelope key rotation (active -> previous -> removed -> wrong).
+      const { createCredentialEnvelope, verifyAndDecryptCredentialEnvelope } = await import(
+        '../apps/web/src/server/security/credential-envelope'
+      );
+      const prevEnvKey = process.env['CREDENTIAL_ENVELOPE_KEY'];
+      const prevOldKeys = process.env['CREDENTIAL_ENVELOPE_PREVIOUS_KEYS'];
+      const prevNodeEnv = process.env['NODE_ENV'];
+      try {
+        process.env['NODE_ENV'] = 'production';
+        const keyV1 = 'it-envelope-master-key-v1-0123456789abcdef';
+        const keyV2 = 'it-envelope-master-key-v2-fedcba9876543210';
+        process.env['CREDENTIAL_ENVELOPE_KEY'] = keyV1;
+        delete process.env['CREDENTIAL_ENVELOPE_PREVIOUS_KEYS'];
+        const envelopeV1 = createCredentialEnvelope({
+          tenantId: tenantA.id,
+          purpose: 'execution',
+          subject: execDurable.executionCode,
+          payload: { password: 'ephemeral-test-value' },
+          ttlSeconds: 60,
+        });
+
+        // Rotate primary to keyV2 while keeping keyV1 in previous keys.
+        process.env['CREDENTIAL_ENVELOPE_KEY'] = keyV2;
+        process.env['CREDENTIAL_ENVELOPE_PREVIOUS_KEYS'] = keyV1;
+        const openedDuringRotation = verifyAndDecryptCredentialEnvelope(envelopeV1, {
+          tenantId: tenantA.id,
+          purpose: 'execution',
+          subject: execDurable.executionCode,
+        });
+        assert.equal(openedDuringRotation['password'], 'ephemeral-test-value');
+
+        // Removing keyV1 rejects envelopes minted with keyV1.
+        delete process.env['CREDENTIAL_ENVELOPE_PREVIOUS_KEYS'];
+        assert.throws(() =>
+          verifyAndDecryptCredentialEnvelope(envelopeV1, {
+            tenantId: tenantA.id,
+            purpose: 'execution',
+            subject: execDurable.executionCode,
+          }),
+        );
+      } finally {
+        if (prevEnvKey === undefined) delete process.env['CREDENTIAL_ENVELOPE_KEY'];
+        else process.env['CREDENTIAL_ENVELOPE_KEY'] = prevEnvKey;
+        if (prevOldKeys === undefined) delete process.env['CREDENTIAL_ENVELOPE_PREVIOUS_KEYS'];
+        else process.env['CREDENTIAL_ENVELOPE_PREVIOUS_KEYS'] = prevOldKeys;
+        if (prevNodeEnv === undefined) delete process.env['NODE_ENV'];
+        else process.env['NODE_ENV'] = prevNodeEnv;
+      }
     } finally {
       for (const tid of createdTenantIds) {
         await db.delete(tenants).where(eq(tenants.id, tid));

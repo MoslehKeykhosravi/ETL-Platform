@@ -351,6 +351,7 @@ async function defaultLookupDbIdentity(workerId: string): Promise<DbWorkerIdenti
     tokenHash: identity.tokenHash,
     scopesJson: Array.isArray(identity.scopesJson) ? identity.scopesJson : [],
     status: identity.status,
+    expiresAt: identity.expiresAt ?? null,
   };
 }
 

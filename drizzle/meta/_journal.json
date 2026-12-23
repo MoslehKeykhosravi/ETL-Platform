@@ -50,6 +50,13 @@
       "when": 1797780480000,
       "tag": "0006_worker_identities_and_lease_fencing",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1797780481000,
+      "tag": "0007_worker_identity_expiration",
+      "breakpoints": true
     }
   ]
 }

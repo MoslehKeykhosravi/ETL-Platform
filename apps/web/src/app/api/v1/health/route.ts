@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { buildHealthReport } from '@/server/infrastructure/health';
+import { buildLiveHealthReport } from '@/server/infrastructure/health';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -9,6 +9,6 @@ export const dynamic = 'force-dynamic';
  * Business logic resides in `@/server/infrastructure/health`.
  */
 export async function GET() {
-  const report = buildHealthReport();
-  return NextResponse.json(report, { status: 200 });
+  const { report, httpStatus } = await buildLiveHealthReport();
+  return NextResponse.json(report, { status: httpStatus });
 }

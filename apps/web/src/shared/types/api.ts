@@ -33,7 +33,7 @@ export interface HealthReport {
   runtime: 'nextjs-app-router';
   frameworkVersion: string;
   migrationPhase: '1C' | '1D' | '1E' | '1F' | '7';
-  status: 'ok';
+  status: 'ok' | 'degraded';
   timestamp: string;
   postgresConfigured: boolean;
   infrastructure: ServiceHealthItem[];

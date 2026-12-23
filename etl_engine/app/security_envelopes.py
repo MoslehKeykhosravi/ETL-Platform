@@ -11,7 +11,7 @@ import hashlib
 import hmac
 import json
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 ENVELOPE_FORMAT = "aes-256-gcm-v1"
 _HKDF_SALT = b"meridian-dataops-credential-envelope-salt"
@@ -64,6 +64,22 @@ def _build_aad(envelope: dict[str, Any]) -> bytes:
     ).encode("utf-8")
 
 
+def _candidate_secrets(
+    master_secret: str,
+    previous_master_secrets: Sequence[str] | None = None,
+) -> list[str]:
+    candidates: list[str] = []
+    seen: set[str] = set()
+    for raw in (master_secret, *(previous_master_secrets or ())):
+        cleaned = (raw or "").strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            candidates.append(cleaned)
+    if not candidates:
+        raise EnvelopeError("CREDENTIAL_ENVELOPE_KEY must be configured.")
+    return candidates
+
+
 def verify_envelope_signature_and_scope(
     envelope: dict[str, Any],
     *,
@@ -71,11 +87,13 @@ def verify_envelope_signature_and_scope(
     expected_purpose: str,
     expected_subject: str,
     master_secret: str,
+    previous_master_secrets: Sequence[str] | None = None,
     now_epoch: int | None = None,
 ) -> tuple[bytes, bytes]:
     """Validate envelope format, expiration, scope bindings, and outer HMAC-SHA256 signature.
 
-    Returns (derived_key, aad_bytes) on success.
+    During zero-downtime key rotation, checks `master_secret` first and then any
+    configured `previous_master_secrets` in order. Returns (derived_key, aad_bytes) on success.
     """
     if not isinstance(envelope, dict):
         raise EnvelopeError("Credential envelope must be a JSON object.")
@@ -101,7 +119,6 @@ def verify_envelope_signature_and_scope(
     ):
         raise EnvelopeError("Credential envelope scope mismatch.")
 
-    key = derive_envelope_key(master_secret)
     aad = _build_aad(envelope)
     try:
         iv = base64.b64decode(envelope["iv"], validate=True)
@@ -111,15 +128,14 @@ def verify_envelope_signature_and_scope(
     except Exception as exc:
         raise EnvelopeError("Credential envelope binary fields are invalid base64.") from exc
 
-    expected_sig = hmac.new(
-        key,
-        aad + b"." + iv + b"." + auth_tag + b"." + cipher_text,
-        hashlib.sha256,
-    ).digest()
-    if not hmac.compare_digest(expected_sig, actual_sig):
-        raise EnvelopeError("Credential envelope signature verification failed.")
+    message = aad + b"." + iv + b"." + auth_tag + b"." + cipher_text
+    for candidate in _candidate_secrets(master_secret, previous_master_secrets):
+        key = derive_envelope_key(candidate)
+        expected_sig = hmac.new(key, message, hashlib.sha256).digest()
+        if hmac.compare_digest(expected_sig, actual_sig):
+            return key, aad
 
-    return key, aad
+    raise EnvelopeError("Credential envelope signature verification failed.")
 
 
 def decrypt_credential_envelope(
@@ -129,6 +145,7 @@ def decrypt_credential_envelope(
     expected_purpose: str,
     expected_subject: str,
     master_secret: str,
+    previous_master_secrets: Sequence[str] | None = None,
     now_epoch: int | None = None,
     aesgcm_decrypt_fn: Callable[[bytes, bytes, bytes, bytes], bytes] | None = None,
 ) -> dict[str, Any]:
@@ -143,6 +160,7 @@ def decrypt_credential_envelope(
         expected_purpose=expected_purpose,
         expected_subject=expected_subject,
         master_secret=master_secret,
+        previous_master_secrets=previous_master_secrets,
         now_epoch=now_epoch,
     )
     iv = base64.b64decode(envelope["iv"])

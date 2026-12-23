@@ -106,7 +106,7 @@ async function main() {
   try {
     if (command === 'list') {
       const res = await pool.query(
-        `SELECT worker_id, display_name, token_prefix, scopes_json, status, last_seen_at, rotated_at, revoked_at, created_at
+        `SELECT worker_id, display_name, token_prefix, scopes_json, status, expires_at, last_seen_at, rotated_at, revoked_at, created_at
          FROM worker_identities
          ORDER BY created_at DESC`,
       );
@@ -132,14 +132,25 @@ async function main() {
       return;
     }
 
+    const rawExpiresAt = getArg('--expires-at');
+    let expiresAt: string | null = null;
+    if (rawExpiresAt) {
+      const parsed = Date.parse(rawExpiresAt);
+      if (!Number.isFinite(parsed)) {
+        throw new Error(`Invalid --expires-at ISO-8601 timestamp: '${rawExpiresAt}'.`);
+      }
+      expiresAt = new Date(parsed).toISOString();
+    }
+
     const cred = generateCredential(rawId);
     if (command === 'rotate') {
       const res = await pool.query(
         `UPDATE worker_identities
-         SET token_hash = $2, token_prefix = $3, status = 'active', rotated_at = now(), revoked_at = NULL, updated_at = now()
+         SET token_hash = $2, token_prefix = $3, status = 'active', rotated_at = now(), revoked_at = NULL,
+             expires_at = COALESCE($4::timestamptz, expires_at), updated_at = now()
          WHERE worker_id = $1
          RETURNING worker_id`,
-        [cred.workerId, cred.tokenHash, cred.tokenPrefix],
+        [cred.workerId, cred.tokenHash, cred.tokenPrefix, expiresAt],
       );
       if (res.rowCount === 0) {
         throw new Error(`Worker identity '${cred.workerId}' not found.`);
@@ -161,9 +172,9 @@ async function main() {
     }
 
     await pool.query(
-      `INSERT INTO worker_identities (worker_id, display_name, token_hash, token_prefix, scopes_json, status, created_by)
-       VALUES ($1, $2, $3, $4, $5::jsonb, 'active', 'cli:provision-worker')`,
-      [cred.workerId, displayName, cred.tokenHash, cred.tokenPrefix, JSON.stringify(scopes)],
+      `INSERT INTO worker_identities (worker_id, display_name, token_hash, token_prefix, scopes_json, status, expires_at, created_by)
+       VALUES ($1, $2, $3, $4, $5::jsonb, 'active', $6::timestamptz, 'cli:provision-worker')`,
+      [cred.workerId, displayName, cred.tokenHash, cred.tokenPrefix, JSON.stringify(scopes), expiresAt],
     );
     printCredential(cred.workerId, cred.token, format);
   } finally {

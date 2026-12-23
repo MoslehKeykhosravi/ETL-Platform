@@ -30,6 +30,7 @@ class EngineSettings:
     queue_poll_interval_seconds: float = 2.0
     queue_lease_seconds: int = 300
     credential_envelope_key: str | None = None
+    credential_envelope_previous_keys: tuple[str, ...] = ()
 
     @classmethod
     def from_env(cls) -> "EngineSettings":
@@ -65,4 +66,9 @@ class EngineSettings:
             queue_poll_interval_seconds=float(os.getenv("ETL_QUEUE_POLL_INTERVAL_SECONDS", "2.0")),
             queue_lease_seconds=int(os.getenv("ETL_QUEUE_LEASE_SECONDS", "300")),
             credential_envelope_key=os.getenv("CREDENTIAL_ENVELOPE_KEY") or None,
+            credential_envelope_previous_keys=tuple(
+                part.strip()
+                for part in (os.getenv("CREDENTIAL_ENVELOPE_PREVIOUS_KEYS") or "").split(",")
+                if part.strip()
+            ),
         )

@@ -17,6 +17,7 @@ export interface WorkerIdentityPublicView {
   createdBy: string | null;
   rotatedAt: string | null;
   revokedAt: string | null;
+  expiresAt: string | null;
   lastSeenAt: string | null;
   createdAt: string;
   updatedAt: string;
@@ -55,6 +56,7 @@ function toPublicView(row: typeof workerIdentities.$inferSelect): WorkerIdentity
     createdBy: row.createdBy,
     rotatedAt: row.rotatedAt ? row.rotatedAt.toISOString() : null,
     revokedAt: row.revokedAt ? row.revokedAt.toISOString() : null,
+    expiresAt: row.expiresAt ? row.expiresAt.toISOString() : null,
     lastSeenAt: row.lastSeenAt ? row.lastSeenAt.toISOString() : null,
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
@@ -78,6 +80,7 @@ export async function provisionWorkerIdentity(params: {
   workerId: string;
   displayName?: string;
   scopes?: string[];
+  expiresAt?: Date | null;
   createdBy: string;
 }): Promise<{ identity: WorkerIdentityPublicView; token: string }> {
   const cred = generateWorkerCredential(params.workerId);
@@ -94,6 +97,7 @@ export async function provisionWorkerIdentity(params: {
       tokenPrefix: cred.tokenPrefix,
       scopesJson: scopes,
       status: 'active',
+      expiresAt: params.expiresAt ?? null,
       createdBy: params.createdBy,
       createdAt: now,
       updatedAt: now,

@@ -118,7 +118,11 @@ _queue_consumer: DurableQueueConsumer | None = None
 
 
 def _envelope_secret() -> str | None:
-    return settings.credential_envelope_key or settings.worker_api_token
+    if settings.credential_envelope_key:
+        return settings.credential_envelope_key
+    if settings.env == "production":
+        return None
+    return settings.worker_api_token
 
 
 def _decrypt_optional_envelope(
@@ -134,7 +138,7 @@ def _decrypt_optional_envelope(
     if not secret:
         raise HTTPException(
             status_code=503,
-            detail="CREDENTIAL_ENVELOPE_KEY or ETL_WORKER_API_TOKEN is required to decrypt credential envelopes.",
+            detail="CREDENTIAL_ENVELOPE_KEY must be configured in production to decrypt credential envelopes.",
         )
     try:
         return decrypt_credential_envelope(
@@ -143,6 +147,7 @@ def _decrypt_optional_envelope(
             expected_purpose=expected_purpose,
             expected_subject=expected_subject,
             master_secret=secret,
+            previous_master_secrets=settings.credential_envelope_previous_keys,
         )
     except EnvelopeError as exc:
         raise HTTPException(status_code=400, detail=f"Invalid credential envelope: {exc}") from exc
@@ -168,6 +173,7 @@ async def _lifespan(_app: FastAPI):
             worker_id=settings.worker_id,
             worker_api_token=settings.worker_api_token,
             envelope_master_secret=_envelope_secret(),
+            envelope_previous_secrets=settings.credential_envelope_previous_keys,
             lease_seconds=settings.queue_lease_seconds,
             poll_interval_seconds=settings.queue_poll_interval_seconds,
         )

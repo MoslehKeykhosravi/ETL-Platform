@@ -249,6 +249,7 @@ class DurableQueueConsumer:
         worker_id: str,
         worker_api_token: str | None = None,
         envelope_master_secret: str | None = None,
+        envelope_previous_secrets: tuple[str, ...] | list[str] | None = None,
         lease_seconds: int = 300,
         poll_interval_seconds: float = 2.0,
         heartbeat_interval_seconds: float | None = None,
@@ -261,6 +262,9 @@ class DurableQueueConsumer:
         self._worker_id = worker_id
         self._worker_api_token = worker_api_token
         self._envelope_secret = envelope_master_secret or worker_api_token
+        self._envelope_previous_secrets = tuple(
+            s.strip() for s in (envelope_previous_secrets or ()) if s and s.strip()
+        )
         self._lease_seconds = max(30, min(int(lease_seconds), 3600))
         self._poll_interval = max(0.05, float(poll_interval_seconds))
         self._heartbeat_interval = (
@@ -413,6 +417,7 @@ class DurableQueueConsumer:
                 expected_purpose="execution",
                 expected_subject=execution_code,
                 master_secret=self._envelope_secret,
+                previous_master_secrets=self._envelope_previous_secrets,
             )
         if isinstance(dst_env, dict):
             dest_creds = decrypt_credential_envelope(
@@ -421,6 +426,7 @@ class DurableQueueConsumer:
                 expected_purpose="execution",
                 expected_subject=execution_code,
                 master_secret=self._envelope_secret,
+                previous_master_secrets=self._envelope_previous_secrets,
             )
         return source_creds, dest_creds
 

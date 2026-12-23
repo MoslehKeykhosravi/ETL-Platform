@@ -14,6 +14,7 @@ const provisionWorkerSchema = z.object({
   workerId: z.string().min(2).max(128).regex(/^[a-zA-Z0-9._-]+$/),
   displayName: z.string().max(128).optional(),
   scopes: z.array(z.string().min(1).max(64)).optional(),
+  expiresAt: z.string().datetime({ offset: true }).optional().nullable(),
 });
 
 function assertPlatformAdmin(role: string): void {
@@ -46,6 +47,7 @@ export async function POST(request: Request) {
       workerId: input.workerId,
       displayName: input.displayName,
       scopes: input.scopes,
+      expiresAt: input.expiresAt ? new Date(input.expiresAt) : null,
       createdBy: actor.email,
     });
     return jsonOk(
