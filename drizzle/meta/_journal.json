@@ -8,6 +8,48 @@
       "when": 1797780474766,
       "tag": "0000_baseline_existing_16_tables",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1797780475000,
+      "tag": "0001_enterprise_enhancements",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1797780476000,
+      "tag": "0002_phase11_reliability",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1797780477000,
+      "tag": "0003_tenant_governance_and_snapshots",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1797780478000,
+      "tag": "0004_durable_execution_queue",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1797780479000,
+      "tag": "0005_tags_system",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1797780480000,
+      "tag": "0006_worker_identities_and_lease_fencing",
+      "breakpoints": true
     }
   ]
 }

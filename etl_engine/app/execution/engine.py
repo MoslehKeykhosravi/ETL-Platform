@@ -19,6 +19,7 @@ from ..extraction.strategies import build_extraction_plan, compute_adaptive_batc
 from ..quality.reconciliation import ReconciliationReport, can_commit_watermark, reconcile_counts
 from ..security_envelopes import redact_secrets
 from ..storage.parquet_store import ParquetBatchWriter, cleanup_execution_storage
+from ..transformation.dag_node_executor import execute_dag_transform_node
 from ..transformation.polars_runner import TransformStep, apply_transforms, validate_transform_steps
 from .callback_client import emit_execution_event
 from .checkpoints import CheckpointStore, ExecutionCheckpoint, ExecutionLock, determine_resume_stage
@@ -68,6 +69,9 @@ class ExecutionSpec:
     # In-memory only: never persisted to state store or emitted in logs/callbacks.
     source_credentials: dict[str, Any] | None = None
     destination_credentials: dict[str, Any] | None = None
+    lease_token: str | None = None
+    lease_generation: int | None = None
+    max_in_memory_rows: int = 250000
 
 
 @dataclass
@@ -303,23 +307,28 @@ class ExecutionEngine:
         except Exception:
             pass
         if spec and spec.callback_url:
+            cb_payload: dict[str, Any] = {
+                "workerId": self._settings.worker_id,
+                "traceId": spec.trace_id,
+                "pipelineVersion": spec.pipeline_version_number,
+                "log": {
+                    "level": level,
+                    "eventCode": event_code,
+                    "message": message,
+                    "batchNumber": batch_number,
+                    "rowsProcessed": rows_processed,
+                    "durationMs": duration_ms,
+                    "metadata": safe_meta,
+                },
+            }
+            if spec.lease_token:
+                cb_payload["leaseToken"] = spec.lease_token
+            if spec.lease_generation is not None:
+                cb_payload["leaseGeneration"] = spec.lease_generation
             emit_execution_event(
                 spec.callback_url,
                 spec.callback_token or self._settings.worker_api_token,
-                {
-                    "workerId": self._settings.worker_id,
-                    "traceId": spec.trace_id,
-                    "pipelineVersion": spec.pipeline_version_number,
-                    "log": {
-                        "level": level,
-                        "eventCode": event_code,
-                        "message": message,
-                        "batchNumber": batch_number,
-                        "rowsProcessed": rows_processed,
-                        "durationMs": duration_ms,
-                        "metadata": safe_meta,
-                    },
-                },
+                cb_payload,
                 trace_id=spec.trace_id,
             )
 
@@ -333,20 +342,25 @@ class ExecutionEngine:
         except Exception:
             pass
         if spec and spec.callback_url:
+            cb_payload: dict[str, Any] = {
+                "workerId": state.worker_id,
+                "status": state.status,
+                "stage": state.stage,
+                "rowsExtracted": state.rows_extracted,
+                "rowsLoaded": state.rows_loaded,
+                "rowsRejected": state.rows_rejected,
+                "errorMessage": state.error_message,
+                "traceId": spec.trace_id,
+                "pipelineVersion": spec.pipeline_version_number,
+            }
+            if spec.lease_token:
+                cb_payload["leaseToken"] = spec.lease_token
+            if spec.lease_generation is not None:
+                cb_payload["leaseGeneration"] = spec.lease_generation
             emit_execution_event(
                 spec.callback_url,
                 spec.callback_token or self._settings.worker_api_token,
-                {
-                    "workerId": state.worker_id,
-                    "status": state.status,
-                    "stage": state.stage,
-                    "rowsExtracted": state.rows_extracted,
-                    "rowsLoaded": state.rows_loaded,
-                    "rowsRejected": state.rows_rejected,
-                    "errorMessage": state.error_message,
-                    "traceId": spec.trace_id,
-                    "pipelineVersion": spec.pipeline_version_number,
-                },
+                cb_payload,
                 trace_id=spec.trace_id,
             )
 
@@ -467,28 +481,33 @@ class ExecutionEngine:
     ) -> None:
         if not spec.callback_url:
             return
+        cb_payload: dict[str, Any] = {
+            "workerId": self._settings.worker_id,
+            "traceId": spec.trace_id,
+            "pipelineVersion": spec.pipeline_version_number,
+            "nodeEvent": {
+                "nodeId": node.id,
+                "componentId": node.component_id,
+                "nodeLabel": node.label,
+                "category": node.category,
+                "status": status,
+                "inputRows": int(payload.get("input_rows", 0)),
+                "outputRows": int(payload.get("output_rows", 0)),
+                "rejectedRows": int(payload.get("rejected_rows", 0)),
+                "durationMs": int(payload.get("duration_ms", 0))
+                if payload.get("duration_ms") is not None
+                else None,
+                "errorMessage": str(payload["error"])[:2000] if payload.get("error") else None,
+            },
+        }
+        if spec.lease_token:
+            cb_payload["leaseToken"] = spec.lease_token
+        if spec.lease_generation is not None:
+            cb_payload["leaseGeneration"] = spec.lease_generation
         emit_execution_event(
             spec.callback_url,
             spec.callback_token or self._settings.worker_api_token,
-            {
-                "workerId": self._settings.worker_id,
-                "traceId": spec.trace_id,
-                "pipelineVersion": spec.pipeline_version_number,
-                "nodeEvent": {
-                    "nodeId": node.id,
-                    "componentId": node.component_id,
-                    "nodeLabel": node.label,
-                    "category": node.category,
-                    "status": status,
-                    "inputRows": int(payload.get("input_rows", 0)),
-                    "outputRows": int(payload.get("output_rows", 0)),
-                    "rejectedRows": int(payload.get("rejected_rows", 0)),
-                    "durationMs": int(payload.get("duration_ms", 0))
-                    if payload.get("duration_ms") is not None
-                    else None,
-                    "errorMessage": str(payload["error"])[:2000] if payload.get("error") else None,
-                },
-            },
+            cb_payload,
             trace_id=spec.trace_id,
         )
 
@@ -540,9 +559,44 @@ class ExecutionEngine:
                         watermark_end=spec.watermark_end,
                         custom_query=node.config.get("customQuery") or spec.custom_query,
                     )
-                    rows: list[Any] = []
+                    batches: list[Any] = []
+                    total_rows = 0
+                    staged_writer: ParquetBatchWriter | None = None
+                    staged_layer = f"dag_{node.id}"
                     for batch in conn.stream_batches(plan.query, spec.batch_size, plan.params):
                         self._check_cancelled(spec.execution_code)
+                        batch_count = _batch_row_count(batch)
+                        if batch_count == 0:
+                            continue
+                        total_rows += batch_count
+                        if total_rows > spec.max_in_memory_rows and staged_writer is None:
+                            staged_writer = ParquetBatchWriter(
+                                storage_root=self._settings.parquet_storage_root,
+                                tenant_id=spec.tenant_id,
+                                pipeline_id=spec.pipeline_id,
+                                execution_code=spec.execution_code,
+                                compression=self._settings.parquet_compression,
+                                max_file_mb=self._settings.parquet_max_file_mb,
+                                require_pyarrow=self._require_pyarrow,
+                            )
+                            for prev_batch in batches:
+                                staged_writer.write_batch(staged_layer, prev_batch)
+                            batches.clear()
+                        if staged_writer is not None:
+                            staged_writer.write_batch(staged_layer, batch)
+                        else:
+                            batches.append(batch)
+                    if staged_writer is not None:
+                        return {
+                            "status": "succeeded",
+                            "input_rows": total_rows,
+                            "output_rows": total_rows,
+                            "rejected_rows": 0,
+                            "staged_writer": staged_writer,
+                            "staged_layer": staged_layer,
+                        }
+                    rows: list[Any] = []
+                    for batch in batches:
                         if hasattr(batch, "to_pylist"):
                             rows.extend(batch.to_pylist())
                         elif isinstance(batch, list):
@@ -565,18 +619,37 @@ class ExecutionEngine:
                     raise DependencyUnavailableError(
                         f"Destination node '{node.id}' ({node.component_id}) cannot execute: destination loader factory not configured."
                     )
-                combined_rows: list[Any] = []
-                for out in upstream_outputs.values():
-                    parent_rows = out.get("rows")
-                    if isinstance(parent_rows, list):
-                        combined_rows.extend(parent_rows)
+                staged_sources = [
+                    (out["staged_writer"], out["staged_layer"])
+                    for out in upstream_outputs.values()
+                    if out.get("staged_writer") is not None and out.get("staged_layer")
+                ]
                 dest = self._dest_factory(spec)
                 dest.connect()
                 try:
                     dest_table = str(node.config.get("table") or spec.destination_table)
+                    if staged_sources:
+                        def _iter_staged():
+                            for sw, layer in staged_sources:
+                                yield from sw.iter_layer_batches(layer)
+                        input_count = sum(int(out.get("output_rows", 0)) for out in upstream_outputs.values())
+                        batch_iterable: Any = _iter_staged()
+                    else:
+                        combined_rows: list[Any] = []
+                        for out in upstream_outputs.values():
+                            parent_rows = out.get("rows")
+                            if isinstance(parent_rows, list):
+                                combined_rows.extend(parent_rows)
+                        input_count = len(combined_rows)
+                        chunk_size = max(1, min(spec.batch_size, 50000))
+                        batch_iterable = [
+                            combined_rows[i : i + chunk_size]
+                            for i in range(0, len(combined_rows), chunk_size)
+                        ] if combined_rows else []
+
                     summary = dest.load_batches(
                         dest_table,
-                        [combined_rows] if combined_rows else [],
+                        batch_iterable,
                         strategy=str(node.config.get("loadStrategy") or spec.load_strategy),
                         execution_code=spec.execution_code,
                         partition_column=node.config.get("partitionColumn") or spec.partition_column,
@@ -587,7 +660,7 @@ class ExecutionEngine:
                     loaded = int(summary.get("rows_loaded", 0))
                     return {
                         "status": "succeeded",
-                        "input_rows": len(combined_rows),
+                        "input_rows": input_count,
                         "output_rows": loaded,
                         "rejected_rows": 0,
                     }
@@ -597,30 +670,31 @@ class ExecutionEngine:
                     except Exception:
                         pass
 
-            # Transform / join / quality / branch node: combine upstream rows & apply transforms.
-            combined_rows = []
+            # Transform / join / union / quality / branch node: execute strictly from node.config.
+            # Never silently skip unknown/unsupported nodes.
+            upstream_batches: list[list[dict[str, Any]]] = []
             for out in upstream_outputs.values():
+                if out.get("staged_writer") is not None:
+                    raise DependencyUnavailableError(
+                        f"Transform node '{node.id}' ({node.component_id}) received a Parquet-staged dataset exceeding "
+                        f"in-memory limit ({spec.max_in_memory_rows} rows). Configure a DuckDB/Polars streaming runner."
+                    )
                 parent_rows = out.get("rows")
                 if isinstance(parent_rows, list):
-                    combined_rows.extend(parent_rows)
+                    upstream_batches.append(parent_rows)
 
-            if node.category in ("transform", "transformation", "quality") and spec.transforms and combined_rows:
-                t_res = apply_transforms(combined_rows, spec.transforms)
-                out_rows = list(t_res.valid_batch) if isinstance(t_res.valid_batch, list) else []
-                return {
-                    "status": "partially_succeeded" if t_res.rejected_rows > 0 else "succeeded",
-                    "input_rows": len(combined_rows),
-                    "output_rows": t_res.valid_rows,
-                    "rejected_rows": t_res.rejected_rows,
-                    "rows": out_rows,
-                }
-
+            t_node_result = execute_dag_transform_node(
+                node_id=node.id,
+                component_id=node.component_id,
+                config=node.config,
+                upstream_batches=upstream_batches,
+            )
             return {
-                "status": "succeeded",
-                "input_rows": len(combined_rows),
-                "output_rows": len(combined_rows),
-                "rejected_rows": 0,
-                "rows": combined_rows,
+                "status": "partially_succeeded" if t_node_result.rejected_count > 0 else "succeeded",
+                "input_rows": t_node_result.input_rows,
+                "output_rows": t_node_result.output_rows,
+                "rejected_rows": t_node_result.rejected_count,
+                "rows": t_node_result.rows,
             }
 
         def _is_cancelled() -> bool:

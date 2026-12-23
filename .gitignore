@@ -9,3 +9,8 @@ coverage/
 .aistudio/
 public/assets/aistudio/
 *.tsbuildinfo
+__pycache__/
+*.py[cod]
+.venv/
+.next/
+.playwright-cli/

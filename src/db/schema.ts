@@ -966,6 +966,8 @@ export const executionJobs = pgTable(
     maxAttempts: integer('max_attempts').notNull().default(3),
     availableAt: timestamp('available_at', { withTimezone: true }).defaultNow().notNull(),
     claimedBy: text('claimed_by'),
+    leaseGeneration: integer('lease_generation').notNull().default(0),
+    leaseToken: text('lease_token'),
     leaseExpiresAt: timestamp('lease_expires_at', { withTimezone: true }),
     lastError: text('last_error'),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
@@ -975,6 +977,27 @@ export const executionJobs = pgTable(
     index('exec_jobs_poll_idx').on(table.status, table.availableAt, table.priority),
     index('exec_jobs_tenant_idx').on(table.tenantId, table.status),
   ],
+);
+
+// 9b. Registered Worker Identities (cryptographic per-worker auth, rotation & revocation)
+export const workerIdentities = pgTable(
+  'worker_identities',
+  {
+    id: serial('id').primaryKey(),
+    workerId: text('worker_id').notNull().unique(),
+    displayName: text('display_name').notNull().default(''),
+    tokenHash: text('token_hash').notNull(),
+    tokenPrefix: text('token_prefix').notNull().default(''),
+    scopesJson: jsonb('scopes_json').$type<string[]>().notNull().default(['jobs:claim', 'jobs:heartbeat', 'jobs:complete', 'executions:events', 'executions:credentials']),
+    status: text('status').notNull().default('active'), // active | revoked
+    createdBy: text('created_by'),
+    rotatedAt: timestamp('rotated_at', { withTimezone: true }),
+    revokedAt: timestamp('revoked_at', { withTimezone: true }),
+    lastSeenAt: timestamp('last_seen_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [index('worker_identities_status_idx').on(table.status)],
 );
 
 // 10. Reusable Persistent Tagging System

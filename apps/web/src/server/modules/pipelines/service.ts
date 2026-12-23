@@ -33,7 +33,15 @@ export async function createPipelineForActor(actor: ActorContext, payload: unkno
     throw new BadRequestError(strategyCheck.errors.join(' '));
   }
 
-  const created = await createPipelineRecord(input);
+  const derivedCode = (
+    input.code?.trim() ||
+    input.name.replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_+|_+$/g, '') ||
+    `PIPE_${Date.now()}`
+  )
+    .toUpperCase()
+    .slice(0, 48);
+
+  const created = await createPipelineRecord({ ...input, code: derivedCode });
   await writeAuditLog({
     tenantId: created.tenantId,
     actorEmail: actor.email,

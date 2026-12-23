@@ -1,7 +1,13 @@
 import crypto from 'node:crypto';
 import type { ActorContext, PermissionAction, UserRole } from './auth-boundary';
 import { getFirebaseAdminAuth } from './firebase-admin';
-import { ForbiddenError, UnauthorizedError, hasPermission, resolveScopedTenantFilter } from './rbac';
+import {
+  ForbiddenError,
+  UnauthorizedError,
+  assertUserAccountActive,
+  hasPermission,
+  resolveScopedTenantFilter,
+} from './rbac';
 import { listTenantIdsForUser, upsertUserFromVerifiedToken } from '@/server/modules/users/repository';
 
 /**
@@ -38,7 +44,8 @@ export function matchesWorkerBearerToken(
 
 /**
  * Verifies the Firebase ID token from `Authorization: Bearer <token>`,
- * synchronizes the user row in PostgreSQL, and loads verified `tenant_users` memberships.
+ * synchronizes the user row in PostgreSQL, verifies the account is active,
+ * and loads verified `tenant_users` memberships.
  */
 export async function requireActor(request: Request): Promise<ActorContext> {
   const authHeader = request.headers.get('authorization');
@@ -66,6 +73,9 @@ export async function requireActor(request: Request): Promise<ActorContext> {
     email,
     displayName,
   });
+
+  // Disabled, inactive, or suspended accounts must be rejected even with a valid provider token.
+  assertUserAccountActive(userRow.status);
 
   const memberTenantIds = await listTenantIdsForUser(userRow.id);
 

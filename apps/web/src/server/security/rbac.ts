@@ -151,6 +151,59 @@ export function resolveScopedTenantFilter(params: {
   return { mode: 'ids', tenantIds: memberTenantIds };
 }
 
+/**
+ * Ensures a verified identity maps to an active platform account.
+ * Disabled, inactive, or suspended users must be denied even with a valid external token.
+ */
+export function assertUserAccountActive(status: string | null | undefined): void {
+  const normalized = (status ?? '').trim().toLowerCase();
+  if (normalized !== 'active') {
+    throw new ForbiddenError(
+      'Forbidden: Your account is inactive or suspended. Contact an administrator.',
+    );
+  }
+}
+
+/**
+ * Prevents privilege escalation and unauthorized cross-tenant role modifications:
+ * - Users cannot change their own role.
+ * - Only `platform_admin` may assign `platform_admin` or modify an existing `platform_admin`.
+ * - Non-`platform_admin` managers (`tenant_admin`) may only modify users sharing at least one tenant.
+ */
+export function assertRoleChangeAuthorized(params: {
+  actorRole: UserRole;
+  actorUserId: number;
+  actorMemberTenantIds: readonly number[];
+  targetUserId: number;
+  targetCurrentRole: UserRole;
+  targetMemberTenantIds: readonly number[];
+  nextRole: UserRole;
+}): void {
+  if (params.actorUserId === params.targetUserId) {
+    throw new ForbiddenError('Forbidden: Users cannot modify their own role.');
+  }
+  if (params.actorRole !== 'platform_admin') {
+    if (params.nextRole === 'platform_admin') {
+      throw new ForbiddenError(
+        'Forbidden: Only platform administrators can grant the platform_admin role.',
+      );
+    }
+    if (params.targetCurrentRole === 'platform_admin') {
+      throw new ForbiddenError(
+        'Forbidden: Only platform administrators can modify a platform_admin account.',
+      );
+    }
+    const sharesTenant = params.targetMemberTenantIds.some((tid) =>
+      params.actorMemberTenantIds.includes(tid),
+    );
+    if (!sharesTenant) {
+      throw new ForbiddenError(
+        'Forbidden: You can only manage roles for users belonging to your authorized tenants.',
+      );
+    }
+  }
+}
+
 export class HttpDomainError extends Error {
   readonly status: number;
   readonly code: string;

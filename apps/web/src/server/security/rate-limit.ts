@@ -66,17 +66,22 @@ export function resolveRateLimitBucket(pathname: string, method: string): RateLi
   return 'mutation';
 }
 
-export function extractClientKey(request: Request): string {
-  const forwarded = request.headers.get('x-forwarded-for');
-  if (forwarded) {
-    const first = forwarded.split(',')[0]?.trim();
-    if (first && /^[a-zA-Z0-9.:-]+$/.test(first)) {
-      return first.slice(0, 64);
+export function extractClientKey(
+  request: Request,
+  trustProxyHeaders: boolean = process.env['TRUST_PROXY_HEADERS'] === 'true',
+): string {
+  if (trustProxyHeaders) {
+    const forwarded = request.headers.get('x-forwarded-for');
+    if (forwarded) {
+      const first = forwarded.split(',')[0]?.trim();
+      if (first && /^[a-zA-Z0-9.:-]+$/.test(first)) {
+        return first.slice(0, 64);
+      }
     }
-  }
-  const realIp = request.headers.get('x-real-ip')?.trim();
-  if (realIp && /^[a-zA-Z0-9.:-]+$/.test(realIp)) {
-    return realIp.slice(0, 64);
+    const realIp = request.headers.get('x-real-ip')?.trim();
+    if (realIp && /^[a-zA-Z0-9.:-]+$/.test(realIp)) {
+      return realIp.slice(0, 64);
+    }
   }
   return 'local';
 }

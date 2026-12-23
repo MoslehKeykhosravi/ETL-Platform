@@ -1,7 +1,27 @@
+import crypto from 'node:crypto';
 import { and, eq, sql } from 'drizzle-orm';
 import { executionJobs, getDb, pipelineExecutions } from '@/server/database';
 
 export type WorkerDispatchMode = 'pull' | 'push';
+
+const TERMINAL_EXECUTION_STATUSES = new Set([
+  'succeeded',
+  'partially_succeeded',
+  'failed',
+  'cancelled',
+  'timed_out',
+]);
+
+function timingSafeTokenMatch(expected: string, provided: string): boolean {
+  const bufA = Buffer.from(expected, 'utf8');
+  const bufB = Buffer.from(provided, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+export function generateLeaseToken(): string {
+  return crypto.randomBytes(24).toString('hex');
+}
 
 /**
  * Single-path dispatch coordination mode.
@@ -21,16 +41,25 @@ export async function markJobClaimedByPush(
 ) {
   const db = getDb();
   const safeLease = Math.min(Math.max(leaseSeconds, 30), 3600);
+  const leaseToken = generateLeaseToken();
   const [updated] = await db
     .update(executionJobs)
     .set({
       status: 'claimed',
       claimedBy: workerId,
       attemptCount: sql`${executionJobs.attemptCount} + 1`,
+      leaseGeneration: sql`${executionJobs.leaseGeneration} + 1`,
+      leaseToken,
       leaseExpiresAt: sql`now() + (${safeLease}::int * interval '1 second')`,
       updatedAt: new Date(),
     })
-    .where(and(eq(executionJobs.executionCode, executionCode), eq(executionJobs.status, 'queued')))
+    .where(
+      and(
+        eq(executionJobs.executionCode, executionCode),
+        eq(executionJobs.status, 'queued'),
+        sql`${executionJobs.attemptCount} < ${executionJobs.maxAttempts}`,
+      ),
+    )
     .returning();
   return updated ?? null;
 }
@@ -44,34 +73,115 @@ export function computeRetryBackoffSeconds(attemptCount: number): number {
 }
 
 /**
+ * Pure lease-ownership and fencing verifier used across heartbeat, credentials, events, and completion.
+ */
+export function validateLeaseOwnership(params: {
+  jobStatus: string;
+  claimedBy: string | null;
+  storedLeaseToken: string | null;
+  storedLeaseGeneration: number;
+  leaseExpiresAt: Date | null;
+  workerId: string;
+  leaseToken?: string | null;
+  leaseGeneration?: number | null;
+  nowMs?: number;
+  requireUnexpired?: boolean;
+}): { ok: true } | { ok: false; reason: string } {
+  if (params.jobStatus !== 'claimed') {
+    return { ok: false, reason: `job_status_${params.jobStatus}` };
+  }
+  if (!params.claimedBy || params.claimedBy !== params.workerId) {
+    return { ok: false, reason: 'lease_owned_by_another_worker' };
+  }
+  if (
+    params.leaseGeneration !== undefined &&
+    params.leaseGeneration !== null &&
+    params.leaseGeneration !== params.storedLeaseGeneration
+  ) {
+    return { ok: false, reason: 'stale_lease_generation' };
+  }
+  if (params.storedLeaseToken) {
+    if (!params.leaseToken || !timingSafeTokenMatch(params.storedLeaseToken, params.leaseToken)) {
+      return { ok: false, reason: 'invalid_lease_token' };
+    }
+  }
+  if (params.requireUnexpired !== false && params.leaseExpiresAt) {
+    const nowMs = params.nowMs ?? Date.now();
+    if (params.leaseExpiresAt.getTime() <= nowMs) {
+      return { ok: false, reason: 'lease_expired' };
+    }
+  }
+  return { ok: true };
+}
+
+/**
+ * Pure monotonic state-transition guard preventing stale workers from overwriting terminal
+ * or cancelled execution states.
+ */
+export function isValidExecutionTransition(currentStatus: string, nextStatus: string): boolean {
+  if (currentStatus === nextStatus) return true;
+  if (TERMINAL_EXECUTION_STATUSES.has(currentStatus)) {
+    return false;
+  }
+  if (currentStatus === 'cancelling') {
+    return nextStatus === 'cancelled' || nextStatus === 'failed';
+  }
+  return true;
+}
+
+/**
  * Pure completion transition helper for durable queue jobs (unit-testable without Postgres).
  */
 export function resolveJobCompletionTransition(params: {
   currentStatus: string;
   claimedBy: string | null;
+  storedLeaseToken?: string | null;
+  storedLeaseGeneration?: number;
   attemptCount: number;
   maxAttempts: number;
   workerId?: string;
+  leaseToken?: string | null;
+  leaseGeneration?: number | null;
   succeeded: boolean;
   cancelled?: boolean;
 }):
   | { action: 'already_completed' }
   | { action: 'lease_conflict'; reason: string }
   | { action: 'complete'; nextStatus: 'succeeded' | 'cancelled' | 'dead_letter' | 'queued'; backoffSeconds: number } {
-  if (params.currentStatus === 'succeeded' || params.currentStatus === 'dead_letter' || params.currentStatus === 'cancelled') {
+  if (
+    params.currentStatus === 'succeeded' ||
+    params.currentStatus === 'dead_letter' ||
+    params.currentStatus === 'cancelled'
+  ) {
     return { action: 'already_completed' };
   }
-  if (
-    params.workerId &&
-    params.currentStatus === 'claimed' &&
-    params.claimedBy &&
-    params.claimedBy !== params.workerId
-  ) {
-    return {
-      action: 'lease_conflict',
-      reason: `Job lease is currently owned by '${params.claimedBy}', not '${params.workerId}'.`,
-    };
+
+  if (params.currentStatus === 'claimed') {
+    if (!params.workerId) {
+      return {
+        action: 'lease_conflict',
+        reason: 'Missing workerId for claimed job completion.',
+      };
+    }
+    const leaseCheck = validateLeaseOwnership({
+      jobStatus: params.currentStatus,
+      claimedBy: params.claimedBy,
+      storedLeaseToken: params.storedLeaseToken ?? null,
+      storedLeaseGeneration: params.storedLeaseGeneration ?? 0,
+      leaseExpiresAt: null,
+      workerId: params.workerId,
+      leaseToken: params.leaseToken,
+      leaseGeneration: params.leaseGeneration,
+      requireUnexpired: false,
+    });
+    if (!leaseCheck.ok) {
+      return {
+        action: 'lease_conflict',
+        reason: `Job lease conflict (${leaseCheck.reason}).`,
+      };
+    }
   }
+
   if (params.cancelled) {
     return { action: 'complete', nextStatus: 'cancelled', backoffSeconds: 0 };
   }
@@ -113,129 +223,206 @@ export async function enqueueDurableJob(params: {
 }
 
 /**
- * Atomically claims the highest-priority queued (or lease-expired) job using
- * PostgreSQL `FOR UPDATE SKIP LOCKED` so concurrent Python workers never double-execute.
+ * Atomically:
+ * 1. Dead-letters expired `claimed` jobs that have exhausted `max_attempts` (prevents infinite reclaim).
+ * 2. Marks queued/expired jobs cancelled if their parent execution was cancelled.
+ * 3. Claims the highest-priority eligible job with remaining attempts using `FOR UPDATE SKIP LOCKED`,
+ *    incrementing `attempt_count` and `lease_generation`, and assigning a fresh fencing `lease_token`.
  */
 export async function claimNextDurableJob(workerId: string, leaseSeconds = 300) {
   const db = getDb();
   const safeLease = Math.min(Math.max(leaseSeconds, 30), 3600);
-  const result = await db.execute(sql`
-    WITH candidate AS (
-      SELECT id
-      FROM execution_jobs
-      WHERE (
-        status = 'queued' AND available_at <= now()
-      ) OR (
-        status = 'claimed' AND lease_expires_at IS NOT NULL AND lease_expires_at <= now()
+  const leaseToken = generateLeaseToken();
+
+  return db.transaction(async (tx) => {
+    // 1. Dead-letter exhausted jobs whose lease has expired.
+    const deadLettered = await tx.execute(sql`
+      UPDATE execution_jobs
+      SET
+        status = 'dead_letter',
+        lease_token = NULL,
+        lease_expires_at = NULL,
+        last_error = COALESCE(last_error, 'Lease expired after exhausting retry budget.'),
+        updated_at = now()
+      WHERE status = 'claimed'
+        AND lease_expires_at IS NOT NULL
+        AND lease_expires_at <= now()
+        AND attempt_count >= max_attempts
+      RETURNING execution_id
+    `);
+
+    if (deadLettered.rows.length > 0) {
+      for (const row of deadLettered.rows as Array<{ execution_id: number }>) {
+        await tx
+          .update(pipelineExecutions)
+          .set({
+            status: 'failed',
+            currentStage: 'dead_lettered',
+            errorMessage: 'Execution job lease expired after exhausting maximum retry attempts.',
+            finishedAt: new Date(),
+          })
+          .where(
+            and(
+              eq(pipelineExecutions.id, row.execution_id),
+              sql`${pipelineExecutions.status} NOT IN ('succeeded', 'partially_succeeded', 'cancelled', 'failed')`,
+            ),
+          );
+      }
+    }
+
+    // 2. Sync cancelled executions so polling workers never claim cancelled jobs.
+    await tx.execute(sql`
+      UPDATE execution_jobs AS j
+      SET
+        status = 'cancelled',
+        lease_token = NULL,
+        lease_expires_at = NULL,
+        updated_at = now()
+      FROM pipeline_executions AS e
+      WHERE j.execution_id = e.id
+        AND j.status IN ('queued', 'claimed')
+        AND (j.status = 'queued' OR (j.lease_expires_at IS NOT NULL AND j.lease_expires_at <= now()))
+        AND e.status IN ('cancelled', 'cancelling')
+    `);
+
+    // 3. Atomically claim the next eligible job with remaining retry budget.
+    const result = await tx.execute(sql`
+      WITH candidate AS (
+        SELECT j.id
+        FROM execution_jobs AS j
+        INNER JOIN pipeline_executions AS e ON e.id = j.execution_id
+        WHERE j.attempt_count < j.max_attempts
+          AND e.status NOT IN ('cancelled', 'cancelling', 'succeeded', 'partially_succeeded', 'failed')
+          AND (
+            (j.status = 'queued' AND j.available_at <= now())
+            OR (j.status = 'claimed' AND j.lease_expires_at IS NOT NULL AND j.lease_expires_at <= now())
+          )
+        ORDER BY j.priority ASC, j.available_at ASC, j.id ASC
+        LIMIT 1
+        FOR UPDATE OF j SKIP LOCKED
       )
-      ORDER BY priority ASC, available_at ASC, id ASC
-      LIMIT 1
-      FOR UPDATE SKIP LOCKED
-    )
-    UPDATE execution_jobs AS j
-    SET
-      status = 'claimed',
-      claimed_by = ${workerId},
-      attempt_count = j.attempt_count + 1,
-      lease_expires_at = now() + (${safeLease}::int * interval '1 second'),
-      updated_at = now()
-    FROM candidate
-    WHERE j.id = candidate.id
-    RETURNING j.*
-  `);
-  return (result.rows[0] as Record<string, unknown> | undefined) ?? null;
+      UPDATE execution_jobs AS j
+      SET
+        status = 'claimed',
+        claimed_by = ${workerId},
+        attempt_count = j.attempt_count + 1,
+        lease_generation = j.lease_generation + 1,
+        lease_token = ${leaseToken},
+        lease_expires_at = now() + (${safeLease}::int * interval '1 second'),
+        updated_at = now()
+      FROM candidate
+      WHERE j.id = candidate.id
+      RETURNING j.*
+    `);
+
+    return (result.rows[0] as Record<string, unknown> | undefined) ?? null;
+  });
 }
 
 /**
- * Extends the lease on an actively claimed job if and only if `workerId` still owns it,
- * and reports whether the control plane has requested cancellation of the execution.
+ * Extends the lease on an actively claimed job if and only if `workerId`, `leaseToken`,
+ * and `leaseGeneration` match the active unexpired lease.
  */
 export async function renewDurableJobLease(params: {
   jobId: number;
   workerId: string;
+  leaseToken?: string | null;
+  leaseGeneration?: number | null;
   leaseSeconds?: number;
 }): Promise<{
   found: boolean;
   renewed: boolean;
   cancelled: boolean;
   status: string | null;
+  leaseGeneration: number | null;
   leaseExpiresAt: string | null;
   reason?: string;
 }> {
   const db = getDb();
   const safeLease = Math.min(Math.max(params.leaseSeconds ?? 300, 30), 3600);
-  const [existing] = await db
-    .select()
-    .from(executionJobs)
-    .where(eq(executionJobs.id, params.jobId))
-    .limit(1);
-  if (!existing) {
-    return {
-      found: false,
-      renewed: false,
-      cancelled: false,
-      status: null,
-      leaseExpiresAt: null,
-      reason: 'job_not_found',
-    };
-  }
 
-  const [execRow] = await db
-    .select({ status: pipelineExecutions.status })
-    .from(pipelineExecutions)
-    .where(eq(pipelineExecutions.id, existing.executionId))
-    .limit(1);
-  const cancelled = execRow?.status === 'cancelled' || execRow?.status === 'cancelling';
+  return db.transaction(async (tx) => {
+    const [existing] = await tx
+      .select()
+      .from(executionJobs)
+      .where(eq(executionJobs.id, params.jobId))
+      .limit(1);
 
-  if (existing.status !== 'claimed') {
+    if (!existing) {
+      return {
+        found: false,
+        renewed: false,
+        cancelled: false,
+        status: null,
+        leaseGeneration: null,
+        leaseExpiresAt: null,
+        reason: 'job_not_found',
+      };
+    }
+
+    const [execRow] = await tx
+      .select({ status: pipelineExecutions.status })
+      .from(pipelineExecutions)
+      .where(eq(pipelineExecutions.id, existing.executionId))
+      .limit(1);
+    const cancelled = execRow?.status === 'cancelled' || execRow?.status === 'cancelling';
+
+    const ownership = validateLeaseOwnership({
+      jobStatus: existing.status,
+      claimedBy: existing.claimedBy,
+      storedLeaseToken: existing.leaseToken,
+      storedLeaseGeneration: existing.leaseGeneration,
+      leaseExpiresAt: existing.leaseExpiresAt,
+      workerId: params.workerId,
+      leaseToken: params.leaseToken,
+      leaseGeneration: params.leaseGeneration,
+      requireUnexpired: true,
+    });
+
+    if (!ownership.ok) {
+      return {
+        found: true,
+        renewed: false,
+        cancelled,
+        status: existing.status,
+        leaseGeneration: existing.leaseGeneration,
+        leaseExpiresAt: existing.leaseExpiresAt ? existing.leaseExpiresAt.toISOString() : null,
+        reason: ownership.reason,
+      };
+    }
+
+    const [updated] = await tx
+      .update(executionJobs)
+      .set({
+        leaseExpiresAt: sql`now() + (${safeLease}::int * interval '1 second')`,
+        updatedAt: new Date(),
+      })
+      .where(
+        and(
+          eq(executionJobs.id, params.jobId),
+          eq(executionJobs.status, 'claimed'),
+          eq(executionJobs.claimedBy, params.workerId),
+          eq(executionJobs.leaseGeneration, existing.leaseGeneration),
+        ),
+      )
+      .returning();
+
     return {
       found: true,
-      renewed: false,
+      renewed: Boolean(updated),
       cancelled,
-      status: existing.status,
-      leaseExpiresAt: null,
-      reason: `job_status_${existing.status}`,
+      status: updated?.status ?? existing.status,
+      leaseGeneration: updated?.leaseGeneration ?? existing.leaseGeneration,
+      leaseExpiresAt: updated?.leaseExpiresAt ? updated.leaseExpiresAt.toISOString() : null,
     };
-  }
-
-  if (existing.claimedBy !== params.workerId) {
-    return {
-      found: true,
-      renewed: false,
-      cancelled,
-      status: existing.status,
-      leaseExpiresAt: existing.leaseExpiresAt ? existing.leaseExpiresAt.toISOString() : null,
-      reason: 'lease_owned_by_another_worker',
-    };
-  }
-
-  const [updated] = await db
-    .update(executionJobs)
-    .set({
-      leaseExpiresAt: sql`now() + (${safeLease}::int * interval '1 second')`,
-      updatedAt: new Date(),
-    })
-    .where(
-      and(
-        eq(executionJobs.id, params.jobId),
-        eq(executionJobs.status, 'claimed'),
-        eq(executionJobs.claimedBy, params.workerId),
-      ),
-    )
-    .returning();
-
-  return {
-    found: true,
-    renewed: Boolean(updated),
-    cancelled,
-    status: updated?.status ?? existing.status,
-    leaseExpiresAt: updated?.leaseExpiresAt ? updated.leaseExpiresAt.toISOString() : null,
-  };
+  });
 }
 
 export async function completeDurableJob(params: {
   jobId: number;
   workerId?: string;
+  leaseToken?: string | null;
+  leaseGeneration?: number | null;
   succeeded: boolean;
   cancelled?: boolean;
   errorMessage?: string;
@@ -247,99 +434,109 @@ export async function completeDurableJob(params: {
   job: Record<string, unknown> | null;
 }> {
   const db = getDb();
-  const [existing] = await db
-    .select()
-    .from(executionJobs)
-    .where(eq(executionJobs.id, params.jobId))
-    .limit(1);
-  if (!existing) {
-    return { found: false, alreadyCompleted: false, conflict: false, job: null };
-  }
 
-  const transition = resolveJobCompletionTransition({
-    currentStatus: existing.status,
-    claimedBy: existing.claimedBy,
-    attemptCount: existing.attemptCount,
-    maxAttempts: existing.maxAttempts,
-    workerId: params.workerId,
-    succeeded: params.succeeded,
-    cancelled: params.cancelled,
-  });
+  return db.transaction(async (tx) => {
+    const locked = await tx.execute(sql`
+      SELECT *
+      FROM execution_jobs
+      WHERE id = ${params.jobId}
+      FOR UPDATE
+    `);
+    const existingRaw = locked.rows[0] as Record<string, unknown> | undefined;
+    if (!existingRaw) {
+      return { found: false, alreadyCompleted: false, conflict: false, job: null };
+    }
 
-  if (transition.action === 'already_completed') {
-    return {
-      found: true,
-      alreadyCompleted: true,
-      conflict: false,
-      job: existing as unknown as Record<string, unknown>,
-    };
-  }
+    const currentStatus = String(existingRaw['status']);
+    const claimedBy = typeof existingRaw['claimed_by'] === 'string' ? existingRaw['claimed_by'] : null;
+    const storedLeaseToken =
+      typeof existingRaw['lease_token'] === 'string' ? existingRaw['lease_token'] : null;
+    const storedLeaseGeneration = Number(existingRaw['lease_generation'] ?? 0);
+    const attemptCount = Number(existingRaw['attempt_count'] ?? 0);
+    const maxAttempts = Number(existingRaw['max_attempts'] ?? 3);
+    const availableAt =
+      existingRaw['available_at'] instanceof Date
+        ? existingRaw['available_at']
+        : new Date(String(existingRaw['available_at']));
 
-  if (transition.action === 'lease_conflict') {
+    const transition = resolveJobCompletionTransition({
+      currentStatus,
+      claimedBy,
+      storedLeaseToken,
+      storedLeaseGeneration,
+      attemptCount,
+      maxAttempts,
+      workerId: params.workerId,
+      leaseToken: params.leaseToken,
+      leaseGeneration: params.leaseGeneration,
+      succeeded: params.succeeded,
+      cancelled: params.cancelled,
+    });
+
+    if (transition.action === 'already_completed') {
+      return {
+        found: true,
+        alreadyCompleted: true,
+        conflict: false,
+        job: existingRaw,
+      };
+    }
+
+    if (transition.action === 'lease_conflict') {
+      return {
+        found: true,
+        alreadyCompleted: false,
+        conflict: true,
+        conflictReason: transition.reason,
+        job: existingRaw,
+      };
+    }
+
+    const nextAvailableAt =
+      transition.backoffSeconds > 0
+        ? new Date(Date.now() + transition.backoffSeconds * 1000)
+        : availableAt;
+
+    const isTerminalSuccess =
+      transition.nextStatus === 'succeeded' || transition.nextStatus === 'cancelled';
+
+    const [updated] = await tx
+      .update(executionJobs)
+      .set({
+        status: transition.nextStatus,
+        leaseExpiresAt: null,
+        leaseToken: null,
+        claimedBy: isTerminalSuccess ? claimedBy : null,
+        availableAt: nextAvailableAt,
+        lastError: isTerminalSuccess
+          ? null
+          : (params.errorMessage ?? 'Worker reported job failure.').slice(0, 1000),
+        updatedAt: new Date(),
+      })
+      .where(
+        and(
+          eq(executionJobs.id, params.jobId),
+          eq(executionJobs.status, currentStatus),
+          eq(executionJobs.leaseGeneration, storedLeaseGeneration),
+        ),
+      )
+      .returning();
+
+    if (!updated) {
+      return {
+        found: true,
+        alreadyCompleted: false,
+        conflict: true,
+        conflictReason: 'Job state changed concurrently by another worker.',
+        job: existingRaw,
+      };
+    }
+
     return {
       found: true,
       alreadyCompleted: false,
-      conflict: true,
-      conflictReason: transition.reason,
-      job: existing as unknown as Record<string, unknown>,
+      conflict: false,
+      job: updated as unknown as Record<string, unknown>,
     };
-  }
-
-  const nextAvailableAt =
-    transition.backoffSeconds > 0
-      ? new Date(Date.now() + transition.backoffSeconds * 1000)
-      : existing.availableAt;
-
-  const isTerminal =
-    transition.nextStatus === 'succeeded' || transition.nextStatus === 'cancelled';
-
-  const whereClause = params.workerId
-    ? and(
-        eq(executionJobs.id, params.jobId),
-        eq(executionJobs.status, existing.status),
-        sql`(${executionJobs.claimedBy} IS NULL OR ${executionJobs.claimedBy} = ${params.workerId})`,
-      )
-    : and(eq(executionJobs.id, params.jobId), eq(executionJobs.status, existing.status));
-
-  const [updated] = await db
-    .update(executionJobs)
-    .set({
-      status: transition.nextStatus,
-      leaseExpiresAt: null,
-      claimedBy: isTerminal ? existing.claimedBy : null,
-      availableAt: nextAvailableAt,
-      lastError: isTerminal
-        ? null
-        : (params.errorMessage ?? 'Worker reported job failure.').slice(0, 1000),
-      updatedAt: new Date(),
-    })
-    .where(whereClause)
-    .returning();
-
-  if (!updated) {
-    // Another worker transitioned the row concurrently — re-read for idempotent response.
-    const [latest] = await db
-      .select()
-      .from(executionJobs)
-      .where(eq(executionJobs.id, params.jobId))
-      .limit(1);
-    const alreadyDone =
-      latest?.status === 'succeeded' ||
-      latest?.status === 'dead_letter' ||
-      latest?.status === 'cancelled';
-    return {
-      found: Boolean(latest),
-      alreadyCompleted: alreadyDone,
-      conflict: !alreadyDone,
-      conflictReason: alreadyDone ? undefined : 'Job state changed concurrently by another worker.',
-      job: (latest as unknown as Record<string, unknown>) ?? null,
-    };
-  }
-
-  return {
-    found: true,
-    alreadyCompleted: false,
-    conflict: false,
-    job: updated as unknown as Record<string, unknown>,
-  };
+  });
 }

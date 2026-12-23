@@ -43,13 +43,21 @@ def _classify_connector_exception(exc: Exception) -> Exception:
 
 @dataclass(frozen=True)
 class SqlServerAdbcConfig:
-    """Configuration referencing credentials strictly by environment variable name."""
+    """Configuration resolving credentials from in-memory decrypted envelope or env var name."""
 
     uri_env: str = "SOURCE_SQLSERVER_ADBC_URI"
     query_timeout_seconds: int = 300
     application_name: str = "meridian-etl-engine"
+    # In-memory only URI built from decrypted control-plane credential envelope; never logged or persisted.
+    direct_uri: str | None = None
 
     def resolve_uri(self, env_getter: Callable[[str], str | None] = os.getenv) -> str:
+        if self.direct_uri is not None:
+            if not self.direct_uri.strip():
+                raise PermanentConfigurationError(
+                    "SQL Server ADBC direct credential URI is empty."
+                )
+            return self.direct_uri.strip()
         raw = env_getter(self.uri_env)
         if not raw or not raw.strip():
             raise PermanentConfigurationError(

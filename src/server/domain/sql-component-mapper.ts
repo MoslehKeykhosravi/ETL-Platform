@@ -5,7 +5,7 @@
  * Never collapses an entire SQL view into a single SQL node; decomposes into individual visual components.
  */
 
-import { getComponentById, getSourceComponentByConnectionType } from './component-registry.ts';
+import { getComponentById, getSourceComponentByConnectionType } from './component-registry';
 import {
   autoLayoutGraph,
   validatePipelineGraph,
@@ -13,8 +13,8 @@ import {
   type PipelineEdgeDef,
   type PipelineGraphDef,
   type PipelineNodeDef,
-} from './dag-engine.ts';
-import type { SqlAnalysisResult, SqlSourceObjectRef } from './sql-reverse-engineer.ts';
+} from './dag-engine';
+import type { SqlAnalysisResult, SqlSourceObjectRef } from './sql-reverse-engineer';
 
 export interface FourLevelValidationReport {
   level1Structural: {

@@ -1,7 +1,8 @@
 import { lt } from 'drizzle-orm';
 import { z } from 'zod';
 import { applicationLogs, executionLogs, getDb } from '@/server/database';
-import { assertPermission, requireWorkerOrActor } from '@/server/security/auth-service';
+import { assertPermission, requireActor } from '@/server/security/auth-service';
+import { requireAuthenticatedWorker } from '@/server/security/worker-auth';
 import { handleRouteError, jsonOk, parseJsonBody } from '@/server/security/http';
 
 const purgeSchema = z.object({
@@ -10,10 +11,19 @@ const purgeSchema = z.object({
 
 export async function POST(request: Request) {
   try {
-    const auth = await requireWorkerOrActor(request);
-    if (auth.mode === 'user' && auth.actor) {
-      assertPermission(auth.actor, 'settings:write');
+    // Allow either a platform_admin user OR a worker identity explicitly granted `logs:purge`.
+    let authorized = false;
+    try {
+      await requireAuthenticatedWorker(request, 'logs:purge');
+      authorized = true;
+    } catch {
+      authorized = false;
     }
+    if (!authorized) {
+      const actor = await requireActor(request);
+      assertPermission(actor, 'settings:write');
+    }
+
     const input = purgeSchema.parse(await parseJsonBody(request));
     const cutoff = new Date(Date.now() - input.retentionDays * 24 * 60 * 60 * 1000);
     const db = getDb();

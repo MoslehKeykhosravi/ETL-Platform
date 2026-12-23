@@ -1,26 +1,29 @@
 import { z } from 'zod';
 import { completeDurableJob } from '@/server/modules/executions/queue';
-import { matchesWorkerBearerToken } from '@/server/security/auth-service';
+import { requireAuthenticatedWorker } from '@/server/security/worker-auth';
 import { handleRouteError, jsonError, jsonOk, parseJsonBody, parsePositiveIntId } from '@/server/security/http';
 
 const completeSchema = z.object({
   workerId: z.string().min(1).max(128).optional(),
+  leaseToken: z.string().min(1).max(256).optional(),
+  leaseGeneration: z.number().int().min(0).optional(),
   succeeded: z.boolean(),
   cancelled: z.boolean().optional(),
   errorMessage: z.string().max(1000).optional(),
 });
 
 export async function POST(request: Request, context: { params: Promise<{ id: string }> }) {
-  if (!matchesWorkerBearerToken(request.headers.get('authorization'))) {
-    return jsonError(401, 'Unauthorized: Invalid or missing worker bearer token.');
-  }
   try {
     const { id } = await context.params;
     const jobId = parsePositiveIntId(id, 'jobId');
     const input = completeSchema.parse(await parseJsonBody(request));
+    const worker = await requireAuthenticatedWorker(request, 'jobs:complete', input.workerId);
+
     const outcome = await completeDurableJob({
       jobId,
-      workerId: input.workerId,
+      workerId: worker.workerId,
+      leaseToken: input.leaseToken,
+      leaseGeneration: input.leaseGeneration,
       succeeded: input.succeeded,
       cancelled: input.cancelled,
       errorMessage: input.errorMessage,

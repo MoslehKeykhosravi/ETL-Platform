@@ -14,6 +14,9 @@ export async function upsertUserFromVerifiedToken(params: {
   const [existing] = await db.select().from(users).where(eq(users.uid, params.uid)).limit(1);
 
   if (existing) {
+    if ((existing.status ?? '').toLowerCase() !== 'active') {
+      return existing;
+    }
     const [updated] = await db
       .update(users)
       .set({
@@ -137,4 +140,23 @@ export async function updateUserRoleById(userId: number, role: UserRole) {
     throw new NotFoundError(`User #${userId} not found.`);
   }
   return updated;
+}
+
+export async function getUserByIdWithTenants(userId: number) {
+  const db = getDb();
+  const [user] = await db
+    .select({
+      id: users.id,
+      email: users.email,
+      role: users.role,
+      status: users.status,
+    })
+    .from(users)
+    .where(eq(users.id, userId))
+    .limit(1);
+  if (!user) {
+    return null;
+  }
+  const tenantIds = await listTenantIdsForUser(user.id);
+  return { ...user, tenantIds };
 }

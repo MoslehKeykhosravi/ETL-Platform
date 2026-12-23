@@ -43,18 +43,67 @@ settings = EngineSettings.from_env()
 
 
 def _build_source_connector(spec: ExecutionSpec) -> SqlServerAdbcConnector:
-    uri_env = spec.source_connection_uri_env or "SOURCE_SQLSERVER_ADBC_URI"
+    from urllib.parse import quote_plus
+    from .exceptions import PermanentConfigurationError
+
+    if spec.source_credentials is not None:
+        creds = spec.source_credentials
+        host = str(creds.get("host") or "").strip()
+        if not host:
+            raise PermanentConfigurationError(
+                f"Source tenant credentials for execution '{spec.execution_code}' are missing 'host'."
+            )
+        port = int(creds.get("port") or 1433)
+        database = str(creds.get("databaseName") or creds.get("database") or "").strip()
+        username = str(creds.get("username") or "").strip()
+        password = str(creds.get("password") or "")
+        ssl_enabled = bool(creds.get("sslEnabled", True))
+        timeout = int(creds.get("timeoutSeconds") or settings.query_timeout_seconds)
+        encrypt_param = "yes" if ssl_enabled else "no"
+        direct_uri = (
+            f"sqlserver://{quote_plus(username)}:{quote_plus(password)}@{host}:{port}"
+            f"/{quote_plus(database)}?encrypt={encrypt_param}&login_timeout={timeout}"
+        )
+        return SqlServerAdbcConnector(
+            SqlServerAdbcConfig(
+                uri_env="",
+                direct_uri=direct_uri,
+                query_timeout_seconds=timeout,
+            )
+        )
+
+    if not spec.source_connection_uri_env:
+        raise PermanentConfigurationError(
+            f"Missing tenant source credentials for execution '{spec.execution_code}'. "
+            "Refusing to fall back to global environment credentials."
+        )
+
     return SqlServerAdbcConnector(
         SqlServerAdbcConfig(
-            uri_env=uri_env,
+            uri_env=spec.source_connection_uri_env,
             query_timeout_seconds=settings.query_timeout_seconds,
         )
     )
 
 
 def _build_destination_loader(spec: ExecutionSpec) -> ClickHouseLoader:
-    env_prefix = spec.destination_connection_env_prefix or "CLICKHOUSE"
-    return ClickHouseLoader(ClickHouseConfig(env_prefix=env_prefix))
+    from .exceptions import PermanentConfigurationError
+
+    if spec.destination_credentials is not None:
+        return ClickHouseLoader(
+            ClickHouseConfig(
+                env_prefix="",
+                override_params=spec.destination_credentials,
+            )
+        )
+
+    if not spec.destination_connection_env_prefix:
+        raise PermanentConfigurationError(
+            f"Missing tenant destination credentials for execution '{spec.execution_code}'. "
+            "Refusing to fall back to global environment credentials."
+        )
+
+    return ClickHouseLoader(ClickHouseConfig(env_prefix=spec.destination_connection_env_prefix))
 
 
 engine = ExecutionEngine(
@@ -108,7 +157,11 @@ async def _lifespan(_app: FastAPI):
         and settings.control_plane_url
         and settings.worker_api_token
     ):
-        client = ControlPlaneQueueClient(settings.control_plane_url, settings.worker_api_token)
+        client = ControlPlaneQueueClient(
+            settings.control_plane_url,
+            settings.worker_api_token,
+            worker_id=settings.worker_id,
+        )
         _queue_consumer = DurableQueueConsumer(
             client,
             engine,

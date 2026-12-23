@@ -56,7 +56,11 @@ async function main() {
   const pool = new Pool({ host, port, database, user, password, connectionTimeoutMillis: 15000 });
   const client = await pool.connect();
 
+  // Fixed 64-bit advisory lock key scoped to Meridian migrations to prevent concurrent startup races.
+  const MIGRATION_ADVISORY_LOCK_KEY = '7483920192837465';
   try {
+    await client.query('SELECT pg_advisory_lock($1::bigint)', [MIGRATION_ADVISORY_LOCK_KEY]);
+
     await client.query(`
       CREATE TABLE IF NOT EXISTS public._meridian_migrations (
         id serial PRIMARY KEY,
@@ -125,6 +129,9 @@ async function main() {
 
     console.log(`Done. Applied ${appliedCount} new migration(s); total tracked: ${sqlFiles.length}.`);
   } finally {
+    await client
+      .query('SELECT pg_advisory_unlock($1::bigint)', [MIGRATION_ADVISORY_LOCK_KEY])
+      .catch(() => {});
     client.release();
     await pool.end();
   }

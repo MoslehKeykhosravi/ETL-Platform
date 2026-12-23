@@ -19,7 +19,15 @@ export async function createConnectionForActor(actor: ActorContext, payload: unk
   const input = createConnectionSchema.parse(payload);
   assertTenantScope(actor, input.tenantId);
 
-  const created = await createConnectionRecord(input);
+  const derivedCode = (
+    input.code?.trim() ||
+    `${input.type}_${input.name}`.replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_+|_+$/g, '') ||
+    `CONN_${Date.now()}`
+  )
+    .toUpperCase()
+    .slice(0, 48);
+
+  const created = await createConnectionRecord({ ...input, code: derivedCode });
   await writeAuditLog({
     tenantId: created.tenantId,
     actorEmail: actor.email,

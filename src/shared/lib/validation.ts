@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { PLATFORM_TENANT_DEFAULTS, PLATFORM_TIMEZONE } from '../config/platform-defaults.ts';
+import { PLATFORM_TENANT_DEFAULTS, PLATFORM_TIMEZONE } from '../config/platform-defaults';
 
 const BLOCKED_METADATA_HOSTS = new Set([
   '169.254.169.254',

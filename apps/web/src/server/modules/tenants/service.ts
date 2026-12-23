@@ -22,7 +22,28 @@ export async function listTenantsForActor(actor: ActorContext) {
 export async function createTenantForActor(actor: ActorContext, payload: unknown) {
   assertPermission(actor, 'tenant:write');
   const input = createTenantSchema.parse(payload);
-  const created = await createTenantRecord(input, actor.userId);
+  const derivedCode = (
+    input.code?.trim() ||
+    input.name.replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_+|_+$/g, '') ||
+    `TEN_${Date.now()}`
+  )
+    .toUpperCase()
+    .slice(0, 32);
+
+  const created = await createTenantRecord(
+    {
+      code: derivedCode,
+      name: input.name,
+      industry: input.industry?.trim() || 'Enterprise',
+      timezone: 'Asia/Tehran',
+      language: 'en',
+      storageQuotaGb: 0,
+      maxConcurrentPipelines: 0,
+      retentionDays: 0,
+      environment: input.environment ?? 'production',
+    },
+    actor.userId,
+  );
 
   await writeAuditLog({
     tenantId: created.id,

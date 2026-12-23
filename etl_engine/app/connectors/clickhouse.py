@@ -41,13 +41,38 @@ def _classify_ch_error(exc: Exception) -> Exception:
 
 @dataclass(frozen=True)
 class ClickHouseConfig:
-    """ClickHouse connection config resolving credentials from environment variables."""
+    """ClickHouse connection config resolving credentials from in-memory envelope or env prefix."""
 
     env_prefix: str = "CLICKHOUSE"
     connect_timeout_seconds: int = 15
     send_receive_timeout_seconds: int = 300
+    # In-memory only credentials decrypted from control-plane envelope; never logged or persisted.
+    override_params: dict[str, Any] | None = None
 
     def resolve_params(self, env_getter: Callable[[str], str | None] = os.getenv) -> dict[str, Any]:
+        if self.override_params is not None:
+            host = str(self.override_params.get("host") or "").strip()
+            if not host:
+                raise PermanentConfigurationError(
+                    "ClickHouse tenant credential envelope is missing 'host'."
+                )
+            try:
+                port = int(self.override_params.get("port") or 8123)
+            except (TypeError, ValueError) as exc:
+                raise PermanentConfigurationError(
+                    f"Invalid ClickHouse port in tenant credentials: '{self.override_params.get('port')}'."
+                ) from exc
+            return {
+                "host": host,
+                "port": port,
+                "username": str(self.override_params.get("username") or "default").strip(),
+                "password": str(self.override_params.get("password") or ""),
+                "database": str(self.override_params.get("databaseName") or self.override_params.get("database") or "default").strip(),
+                "secure": bool(self.override_params.get("sslEnabled", self.override_params.get("secure", False))),
+                "connect_timeout": self.connect_timeout_seconds,
+                "send_receive_timeout": self.send_receive_timeout_seconds,
+            }
+
         prefix = self.env_prefix.strip().rstrip("_")
         host = env_getter(f"{prefix}_HOST")
         if not host or not host.strip():

@@ -93,12 +93,25 @@ export async function queueExecutionRecord(params: {
     throw new NotFoundError(`Pipeline #${params.pipelineId} not found.`);
   }
 
-  const [latestVersion] = await db
+  // Prefer the latest immutable published version so executions never accidentally pick up an unpublished draft.
+  const [publishedVersion] = await db
     .select()
     .from(pipelineVersions)
-    .where(eq(pipelineVersions.pipelineId, pipeline.id))
+    .where(and(eq(pipelineVersions.pipelineId, pipeline.id), eq(pipelineVersions.lifecycleState, 'published')))
     .orderBy(desc(pipelineVersions.versionNumber))
     .limit(1);
+
+  const [fallbackVersion] = publishedVersion
+    ? [undefined]
+    : await db
+        .select()
+        .from(pipelineVersions)
+        .where(eq(pipelineVersions.pipelineId, pipeline.id))
+        .orderBy(desc(pipelineVersions.versionNumber))
+        .limit(1);
+
+  const selectedVersion = publishedVersion ?? fallbackVersion ?? null;
+  const latestVersion = selectedVersion;
 
   const [graphRow] = await db
     .select()
@@ -345,20 +358,70 @@ export async function retryExecutionRecord(params: {
     })
     .returning();
 
+  // Restore immutable snapshot from the original execution's pipelineVersionId to guarantee reproducibility.
+  const [origVersion] = existing.pipelineVersionId
+    ? await db
+        .select()
+        .from(pipelineVersions)
+        .where(eq(pipelineVersions.id, existing.pipelineVersionId))
+        .limit(1)
+    : [];
+
+  const [quotaRow] = await db
+    .select()
+    .from(tenantResourceQuotas)
+    .where(eq(tenantResourceQuotas.tenantId, existing.tenantId))
+    .limit(1);
+
+  const origSnapshot = origVersion?.graphSnapshotJson ?? null;
+  const origDef =
+    origVersion?.definitionJson && typeof origVersion.definitionJson === 'object'
+      ? (origVersion.definitionJson as Record<string, unknown>)
+      : {};
+
+  const retryDagPayload: WorkerDagSnapshotPayload | null =
+    origSnapshot && Array.isArray(origSnapshot['nodesJson']) && Array.isArray(origSnapshot['edgesJson'])
+      ? {
+          nodes: origSnapshot['nodesJson'] as Array<Record<string, unknown>>,
+          edges: origSnapshot['edgesJson'] as Array<Record<string, unknown>>,
+          executionPlan: (origSnapshot['executionPlanJson'] as Record<string, unknown> | undefined) ?? {},
+        }
+      : null;
+
+  const retryLimitsPayload: WorkerLimitsPayload | null = quotaRow
+    ? {
+        maxWorkers: quotaRow.workerCount,
+        memoryLimitMb: quotaRow.memoryLimitMb,
+        maxBatchSize: quotaRow.maxBatchSize,
+        executionTimeoutSeconds: quotaRow.executionTimeoutSeconds,
+        backpressureQueueMax: quotaRow.backpressureQueueMax,
+      }
+    : null;
+
   const retryPayload = {
     schemaVersion: '2.0' as const,
     executionCode,
     tenantId: existing.tenantId,
     pipelineId: existing.pipelineId,
-    pipelineVersionNumber: pipeline.currentVersion,
-    extractionStrategy: pipeline.extractionStrategy,
-    loadStrategy: pipeline.loadStrategy,
-    sourceTable: pipeline.sourceTable,
-    destinationTable: pipeline.destinationTable,
-    watermarkColumn: pipeline.watermarkColumn,
-    primaryKeyColumn: pipeline.primaryKeyColumn,
-    batchSize: pipeline.batchSize,
-    parallelism: pipeline.parallelism,
+    pipelineVersionNumber: origVersion?.versionNumber ?? pipeline.currentVersion,
+    extractionStrategy: String(origDef['extractionStrategy'] ?? pipeline.extractionStrategy),
+    loadStrategy: String(origDef['loadStrategy'] ?? pipeline.loadStrategy),
+    sourceTable: String(origDef['sourceTable'] ?? pipeline.sourceTable),
+    destinationTable: String(origDef['destinationTable'] ?? pipeline.destinationTable),
+    watermarkColumn:
+      origDef['watermarkColumn'] !== undefined
+        ? (origDef['watermarkColumn'] as string | null)
+        : pipeline.watermarkColumn,
+    primaryKeyColumn:
+      origDef['primaryKeyColumn'] !== undefined
+        ? (origDef['primaryKeyColumn'] as string | null)
+        : pipeline.primaryKeyColumn,
+    batchSize:
+      typeof origDef['batchSize'] === 'number' ? origDef['batchSize'] : pipeline.batchSize,
+    parallelism:
+      typeof origDef['parallelism'] === 'number' ? origDef['parallelism'] : pipeline.parallelism,
+    dag: retryDagPayload,
+    limits: retryLimitsPayload,
     callbackUrl: process.env['APP_URL']
       ? `${process.env['APP_URL'].replace(/\/+$/, '')}/api/internal/v1/executions/${encodeURIComponent(executionCode)}/events`
       : null,

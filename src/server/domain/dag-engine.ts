@@ -1,4 +1,4 @@
-import { getComponentById, type ComponentCategory, type NodeConfigStatus } from './component-registry.ts';
+import { getComponentById, type ComponentCategory, type NodeConfigStatus } from './component-registry';
 
 export interface PipelineNodeDef {
   id: string;
