@@ -26,6 +26,8 @@ import { writeAuditLog } from '../repositories/platform-repo.ts';
 import { SecretConfigurationError } from '../infrastructure/crypto.ts';
 import {
   cancelExecutionRecord,
+  deletePipelineSchedule,
+  deleteQueuedExecution,
   correctQuarantinedRecord,
   getConnectionDependencies,
   getDataQualityReports,
@@ -989,6 +991,50 @@ enterpriseRouter.put('/pipelines/:id/schedule', async (req: AuthRequest, res) =>
   }
 });
 
+enterpriseRouter.delete('/schedules/:id', async (req: AuthRequest, res) => {
+  try {
+    const actor = await authorize(req, res, 'schedule:write');
+    if (!actor) return;
+    const id = parseOptionalId(req.params.id);
+    if (!id) {
+      sendError(res, 400, 'Invalid schedule id.');
+      return;
+    }
+    const existing = await getPipelineScheduleById(id);
+    if (!existing) {
+      sendError(res, 404, 'Schedule not found.');
+      return;
+    }
+    if (!canAccessTenant(actor.tenantScope, existing.tenantId)) {
+      denyTenant(res);
+      return;
+    }
+
+    const deleted = await deletePipelineSchedule(id);
+    if (!deleted) {
+      sendError(res, 404, 'Schedule not found.');
+      return;
+    }
+
+    if (existing.airflowDagId) {
+      await setAirflowDagPaused(existing.airflowDagId, true);
+    }
+
+    await writeAuditLog({
+      tenantId: existing.tenantId,
+      actorEmail: actor.user.email,
+      action: 'SCHEDULE_DELETED',
+      resourceType: 'schedule',
+      resourceId: String(id),
+      summary: `Removed schedule for pipeline ${existing.pipelineName ?? existing.pipelineId}.`,
+    });
+
+    res.json({ deletedId: id });
+  } catch (error) {
+    sendError(res, 500, error instanceof Error ? error.message : 'Failed to delete schedule.');
+  }
+});
+
 // ---------- Node-Level Executions & Cancel ----------
 
 enterpriseRouter.get('/executions/:id/nodes', async (req: AuthRequest, res) => {
@@ -1058,6 +1104,58 @@ enterpriseRouter.post('/executions/:id/cancel', async (req: AuthRequest, res) =>
     res.json({ execution: updated });
   } catch (error) {
     sendError(res, 500, error instanceof Error ? error.message : 'Failed to cancel execution.');
+  }
+});
+
+enterpriseRouter.delete('/executions/:id', async (req: AuthRequest, res) => {
+  try {
+    const actor = await authorize(req, res, 'execution:cancel');
+    if (!actor) return;
+    const executionId = parseOptionalId(req.params.id);
+    if (!executionId) {
+      sendError(res, 400, 'Invalid execution id.');
+      return;
+    }
+    const [exec] = await db
+      .select({
+        id: pipelineExecutions.id,
+        tenantId: pipelineExecutions.tenantId,
+        executionCode: pipelineExecutions.executionCode,
+        status: pipelineExecutions.status,
+      })
+      .from(pipelineExecutions)
+      .where(eq(pipelineExecutions.id, executionId))
+      .limit(1);
+    if (!exec) {
+      sendError(res, 404, 'Execution not found.');
+      return;
+    }
+    if (!canAccessTenant(actor.tenantScope, exec.tenantId)) {
+      denyTenant(res);
+      return;
+    }
+
+    const result = await deleteQueuedExecution(executionId);
+    if (!result.ok && result.reason === 'not_found') {
+      sendError(res, 404, 'Execution not found.');
+      return;
+    }
+    if (!result.ok) {
+      sendError(res, 409, `Only queued executions can be removed. Current status is "${result.status}".`);
+      return;
+    }
+
+    await writeAuditLog({
+      tenantId: exec.tenantId,
+      actorEmail: actor.user.email,
+      action: 'EXECUTION_REMOVED',
+      resourceType: 'execution',
+      resourceId: exec.executionCode,
+      summary: `Removed queued execution ${exec.executionCode}.`,
+    });
+    res.json({ deletedId: executionId });
+  } catch (error) {
+    sendError(res, 500, error instanceof Error ? error.message : 'Failed to remove execution.');
   }
 });
 

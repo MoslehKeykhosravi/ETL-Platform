@@ -78,7 +78,10 @@ import {
   createPipeline,
   createPromotionRequest,
   createQualityRule,
+  applyWorkerExecutionEvent,
   createQueuedExecution,
+  getExecutionById,
+  recordManualDispatchResult,
   createTenant,
   createUserRecord,
   deleteAlertChannel,
@@ -153,6 +156,7 @@ import {
   discoverDatabasesFromWorker,
   discoverObjectsFromWorker,
   discoverProcedureParametersFromWorker,
+  fetchWorkerExecutionStatus,
   getWorkerIntegrationStatus,
   previewDataFromWorker,
   submitExecutionToWorker,
@@ -282,6 +286,34 @@ v1Router.get('/health', (_req, res) => {
     infrastructure: buildInfrastructureStatus(),
   });
 });
+
+function resolveControlPlaneCallbackUrl(executionCode: string): string | null {
+  const base = (process.env['APP_URL'] ?? process.env['ETL_CONTROL_PLANE_URL'])?.trim();
+  if (!base) return null;
+  return `${base.replace(/\/+$/, '')}/api/internal/v1/executions/${encodeURIComponent(executionCode)}/events`;
+}
+
+async function syncExecutionFromWorker(executionId: number) {
+  const current = await getExecutionById(executionId);
+  if (!current) return null;
+  if (!['queued', 'pending', 'running', 'retrying'].includes(current.status)) {
+    return current;
+  }
+  const workerState = await fetchWorkerExecutionStatus(current.executionCode);
+  if (!workerState) return current;
+  const applied = await applyWorkerExecutionEvent({
+    executionCode: current.executionCode,
+    workerId: workerState.workerId,
+    status: workerState.status,
+    stage: workerState.stage,
+    rowsExtracted: workerState.rowsExtracted,
+    rowsLoaded: workerState.rowsLoaded,
+    rowsRejected: workerState.rowsRejected,
+    errorMessage: workerState.errorMessage,
+  });
+  if (!applied || applied.rejected) return current;
+  return (await getExecutionById(executionId)) ?? applied.execution;
+}
 
 function matchesWorkerBearerToken(authHeader: string | undefined): boolean {
   const configured = process.env['ETL_WORKER_API_TOKEN']?.trim();
@@ -2297,6 +2329,7 @@ v1Router.post('/pipelines/:id/backfill', async (req: AuthRequest, res) => {
         parallelism: queued.pipeline.parallelism,
         windowStart: chunk.windowStart,
         windowEnd: chunk.windowEnd,
+        callbackUrl: resolveControlPlaneCallbackUrl(queued.execution.executionCode),
       });
       queuedExecutions.push(queued.execution);
       dispatchResults.push(dispatch);
@@ -2352,6 +2385,30 @@ v1Router.get('/executions', async (req: AuthRequest, res) => {
   }
 });
 
+v1Router.get('/executions/:id', async (req: AuthRequest, res) => {
+  try {
+    const actor = await checkPermissionOrDeny(req, res, 'execution:read');
+    if (!actor) return;
+    const id = parseOptionalId(req.params.id);
+    if (!id) {
+      sendError(res, 400, 'Invalid execution id.');
+      return;
+    }
+    const execution = await syncExecutionFromWorker(id);
+    if (!execution) {
+      sendError(res, 404, 'Execution not found.');
+      return;
+    }
+    if (!canAccessTenant(actor.tenantScope, execution.tenantId)) {
+      denyTenant(res);
+      return;
+    }
+    res.json({ execution });
+  } catch (error) {
+    sendError(res, 500, error instanceof Error ? error.message : 'Failed to load execution.');
+  }
+});
+
 v1Router.post('/pipelines/:id/execute', async (req: AuthRequest, res) => {
   try {
     const actor = await checkPermissionOrDeny(req, res, 'execution:trigger');
@@ -2377,16 +2434,7 @@ v1Router.post('/pipelines/:id/execute', async (req: AuthRequest, res) => {
     });
     const parsed = triggerSchema.safeParse(req.body ?? {});
     const triggerType = parsed.success ? parsed.data.triggerType : 'manual';
-
-    const queued = await createQueuedExecution({
-      pipelineId: id,
-      actorEmail: actor.user.email,
-      triggerType,
-    });
-    if (!queued) {
-      sendError(res, 404, 'Pipeline not found.');
-      return;
-    }
+    const startImmediately = triggerType === 'manual' || triggerType === 'retry';
 
     const graphRecord = await getPipelineGraph(id);
     const compiledGraph =
@@ -2407,26 +2455,38 @@ v1Router.post('/pipelines/:id/execute', async (req: AuthRequest, res) => {
       return;
     }
 
+    const created = await createQueuedExecution({
+      pipelineId: id,
+      actorEmail: actor.user.email,
+      triggerType,
+      startImmediately,
+    });
+    if (!created) {
+      sendError(res, 404, 'Pipeline not found.');
+      return;
+    }
+
     const derivedSourceTable =
-      queued.pipeline.sourceTable ||
+      created.pipeline.sourceTable ||
       (compiledGraph?.sourceObjects ?? [])
         .map((s) => (s.schema ? `${s.schema}.${s.table}` : s.table))
         .join(', ');
 
     const dispatch = await submitExecutionToWorker({
-      executionCode: queued.execution.executionCode,
-      tenantId: queued.pipeline.tenantId,
-      pipelineId: queued.pipeline.id,
-      pipelineCode: queued.pipeline.code,
-      pipelineVersionNumber: queued.pipeline.currentVersion,
-      extractionStrategy: queued.pipeline.extractionStrategy,
-      loadStrategy: queued.pipeline.loadStrategy,
+      executionCode: created.execution.executionCode,
+      tenantId: created.pipeline.tenantId,
+      pipelineId: created.pipeline.id,
+      pipelineCode: created.pipeline.code,
+      pipelineVersionNumber: created.pipeline.currentVersion,
+      extractionStrategy: created.pipeline.extractionStrategy,
+      loadStrategy: created.pipeline.loadStrategy,
       sourceTable: derivedSourceTable,
-      destinationTable: queued.pipeline.destinationTable,
-      batchSize: queued.pipeline.batchSize,
-      parallelism: queued.pipeline.parallelism,
+      destinationTable: created.pipeline.destinationTable,
+      batchSize: created.pipeline.batchSize,
+      parallelism: created.pipeline.parallelism,
       windowStart: parsed.success ? parsed.data.windowStart : undefined,
       windowEnd: parsed.success ? parsed.data.windowEnd : undefined,
+      callbackUrl: resolveControlPlaneCallbackUrl(created.execution.executionCode),
       ...(compiledGraph
         ? {
             sourceObjects: compiledGraph.sourceObjects,
@@ -2438,17 +2498,32 @@ v1Router.post('/pipelines/:id/execute', async (req: AuthRequest, res) => {
         : {}),
     });
 
+    const execution = startImmediately
+      ? ((await recordManualDispatchResult({
+          executionId: created.execution.id,
+          pipelineId: created.pipeline.id,
+          dispatched: dispatch.dispatched,
+          workerId: dispatch.workerId,
+          message: dispatch.message,
+        })) ?? created.execution)
+      : created.execution;
+
     await writeAuditLog({
-      tenantId: queued.pipeline.tenantId,
+      tenantId: created.pipeline.tenantId,
       actorEmail: actor.user.email,
-      action: 'PIPELINE_EXECUTION_REQUESTED',
+      action: startImmediately ? 'PIPELINE_EXECUTION_STARTED' : 'PIPELINE_EXECUTION_REQUESTED',
       resourceType: 'execution',
-      resourceId: queued.execution.executionCode,
+      resourceId: created.execution.executionCode,
       summary: dispatch.message,
     });
 
-    res.status(202).json({
-      execution: queued.execution,
+    if (startImmediately && !dispatch.dispatched) {
+      sendError(res, 503, dispatch.message);
+      return;
+    }
+
+    res.status(startImmediately ? 200 : 202).json({
+      execution,
       workerDispatch: dispatch,
     });
   } catch (error) {

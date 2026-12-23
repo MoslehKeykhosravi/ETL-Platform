@@ -3,7 +3,9 @@ import { db } from '../../db/index.ts';
 import {
   connections,
   dataQualityResults,
+  entityTags,
   etlComponents,
+  executionJobs,
   nodeExecutions,
   pipelineExecutions,
   pipelineGraphs,
@@ -798,6 +800,43 @@ export async function savePipelineSchedule(
   }
 }
 
+export async function deletePipelineSchedule(id: number) {
+  try {
+    const [existing] = await db
+      .select()
+      .from(pipelineSchedules)
+      .where(eq(pipelineSchedules.id, id))
+      .limit(1);
+    if (!existing) return null;
+
+    await db.transaction(async (tx) => {
+      await tx
+        .delete(entityTags)
+        .where(and(eq(entityTags.entityType, 'schedule'), eq(entityTags.entityId, id)));
+      await tx.delete(pipelineSchedules).where(eq(pipelineSchedules.id, id));
+      const [pipe] = await tx
+        .select({ id: pipelines.id, status: pipelines.status })
+        .from(pipelines)
+        .where(eq(pipelines.id, existing.pipelineId))
+        .limit(1);
+      if (pipe) {
+        await tx
+          .update(pipelines)
+          .set({
+            scheduleCron: null,
+            status: pipe.status === 'scheduled' ? 'published' : pipe.status,
+            updatedAt: new Date(),
+          })
+          .where(eq(pipelines.id, pipe.id));
+      }
+    });
+
+    return existing;
+  } catch (err) {
+    throw sanitizeErr('deletePipelineSchedule', err);
+  }
+}
+
 // ---------- Node Executions & Cancel ----------
 
 export async function listNodeExecutions(executionId: number) {
@@ -817,6 +856,29 @@ export async function listNodeExecutions(executionId: number) {
   }
 }
 
+const REMOVABLE_EXECUTION_STATUSES = new Set(['queued', 'pending']);
+
+async function refreshPipelineLastExecution(pipelineId: number) {
+  const [latest] = await db
+    .select({
+      status: pipelineExecutions.status,
+      startedAt: pipelineExecutions.startedAt,
+    })
+    .from(pipelineExecutions)
+    .where(eq(pipelineExecutions.pipelineId, pipelineId))
+    .orderBy(desc(pipelineExecutions.startedAt))
+    .limit(1);
+
+  await db
+    .update(pipelines)
+    .set({
+      lastExecutionStatus: latest?.status ?? null,
+      lastExecutedAt: latest?.startedAt ?? null,
+      updatedAt: new Date(),
+    })
+    .where(eq(pipelines.id, pipelineId));
+}
+
 export async function cancelExecutionRecord(executionId: number, actorEmail: string) {
   try {
     const [existing] = await db
@@ -828,19 +890,66 @@ export async function cancelExecutionRecord(executionId: number, actorEmail: str
     if (['succeeded', 'failed', 'cancelled', 'timed_out', 'partially_succeeded'].includes(existing.status)) {
       return existing;
     }
+    const finishedAt = new Date();
     const [updated] = await db
       .update(pipelineExecutions)
       .set({
         status: 'cancelled',
         currentStage: 'cancelled_by_user',
         errorMessage: `Cancelled by ${actorEmail}.`,
-        finishedAt: new Date(),
+        finishedAt,
       })
       .where(eq(pipelineExecutions.id, executionId))
       .returning();
+
+    await db
+      .update(executionJobs)
+      .set({
+        status: 'cancelled',
+        leaseToken: null,
+        leaseExpiresAt: null,
+        lastError: `Cancelled by ${actorEmail}.`,
+        updatedAt: finishedAt,
+      })
+      .where(and(eq(executionJobs.executionId, executionId), or(eq(executionJobs.status, 'queued'), eq(executionJobs.status, 'claimed'))));
+
+    await db
+      .update(pipelines)
+      .set({
+        lastExecutionStatus: 'cancelled',
+        updatedAt: finishedAt,
+      })
+      .where(eq(pipelines.id, existing.pipelineId));
+
     return updated;
   } catch (err) {
     throw sanitizeErr('cancelExecutionRecord', err);
+  }
+}
+
+export async function deleteQueuedExecution(executionId: number) {
+  try {
+    const [existing] = await db
+      .select()
+      .from(pipelineExecutions)
+      .where(eq(pipelineExecutions.id, executionId))
+      .limit(1);
+    if (!existing) return { ok: false as const, reason: 'not_found' as const };
+    if (!REMOVABLE_EXECUTION_STATUSES.has(existing.status)) {
+      return { ok: false as const, reason: 'not_queued' as const, status: existing.status };
+    }
+
+    await db.transaction(async (tx) => {
+      await tx
+        .delete(entityTags)
+        .where(and(eq(entityTags.entityType, 'execution'), eq(entityTags.entityId, executionId)));
+      await tx.delete(pipelineExecutions).where(eq(pipelineExecutions.id, executionId));
+    });
+
+    await refreshPipelineLastExecution(existing.pipelineId);
+    return { ok: true as const, execution: existing };
+  } catch (err) {
+    throw sanitizeErr('deleteQueuedExecution', err);
   }
 }
 

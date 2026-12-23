@@ -19,6 +19,7 @@ import {
   auditLogs,
   platformSettings,
   entityTags,
+  nodeExecutions,
 } from '../../db/schema.ts';
 import {
   SecretConfigurationError,
@@ -1266,6 +1267,7 @@ export async function createQueuedExecution(params: {
   windowEnd?: string;
   partitionColumn?: string;
   replaceExistingWindow?: boolean;
+  startImmediately?: boolean;
 }) {
   try {
     const [pipeline] = await db
@@ -1275,8 +1277,15 @@ export async function createQueuedExecution(params: {
       .limit(1);
     if (!pipeline) return null;
 
+    const startImmediately = params.startImmediately === true;
     const suffix = params.triggerType === 'backfill' ? 'BF' : 'EXE';
     const executionCode = `${suffix}-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+    const initialStatus = startImmediately ? 'running' : 'queued';
+    const initialStage = startImmediately
+      ? 'dispatching_to_worker'
+      : params.workerId
+        ? 'dispatched_to_worker'
+        : 'awaiting_worker_configuration';
     const [created] = await db
       .insert(pipelineExecutions)
       .values({
@@ -1286,8 +1295,8 @@ export async function createQueuedExecution(params: {
         triggerType: params.triggerType,
         triggerUser: params.actorEmail,
         workerId: params.workerId ?? null,
-        status: 'queued',
-        currentStage: params.workerId ? 'dispatched_to_worker' : 'awaiting_worker_configuration',
+        status: initialStatus,
+        currentStage: initialStage,
         watermarkBefore: params.windowStart ?? null,
         watermarkAfter: params.windowEnd ?? null,
       })
@@ -1299,15 +1308,22 @@ export async function createQueuedExecution(params: {
       executionId: created.id,
       workerId: params.workerId ?? null,
       logLevel: 'INFO',
-      eventCode: params.triggerType === 'backfill' ? 'BACKFILL_QUEUED' : 'EXECUTION_QUEUED',
+      eventCode: startImmediately
+        ? 'EXECUTION_STARTED'
+        : params.triggerType === 'backfill'
+          ? 'BACKFILL_QUEUED'
+          : 'EXECUTION_QUEUED',
       message:
         params.statusMessage ??
-        (params.windowStart && params.windowEnd
-          ? `Historical backfill ${executionCode} queued for window [${params.windowStart}, ${params.windowEnd}).`
-          : `Execution ${executionCode} persisted in PostgreSQL queue.`),
+        (startImmediately
+          ? `Manual execution ${executionCode} started immediately.`
+          : params.windowStart && params.windowEnd
+            ? `Historical backfill ${executionCode} queued for window [${params.windowStart}, ${params.windowEnd}).`
+            : `Execution ${executionCode} persisted in PostgreSQL queue.`),
       metadata: {
         triggerType: params.triggerType,
         actor: params.actorEmail,
+        startImmediately,
         ...(params.windowStart ? { windowStart: params.windowStart } : {}),
         ...(params.windowEnd ? { windowEnd: params.windowEnd } : {}),
         ...(params.partitionColumn ? { partitionColumn: params.partitionColumn } : {}),
@@ -1319,7 +1335,7 @@ export async function createQueuedExecution(params: {
 
     await db
       .update(pipelines)
-      .set({ lastExecutionStatus: 'queued', lastExecutedAt: new Date() })
+      .set({ lastExecutionStatus: initialStatus, lastExecutedAt: new Date() })
       .where(eq(pipelines.id, pipeline.id));
 
     return {
@@ -1334,6 +1350,234 @@ export async function createQueuedExecution(params: {
     };
   } catch (error) {
     throw sanitizeDbError('createQueuedExecution', error);
+  }
+}
+
+const TERMINAL_EXECUTION_STATUSES = new Set([
+  'succeeded',
+  'partially_succeeded',
+  'failed',
+  'cancelled',
+  'timed_out',
+  'skipped',
+]);
+
+function toExecutionDto(
+  row: typeof pipelineExecutions.$inferSelect,
+  pipeline?: { code?: string; name?: string } | null,
+  tenantName?: string,
+) {
+  return {
+    ...row,
+    tenantName,
+    pipelineCode: pipeline?.code,
+    pipelineName: pipeline?.name,
+    startedAt: row.startedAt.toISOString(),
+    finishedAt: row.finishedAt ? row.finishedAt.toISOString() : null,
+  };
+}
+
+export async function getExecutionById(executionId: number) {
+  try {
+    const [row] = await db
+      .select()
+      .from(pipelineExecutions)
+      .where(eq(pipelineExecutions.id, executionId))
+      .limit(1);
+    if (!row) return null;
+    const [pipeline] = await db
+      .select({ code: pipelines.code, name: pipelines.name })
+      .from(pipelines)
+      .where(eq(pipelines.id, row.pipelineId))
+      .limit(1);
+    return toExecutionDto(row, pipeline);
+  } catch (error) {
+    throw sanitizeDbError('getExecutionById', error);
+  }
+}
+
+export async function recordManualDispatchResult(params: {
+  executionId: number;
+  pipelineId: number;
+  dispatched: boolean;
+  workerId: string | null;
+  message: string;
+}) {
+  try {
+    const now = new Date();
+    if (params.dispatched) {
+      const [updated] = await db
+        .update(pipelineExecutions)
+        .set({
+          status: 'running',
+          currentStage: 'dispatched_to_worker',
+          workerId: params.workerId,
+        })
+        .where(eq(pipelineExecutions.id, params.executionId))
+        .returning();
+      await db
+        .update(pipelines)
+        .set({ lastExecutionStatus: 'running', lastExecutedAt: now, updatedAt: now })
+        .where(eq(pipelines.id, params.pipelineId));
+      await db.insert(executionLogs).values({
+        pipelineId: params.pipelineId,
+        executionId: params.executionId,
+        workerId: params.workerId,
+        logLevel: 'INFO',
+        eventCode: 'EXECUTION_DISPATCHED',
+        message: params.message,
+      });
+      return updated ? toExecutionDto(updated) : null;
+    }
+
+    const [updated] = await db
+      .update(pipelineExecutions)
+      .set({
+        status: 'failed',
+        currentStage: 'dispatch_failed',
+        errorMessage: params.message,
+        finishedAt: now,
+      })
+      .where(eq(pipelineExecutions.id, params.executionId))
+      .returning();
+    await db
+      .update(pipelines)
+      .set({ lastExecutionStatus: 'failed', lastExecutedAt: now, updatedAt: now })
+      .where(eq(pipelines.id, params.pipelineId));
+    await db.insert(executionLogs).values({
+      pipelineId: params.pipelineId,
+      executionId: params.executionId,
+      workerId: params.workerId,
+      logLevel: 'ERROR',
+      eventCode: 'EXECUTION_DISPATCH_FAILED',
+      message: params.message,
+    });
+    return updated ? toExecutionDto(updated) : null;
+  } catch (error) {
+    throw sanitizeDbError('recordManualDispatchResult', error);
+  }
+}
+
+export async function applyWorkerExecutionEvent(params: {
+  executionCode: string;
+  workerId?: string;
+  status?: string;
+  stage?: string;
+  rowsExtracted?: number;
+  rowsLoaded?: number;
+  rowsRejected?: number;
+  errorMessage?: string | null;
+  traceId?: string;
+  pipelineVersion?: number;
+  log?: {
+    level: string;
+    eventCode: string;
+    message: string;
+    nodeId?: string;
+    batchNumber?: number;
+    rowsProcessed?: number;
+    durationMs?: number;
+  };
+  nodeEvent?: {
+    nodeId: string;
+    componentId: string;
+    nodeLabel: string;
+    category: string;
+    status: string;
+    inputRows?: number;
+    outputRows?: number;
+    rejectedRows?: number;
+    durationMs?: number;
+    errorMessage?: string | null;
+  };
+}) {
+  try {
+    const [existing] = await db
+      .select()
+      .from(pipelineExecutions)
+      .where(eq(pipelineExecutions.executionCode, params.executionCode))
+      .limit(1);
+    if (!existing) return null;
+
+    if (existing.workerId && params.workerId && existing.workerId !== params.workerId) {
+      return { rejected: true as const, reason: 'worker_mismatch' };
+    }
+
+    const now = new Date();
+    const incomingStatus = params.status?.trim();
+    const alreadyTerminal = TERMINAL_EXECUTION_STATUSES.has(existing.status);
+    const keepRunning =
+      existing.status === 'running' && (incomingStatus === 'queued' || incomingStatus === 'pending');
+    const nextStatus =
+      incomingStatus && !keepRunning && !alreadyTerminal ? incomingStatus : existing.status;
+    const isTerminal = TERMINAL_EXECUTION_STATUSES.has(nextStatus);
+    const durationMs =
+      isTerminal && existing.startedAt
+        ? Math.max(0, now.getTime() - existing.startedAt.getTime())
+        : existing.durationMs;
+
+    const [updated] = await db
+      .update(pipelineExecutions)
+      .set({
+        status: nextStatus,
+        currentStage: alreadyTerminal ? existing.currentStage : (params.stage ?? existing.currentStage),
+        workerId: params.workerId ?? existing.workerId,
+        rowsExtracted: params.rowsExtracted ?? existing.rowsExtracted,
+        rowsLoaded: params.rowsLoaded ?? existing.rowsLoaded,
+        rowsRejected: params.rowsRejected ?? existing.rowsRejected,
+        errorMessage: params.errorMessage !== undefined ? params.errorMessage : existing.errorMessage,
+        finishedAt: isTerminal ? existing.finishedAt ?? now : existing.finishedAt,
+        durationMs,
+      })
+      .where(eq(pipelineExecutions.id, existing.id))
+      .returning();
+
+    if (incomingStatus && nextStatus !== existing.status) {
+      await db
+        .update(pipelines)
+        .set({ lastExecutionStatus: nextStatus, updatedAt: now })
+        .where(eq(pipelines.id, existing.pipelineId));
+    }
+
+    if (params.nodeEvent) {
+      await db.insert(nodeExecutions).values({
+        executionId: existing.id,
+        tenantId: existing.tenantId,
+        nodeId: params.nodeEvent.nodeId,
+        componentId: params.nodeEvent.componentId,
+        nodeLabel: params.nodeEvent.nodeLabel,
+        category: params.nodeEvent.category,
+        status: params.nodeEvent.status,
+        inputRows: params.nodeEvent.inputRows ?? 0,
+        outputRows: params.nodeEvent.outputRows ?? 0,
+        rejectedRows: params.nodeEvent.rejectedRows ?? 0,
+        durationMs: params.nodeEvent.durationMs ?? null,
+        errorMessage: params.nodeEvent.errorMessage ?? null,
+        finishedAt: isTerminal ? now : null,
+      });
+    }
+
+    if (params.log) {
+      await db.insert(executionLogs).values({
+        tenantId: existing.tenantId,
+        pipelineId: existing.pipelineId,
+        executionId: existing.id,
+        workerId: params.workerId ?? existing.workerId,
+        traceId: params.traceId ?? null,
+        pipelineVersion: params.pipelineVersion ?? null,
+        nodeId: params.log.nodeId ?? null,
+        logLevel: params.log.level,
+        eventCode: params.log.eventCode,
+        message: params.log.message,
+        batchNumber: params.log.batchNumber ?? null,
+        rowsProcessed: params.log.rowsProcessed ?? null,
+        durationMs: params.log.durationMs ?? null,
+      });
+    }
+
+    return { rejected: false as const, execution: updated ? toExecutionDto(updated) : toExecutionDto(existing) };
+  } catch (error) {
+    throw sanitizeDbError('applyWorkerExecutionEvent', error);
   }
 }
 

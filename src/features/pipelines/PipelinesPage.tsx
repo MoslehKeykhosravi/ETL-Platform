@@ -239,18 +239,18 @@ export function PipelinesPage() {
 
   const handleExecute = async (pipeline: PipelineDTO) => {
     if (!isLiveMode) {
-      notify('Sign in with Google to queue an execution request in PostgreSQL.', 'warning');
+      notify('Sign in with Google to run this pipeline on the Python worker.', 'warning');
       return;
     }
     try {
-      const res = await apiRequest<{ workerDispatch: { message: string; status: string } }>(
+      const res = await apiRequest<{ workerDispatch: { message: string; dispatched: boolean } }>(
         `/pipelines/${pipeline.id}/execute`,
         { method: 'POST', body: JSON.stringify({ triggerType: 'manual' }) },
       );
-      notify(res.workerDispatch.message, res.workerDispatch.status === 'queued' ? 'success' : 'warning');
+      notify(res.workerDispatch.message, res.workerDispatch.dispatched ? 'success' : 'warning');
       await load();
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Failed to queue execution.', 'error');
+      notify(err instanceof Error ? err.message : 'Failed to start the pipeline run.', 'error');
     }
   };
 

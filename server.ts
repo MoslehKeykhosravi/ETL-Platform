@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createServer as createViteServer } from 'vite';
 import { v1Router } from './src/server/api/v1-router.ts';
+import { internalWorkerRouter } from './src/server/api/internal-worker-router.ts';
 import { isPostgresConfigured } from './src/db/index.ts';
 import { ensureAuthSchema } from './src/server/auth/schema-ensure.ts';
 
@@ -22,6 +23,7 @@ async function bootstrap() {
   app.use(express.json({ limit: '2mb' }));
 
   app.use('/api/v1', v1Router);
+  app.use('/api/internal/v1', internalWorkerRouter);
 
   const isProd = process.env['NODE_ENV'] === 'production';
   const http = await import('node:http');

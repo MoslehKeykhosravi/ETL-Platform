@@ -74,6 +74,8 @@ class ExecutionSubmitRequest(BaseModel):
     transforms: list[TransformStepSpec] = Field(default_factory=list)
     dryRun: bool = False
     resumeFromCheckpoint: bool = True
+    callbackUrl: Optional[str] = None
+    traceId: Optional[str] = None
 
 
 class ExecutionMetricsPayload(BaseModel):

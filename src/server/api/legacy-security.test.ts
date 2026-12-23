@@ -3,6 +3,7 @@ import http from 'node:http';
 import test from 'node:test';
 import express from 'express';
 import { v1Router } from './v1-router.ts';
+import { internalWorkerRouter } from './internal-worker-router.ts';
 import {
   buildTenantScopeCondition,
   canAccessTenant,
@@ -56,8 +57,10 @@ test('v1Router leaves /health public and returns 401 for all previously exposed 
       { method: 'GET', path: '/schedules' },
       { method: 'GET', path: '/pipelines/1/schedule' },
       { method: 'PUT', path: '/pipelines/1/schedule', body: { mode: 'manual' } },
+      { method: 'DELETE', path: '/schedules/1' },
       { method: 'GET', path: '/executions/1/nodes' },
       { method: 'POST', path: '/executions/1/cancel' },
+      { method: 'DELETE', path: '/executions/1' },
       { method: 'GET', path: '/data-quality/quarantine' },
       { method: 'GET', path: '/data-quality/quarantine/1' },
       { method: 'POST', path: '/data-quality/quarantine/1/correct', body: { correctedPayload: {}, note: 'fix' } },
@@ -82,6 +85,7 @@ test('v1Router leaves /health public and returns 401 for all previously exposed 
       { method: 'GET', path: '/connections' },
       { method: 'GET', path: '/pipelines' },
       { method: 'GET', path: '/executions' },
+      { method: 'GET', path: '/executions/1' },
       { method: 'GET', path: '/metadata' },
       { method: 'GET', path: '/quality-rules' },
       { method: 'GET', path: '/logs' },
@@ -196,6 +200,26 @@ test('legacy crypto.ts supports multi-version AES-256-GCM key rotation and fails
     else process.env['SECRET_ENCRYPTION_KEY_VERSION'] = prevVer;
     if (prevOld === undefined) delete process.env['SECRET_ENCRYPTION_PREVIOUS_KEYS'];
     else process.env['SECRET_ENCRYPTION_PREVIOUS_KEYS'] = prevOld;
+  }
+});
+
+test('internal worker event callback rejects unauthenticated requests', async () => {
+  const app = express();
+  app.use(express.json());
+  app.use('/api/internal/v1', internalWorkerRouter);
+  const server = await new Promise<http.Server>((resolve) => {
+    const started = app.listen(0, '127.0.0.1', () => resolve(started));
+  });
+  try {
+    const addr = server.address() as { port: number };
+    const res = await fetch(`http://127.0.0.1:${addr.port}/api/internal/v1/executions/EXE-TEST/events`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: 'running' }),
+    });
+    assert.equal(res.status, 401);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
 

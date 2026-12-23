@@ -36,13 +36,26 @@ export interface WorkerExecutionSubmitPayload {
     stages: string[][];
     steps: Array<Record<string, unknown>>;
   };
+  callbackUrl?: string | null;
+  traceId?: string;
 }
 
 export interface WorkerSubmissionResult {
   dispatched: boolean;
-  status: 'queued' | 'not_configured' | 'error';
+  status: 'running' | 'queued' | 'not_configured' | 'error';
   workerId: string | null;
   message: string;
+}
+
+export interface WorkerExecutionStatus {
+  executionCode: string;
+  workerId: string;
+  status: string;
+  stage: string;
+  rowsExtracted: number;
+  rowsLoaded: number;
+  rowsRejected: number;
+  errorMessage: string | null;
 }
 
 function resolveLegacyWorkerUrl(): string | null {
@@ -82,7 +95,7 @@ export async function submitExecutionToWorker(
       status: 'not_configured',
       workerId: null,
       message:
-        'Python ETL Worker API is not configured (ETL_WORKER_API_URL is unset). Execution request was persisted in PostgreSQL as queued without simulated execution.',
+        'Python ETL Worker API is not configured (ETL_WORKER_API_URL is unset). The run cannot start until the worker URL is configured.',
     };
   }
 
@@ -116,9 +129,9 @@ export async function submitExecutionToWorker(
     const data = (await res.json()) as { worker_id?: string };
     return {
       dispatched: true,
-      status: 'queued',
+      status: 'running',
       workerId: data.worker_id ?? 'worker-pool',
-      message: 'Dispatched to Python FastAPI ETL worker.',
+      message: 'Started immediately on the Python FastAPI ETL worker.',
     };
   } catch (err) {
     return {
@@ -127,6 +140,45 @@ export async function submitExecutionToWorker(
       workerId: null,
       message: `Failed to reach ETL worker API: ${err instanceof Error ? err.message : 'network error'}`,
     };
+  }
+}
+
+export async function fetchWorkerExecutionStatus(
+  executionCode: string,
+): Promise<WorkerExecutionStatus | null> {
+  const baseUrl = resolveLegacyWorkerUrl();
+  const token = process.env['ETL_WORKER_API_TOKEN']?.trim();
+  if (!baseUrl || !token) return null;
+
+  try {
+    const res = await fetch(`${baseUrl.replace(/\/$/, '')}/v1/executions/${encodeURIComponent(executionCode)}`, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      executionCode?: string;
+      workerId?: string;
+      status?: string;
+      stage?: string;
+      rowsExtracted?: number;
+      rowsLoaded?: number;
+      rowsRejected?: number;
+      errorMessage?: string | null;
+    };
+    if (!data.executionCode || !data.status) return null;
+    return {
+      executionCode: data.executionCode,
+      workerId: data.workerId ?? 'worker-pool',
+      status: data.status,
+      stage: data.stage ?? data.status,
+      rowsExtracted: data.rowsExtracted ?? 0,
+      rowsLoaded: data.rowsLoaded ?? 0,
+      rowsRejected: data.rowsRejected ?? 0,
+      errorMessage: data.errorMessage ?? null,
+    };
+  } catch {
+    return null;
   }
 }
 

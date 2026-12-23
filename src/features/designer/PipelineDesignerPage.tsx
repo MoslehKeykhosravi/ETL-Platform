@@ -49,7 +49,7 @@ import {
 } from '../../server/domain/dag-engine';
 import { apiRequest } from '../../shared/api/client';
 import { useApp } from '../../shared/lib/app-context';
-import type { ConnectionDTO, DiscoveryObjectType, PipelineDTO } from '../../shared/types/platform';
+import type { ConnectionDTO, DiscoveryObjectType, ExecutionDTO, PipelineDTO } from '../../shared/types/platform';
 import { CreatePipelineDialog } from '../pipelines/CreatePipelineDialog';
 import { Button } from '../../shared/ui/Button';
 import { ActionIconButton, AddActionButton } from '../../shared/ui/DataTable';
@@ -506,6 +506,29 @@ export function PipelineDesignerPage() {
     }
   };
 
+  const TERMINAL_RUN_STATUSES = new Set(['succeeded', 'partially_succeeded', 'failed', 'cancelled', 'timed_out', 'skipped']);
+
+  const pollManualRun = async (executionId: number) => {
+    for (let attempt = 0; attempt < 90; attempt += 1) {
+      await new Promise((resolve) => window.setTimeout(resolve, 2000));
+      try {
+        const res = await apiRequest<{ execution: ExecutionDTO }>(`/executions/${executionId}`);
+        setExecStatus(res.execution.status);
+        if (TERMINAL_RUN_STATUSES.has(res.execution.status)) {
+          notify(
+            res.execution.status === 'succeeded' || res.execution.status === 'partially_succeeded'
+              ? `Pipeline run ${res.execution.executionCode} finished.`
+              : `Pipeline run ${res.execution.executionCode} ended as ${res.execution.status}.`,
+            res.execution.status === 'failed' || res.execution.status === 'timed_out' ? 'error' : 'success',
+          );
+          return;
+        }
+      } catch {
+        return;
+      }
+    }
+  };
+
   const handleRun = async () => {
     if (!selectedPipelineId) {
       notify('Create or select a pipeline first.', 'warning');
@@ -519,11 +542,29 @@ export function PipelineDesignerPage() {
       return;
     }
     try {
-      await apiRequest(`/pipelines/${selectedPipelineId}/execute`, { method: 'POST' });
-      setExecStatus('queued');
-      notify('Execution queued for Python Data Plane worker.', 'success');
+      if (canWrite) {
+        await apiRequest(`/pipelines/${selectedPipelineId}/graph`, {
+          method: 'PUT',
+          body: JSON.stringify({
+            nodes: toNodeDefs(nodes),
+            edges: toEdgeDefs(edges),
+            viewport: rfInstance.current?.getViewport(),
+          }),
+        });
+      }
+      const res = await apiRequest<{
+        execution: ExecutionDTO;
+        workerDispatch: { message: string; dispatched: boolean };
+      }>(`/pipelines/${selectedPipelineId}/execute`, {
+        method: 'POST',
+        body: JSON.stringify({ triggerType: 'manual' }),
+      });
+      setExecStatus(res.execution.status || 'running');
+      notify(res.workerDispatch.message || 'Pipeline started on the Python worker now.', 'success');
+      void pollManualRun(res.execution.id);
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Failed to trigger run.', 'error');
+      setExecStatus('failed');
+      notify(err instanceof Error ? err.message : 'Failed to start the pipeline run.', 'error');
     }
   };
 

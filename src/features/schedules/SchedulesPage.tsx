@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { CalendarClock, GitBranch, Pencil, Play, RefreshCw } from 'lucide-react';
+import { CalendarClock, GitBranch, Pencil, Play, RefreshCw, Trash2 } from 'lucide-react';
 import {
   COMMON_TIMEZONES,
   estimateNextRunAt,
@@ -16,7 +16,7 @@ import { formatDateTime } from '../../shared/lib/format';
 import type { AirflowDagSyncRow } from '../../shared/lib/phase4-ops';
 import { useEntityTags } from '../../shared/lib/use-entity-tags';
 import type { PipelineScheduleDTO } from '../../shared/types/enterprise';
-import type { PipelineDTO } from '../../shared/types/platform';
+import type { ExecutionDTO, PipelineDTO } from '../../shared/types/platform';
 import { Button } from '../../shared/ui/Button';
 import {
   ActionIconButton,
@@ -56,10 +56,13 @@ type SchedulePipeline = Pick<PipelineDTO, 'id' | 'name' | 'code' | 'lastExecuted
 export function SchedulesPage() {
   const { infrastructure, locale, notify, activeTenantId, globalSearch, t, can } = useApp();
   const canReadPipelines = can('pipeline:read');
+  const canReadExecutions = can('execution:read');
   const canWrite = can('schedule:write');
+  const canRemoveQueued = can('execution:cancel');
   const [pipelines, setPipelines] = useState<SchedulePipeline[]>([]);
   const [dags, setDags] = useState<AirflowDagSyncRow[]>([]);
   const [schedules, setSchedules] = useState<PipelineScheduleDTO[]>([]);
+  const [executions, setExecutions] = useState<ExecutionDTO[]>([]);
   const [airflowConfigured, setAirflowConfigured] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [togglingId, setTogglingId] = useState<number | null>(null);
@@ -77,6 +80,9 @@ export function SchedulesPage() {
   const [requestedMode, setDetailMode] = useState<'view' | 'edit'>('view');
   const detailMode = canWrite ? requestedMode : 'view';
   const [savingSchedule, setSavingSchedule] = useState(false);
+  const [deleteScheduleTarget, setDeleteScheduleTarget] = useState<PipelineScheduleDTO | null>(null);
+  const [deleteExecutionTarget, setDeleteExecutionTarget] = useState<ExecutionDTO | null>(null);
+  const [removing, setRemoving] = useState(false);
   const [sortKey, setSortKey] = useState<'id' | 'code' | 'name' | 'type' | 'runtime' | 'status' | 'lastRun' | 'nextRun'>('id');
   const [sortDir, setSortDir] = useState<SortDirection>('asc');
   const [scheduleDraft, setScheduleDraft] = useState({
@@ -104,7 +110,7 @@ export function SchedulesPage() {
   const load = useCallback(async () => {
     try {
       const tenantQuery = typeof activeTenantId === 'number' ? `?tenantId=${activeTenantId}` : '';
-      const [pipeRes, dagRes, schRes] = await Promise.all([
+      const [pipeRes, dagRes, schRes, exeRes] = await Promise.all([
         canReadPipelines
           ? apiRequest<{ pipelines: PipelineDTO[] }>(`/pipelines${tenantQuery}`).catch(() => null)
           : null,
@@ -115,6 +121,9 @@ export function SchedulesPage() {
           dags: [],
         })),
         apiRequest<{ schedules: PipelineScheduleDTO[] }>(`/schedules${tenantQuery}`),
+        canReadExecutions
+          ? apiRequest<{ executions: ExecutionDTO[] }>(`/executions${tenantQuery}`).catch(() => ({ executions: [] }))
+          : Promise.resolve({ executions: [] as ExecutionDTO[] }),
       ]);
       // Schedule readers may not have access to the full pipeline directory.
       setPipelines(pipeRes?.pipelines ?? schRes.schedules.map((schedule) => ({
@@ -126,11 +135,12 @@ export function SchedulesPage() {
       })));
       setDags(dagRes.dags);
       setSchedules(schRes.schedules);
+      setExecutions(exeRes.executions);
       setAirflowConfigured(dagRes.configured);
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Failed to load schedules.', 'error');
     }
-  }, [activeTenantId, canReadPipelines, notify]);
+  }, [activeTenantId, canReadExecutions, canReadPipelines, notify]);
 
   useEffect(() => {
     void load();
@@ -339,6 +349,42 @@ export function SchedulesPage() {
     }
   };
 
+  const queuedExecutions = useMemo(
+    () => executions.filter((exe) => exe.status === 'queued' || exe.status === 'pending'),
+    [executions],
+  );
+
+  const confirmDeleteSchedule = async () => {
+    if (!deleteScheduleTarget) return;
+    setRemoving(true);
+    try {
+      await apiRequest(`/schedules/${deleteScheduleTarget.id}`, { method: 'DELETE' });
+      notify(`Removed schedule for "${deleteScheduleTarget.pipelineName ?? deleteScheduleTarget.pipelineId}".`, 'success');
+      setDeleteScheduleTarget(null);
+      closeScheduleDetail();
+      await load();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Failed to remove schedule.', 'error');
+    } finally {
+      setRemoving(false);
+    }
+  };
+
+  const confirmDeleteExecution = async () => {
+    if (!deleteExecutionTarget) return;
+    setRemoving(true);
+    try {
+      await apiRequest(`/executions/${deleteExecutionTarget.id}`, { method: 'DELETE' });
+      notify(`Removed queued execution ${deleteExecutionTarget.executionCode}.`, 'success');
+      setDeleteExecutionTarget(null);
+      await load();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Failed to remove queued execution.', 'error');
+    } finally {
+      setRemoving(false);
+    }
+  };
+
   const paged = rows.slice((page - 1) * pageSize, page * pageSize);
 
   const enabledCount = pipelines.filter((p) => schedules.some((s) => s.pipelineId === p.id && s.enabled)).length;
@@ -358,6 +404,46 @@ export function SchedulesPage() {
       {!airflowConfigured && airflow?.status !== 'connected' && (
         <div className="rounded-[var(--gradian-radius-popover)] border border-amber-200 dark:border-amber-900/60 bg-amber-50/80 dark:bg-amber-950/30 px-4 py-3 text-xs text-amber-800 dark:text-amber-300">
           Apache Airflow is not yet connected (configure <span className="font-mono">AIRFLOW_API_URL</span>). Schedules are saved in PostgreSQL and will reconcile automatically once Airflow is connected.
+        </div>
+      )}
+
+      {queuedExecutions.length > 0 && (
+        <div className="rounded-[var(--gradian-radius-card)] border border-line bg-surface p-4 space-y-3">
+          <div className="flex items-center justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-semibold text-ink">Queued executions</h3>
+              <p className="text-xs text-ink-muted mt-0.5">
+                Manual and scheduled runs waiting for the Python worker. Remove a queued run to drop it from the queue.
+              </p>
+            </div>
+            <span className="text-xs font-medium text-ink-muted tabular-nums">{queuedExecutions.length}</span>
+          </div>
+          <div className="divide-y divide-line-subtle rounded-xl border border-line overflow-hidden">
+            {queuedExecutions.map((exe) => (
+              <div key={exe.id} className="flex flex-wrap items-center justify-between gap-3 px-3 py-2.5 bg-surface">
+                <div className="min-w-0">
+                  <p className="text-xs font-medium text-ink truncate">
+                    {exe.pipelineName ?? exe.pipelineCode ?? `Pipeline #${exe.pipelineId}`}
+                  </p>
+                  <p className="text-[11px] font-mono text-ink-muted truncate">
+                    {exe.executionCode} · {exe.triggerType} · {exe.currentStage.replace(/_/g, ' ')}
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <StatusLabel status={exe.status} />
+                  {canRemoveQueued && (
+                    <ActionIconButton
+                      tone="danger"
+                      label={`Remove queued execution ${exe.executionCode}`}
+                      onClick={() => setDeleteExecutionTarget(exe)}
+                    >
+                      <Trash2 className="w-4 h-4" strokeWidth={1.7} />
+                    </ActionIconButton>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
         </div>
       )}
 
@@ -466,9 +552,20 @@ export function SchedulesPage() {
                   </>
                 }
                 actions={canWrite &&
-                  <ActionIconButton label={`Edit ${p.name}`} onClick={() => openScheduleEdit(p, sch, dag)}>
-                    <Pencil className="w-4 h-4" strokeWidth={1.7} />
-                  </ActionIconButton>
+                  <>
+                    <ActionIconButton label={`Edit ${p.name}`} onClick={() => openScheduleEdit(p, sch, dag)}>
+                      <Pencil className="w-4 h-4" strokeWidth={1.7} />
+                    </ActionIconButton>
+                    {sch && (
+                      <ActionIconButton
+                        tone="danger"
+                        label={`Remove schedule for ${p.name}`}
+                        onClick={() => setDeleteScheduleTarget(sch)}
+                      >
+                        <Trash2 className="w-4 h-4" strokeWidth={1.7} />
+                      </ActionIconButton>
+                    )}
+                  </>
                 }
               />
             ))}
@@ -485,7 +582,9 @@ export function SchedulesPage() {
                 <TableHeaderCell sortDir={sortKey === 'status' ? sortDir : null} onSort={() => toggleSort('status')}>Status</TableHeaderCell>
                 <TableHeaderCell sortDir={sortKey === 'lastRun' ? sortDir : null} onSort={() => toggleSort('lastRun')}>Last Run</TableHeaderCell>
                 <TableHeaderCell sortDir={sortKey === 'nextRun' ? sortDir : null} onSort={() => toggleSort('nextRun')}>Next Run</TableHeaderCell>
-                {canWrite && <TableHeaderCell align="end">Actions</TableHeaderCell>}
+                {(canWrite || canRemoveQueued) && (
+                  <TableHeaderCell align="end" className="sticky end-0 bg-surface-muted z-[1]">Actions</TableHeaderCell>
+                )}
               </tr>
             </TableHead>
             <TableBody>
@@ -562,14 +661,37 @@ export function SchedulesPage() {
                     <TableCell mono className="text-ink-muted whitespace-nowrap">
                       {nextRunIso ? formatDateTime(nextRunIso, locale) : '—'}
                     </TableCell>
-                    {canWrite && <TableCell align="end" className="whitespace-nowrap">
+                    {(canWrite || canRemoveQueued) && <TableCell align="end" className="whitespace-nowrap sticky end-0 bg-surface z-[1]">
                       <div className="inline-flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
-                        <ActionIconButton
-                          label={`Edit ${p.name}`}
-                          onClick={() => openScheduleEdit(p, sch, dag)}
-                        >
-                          <Pencil className="w-4 h-4" strokeWidth={1.7} />
-                        </ActionIconButton>
+                        {canWrite && (
+                          <ActionIconButton
+                            label={`Edit ${p.name}`}
+                            onClick={() => openScheduleEdit(p, sch, dag)}
+                          >
+                            <Pencil className="w-4 h-4" strokeWidth={1.7} />
+                          </ActionIconButton>
+                        )}
+                        {canWrite && sch && (
+                          <ActionIconButton
+                            tone="danger"
+                            label={`Remove schedule for ${p.name}`}
+                            onClick={() => setDeleteScheduleTarget(sch)}
+                          >
+                            <Trash2 className="w-4 h-4" strokeWidth={1.7} />
+                          </ActionIconButton>
+                        )}
+                        {canRemoveQueued && lastRunStatus === 'queued' && (() => {
+                          const queued = queuedExecutions.find((exe) => exe.pipelineId === p.id);
+                          return queued ? (
+                            <ActionIconButton
+                              tone="danger"
+                              label={`Remove queued run for ${p.name}`}
+                              onClick={() => setDeleteExecutionTarget(queued)}
+                            >
+                              <Trash2 className="w-4 h-4" strokeWidth={1.7} />
+                            </ActionIconButton>
+                          ) : null;
+                        })()}
                       </div>
                     </TableCell>}
                   </TableRow>
@@ -612,6 +734,14 @@ export function SchedulesPage() {
                 >
                   Edit Schedule
                 </Button>}
+                {canWrite && detailTarget.schedule && (
+                  <Button
+                    variant="danger"
+                    onClick={() => setDeleteScheduleTarget(detailTarget.schedule)}
+                  >
+                    Remove Schedule
+                  </Button>
+                )}
               </div>
             )
           ) : null
@@ -771,6 +901,62 @@ export function SchedulesPage() {
 
           </form>
         )}
+      </Dialog>
+
+      <Dialog
+        open={Boolean(deleteScheduleTarget)}
+        title="Remove schedule"
+        description={
+          deleteScheduleTarget
+            ? `Remove the schedule for "${deleteScheduleTarget.pipelineName ?? `pipeline #${deleteScheduleTarget.pipelineId}`}"? The pipeline stays available for manual runs.`
+            : ''
+        }
+        onClose={() => {
+          if (!removing) setDeleteScheduleTarget(null);
+        }}
+        maxWidthClass="max-w-md"
+        footer={
+          <>
+            <Button variant="secondary" disabled={removing} onClick={() => setDeleteScheduleTarget(null)}>
+              Cancel
+            </Button>
+            <Button variant="danger" disabled={removing} onClick={() => void confirmDeleteSchedule()}>
+              {removing ? 'Removing...' : 'Remove'}
+            </Button>
+          </>
+        }
+      >
+        <p className="text-sm text-ink-secondary">
+          This deletes the saved schedule policy. Existing execution history is kept.
+        </p>
+      </Dialog>
+
+      <Dialog
+        open={Boolean(deleteExecutionTarget)}
+        title="Remove queued execution"
+        description={
+          deleteExecutionTarget
+            ? `Remove ${deleteExecutionTarget.executionCode} for "${deleteExecutionTarget.pipelineName ?? deleteExecutionTarget.pipelineCode ?? `pipeline #${deleteExecutionTarget.pipelineId}`}"?`
+            : ''
+        }
+        onClose={() => {
+          if (!removing) setDeleteExecutionTarget(null);
+        }}
+        maxWidthClass="max-w-md"
+        footer={
+          <>
+            <Button variant="secondary" disabled={removing} onClick={() => setDeleteExecutionTarget(null)}>
+              Cancel
+            </Button>
+            <Button variant="danger" disabled={removing} onClick={() => void confirmDeleteExecution()}>
+              {removing ? 'Removing...' : 'Remove'}
+            </Button>
+          </>
+        }
+      >
+        <p className="text-sm text-ink-secondary">
+          The queued run is dropped before the Python worker starts it. You can trigger the pipeline again later.
+        </p>
       </Dialog>
     </div>
   );

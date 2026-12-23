@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Activity, CalendarRange, ShieldAlert, TerminalSquare } from 'lucide-react';
+import { Activity, Ban, CalendarRange, ShieldAlert, TerminalSquare, Trash2 } from 'lucide-react';
 import { apiRequest } from '../../shared/api/client';
 import { DEMO_EXECUTIONS, DEMO_PIPELINES } from '../../shared/api/demo-seed';
 import { DEMO_NODE_EXECUTIONS } from '../../shared/api/demo-seed-enterprise';
@@ -13,6 +13,7 @@ import { Button } from '../../shared/ui/Button';
 import { PipelineComponentIcon } from '../designer/component-icons';
 import { PIPELINE_ROLE_TONES, SEMANTIC_TONES } from '../../shared/ui/semantic-colors';
 import {
+  ActionIconButton,
   RefreshIconButton,
   SegmentedTabs,
   Table,
@@ -29,7 +30,7 @@ import {
   TableToolbar,
   type SortDirection,
 } from '../../shared/ui/DataTable';
-import { Drawer } from '../../shared/ui/Dialog';
+import { Dialog, Drawer } from '../../shared/ui/Dialog';
 import { EmptyState } from '../../shared/ui/FormPrimitives';
 import { SectionHero, visibleCountLabel } from '../../shared/ui/SectionHero';
 import { SelectDropdown } from '../../shared/ui/SelectDropdown';
@@ -40,9 +41,10 @@ import { CdcStreamsSection } from './CdcStreamsSection';
 import { CheckpointsSection } from './CheckpointsSection';
 
 export function ExecutionsPage() {
-  const { isLiveMode, locale, globalSearch, navigate, t, can, canAccessRoute, activeTenantId } = useApp();
+  const { isLiveMode, locale, globalSearch, navigate, notify, t, can, canAccessRoute, activeTenantId } = useApp();
   const canReadPipelines = can('pipeline:read');
   const canBackfill = canReadPipelines && can('execution:trigger');
+  const canCancel = can('execution:cancel');
   const canViewCheckpoints = can('audit:read');
   const canViewLogs = canAccessRoute('monitoring');
   const [nodeExecs, setNodeExecs] = useState<NodeExecutionDTO[]>([]);
@@ -58,6 +60,13 @@ export function ExecutionsPage() {
   const [pageSize, setPageSize] = useState(10);
   const [selected, setSelected] = useState<ExecutionDTO | null>(null);
   const [backfillOpen, setBackfillOpen] = useState(false);
+  const [removeTarget, setRemoveTarget] = useState<ExecutionDTO | null>(null);
+  const [cancelTarget, setCancelTarget] = useState<ExecutionDTO | null>(null);
+  const [acting, setActing] = useState(false);
+
+  const isQueued = (status: ExecutionDTO['status']) => status === 'queued' || status === 'pending';
+  const isCancellable = (status: ExecutionDTO['status']) =>
+    status === 'queued' || status === 'pending' || status === 'running' || status === 'retrying';
 
   const load = () => {
     if (!isLiveMode) {
@@ -91,6 +100,47 @@ export function ExecutionsPage() {
     'execution',
     executionIds,
   );
+
+  const confirmRemove = async () => {
+    if (!removeTarget) return;
+    setActing(true);
+    try {
+      if (!isLiveMode) {
+        setExecutions((prev) => prev.filter((exe) => exe.id !== removeTarget.id));
+      } else {
+        await apiRequest(`/executions/${removeTarget.id}`, { method: 'DELETE' });
+        load();
+      }
+      if (selected?.id === removeTarget.id) setSelected(null);
+      notify(`Removed queued execution ${removeTarget.executionCode}.`, 'success');
+      setRemoveTarget(null);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Failed to remove queued execution.', 'error');
+    } finally {
+      setActing(false);
+    }
+  };
+
+  const confirmCancel = async () => {
+    if (!cancelTarget) return;
+    setActing(true);
+    try {
+      if (!isLiveMode) {
+        setExecutions((prev) =>
+          prev.map((exe) => (exe.id === cancelTarget.id ? { ...exe, status: 'cancelled', currentStage: 'cancelled_by_user' } : exe)),
+        );
+      } else {
+        await apiRequest(`/executions/${cancelTarget.id}/cancel`, { method: 'POST' });
+        load();
+      }
+      notify(`Cancelled execution ${cancelTarget.executionCode}.`, 'success');
+      setCancelTarget(null);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Failed to cancel execution.', 'error');
+    } finally {
+      setActing(false);
+    }
+  };
 
   const toggleSort = (key: typeof sortKey) => {
     if (sortKey !== key) {
@@ -277,6 +327,28 @@ export function ExecutionsPage() {
                         {formatNumber(exe.rowsLoaded, locale)} loaded · {formatDuration(exe.durationMs)}
                       </p>
                     }
+                    actions={canCancel && (isQueued(exe.status) || isCancellable(exe.status)) ? (
+                      <>
+                        {isQueued(exe.status) && (
+                          <ActionIconButton
+                            tone="danger"
+                            label={`Remove queued execution ${exe.executionCode}`}
+                            onClick={() => setRemoveTarget(exe)}
+                          >
+                            <Trash2 className="w-4 h-4" strokeWidth={1.7} />
+                          </ActionIconButton>
+                        )}
+                        {isCancellable(exe.status) && !isQueued(exe.status) && (
+                          <ActionIconButton
+                            tone="danger"
+                            label={`Cancel execution ${exe.executionCode}`}
+                            onClick={() => setCancelTarget(exe)}
+                          >
+                            <Ban className="w-4 h-4" strokeWidth={1.7} />
+                          </ActionIconButton>
+                        )}
+                      </>
+                    ) : undefined}
                   />
                 ))}
               </TableEntityGrid>
@@ -320,6 +392,11 @@ export function ExecutionsPage() {
                     >
                       Duration
                     </TableHeaderCell>
+                    {canCancel && (
+                      <TableHeaderCell align="end" className="sticky end-0 bg-surface-muted z-[1]">
+                        Actions
+                      </TableHeaderCell>
+                    )}
                   </tr>
                 </TableHead>
                 <TableBody>
@@ -365,6 +442,30 @@ export function ExecutionsPage() {
                         <TableCell align="end" mono className="text-ink-muted whitespace-nowrap">
                           {formatDuration(exe.durationMs)}
                         </TableCell>
+                        {canCancel && (
+                          <TableCell align="end" className="whitespace-nowrap sticky end-0 bg-surface z-[1]">
+                            <div className="inline-flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
+                              {isQueued(exe.status) && (
+                                <ActionIconButton
+                                  tone="danger"
+                                  label={`Remove queued execution ${exe.executionCode}`}
+                                  onClick={() => setRemoveTarget(exe)}
+                                >
+                                  <Trash2 className="w-4 h-4" strokeWidth={1.7} />
+                                </ActionIconButton>
+                              )}
+                              {isCancellable(exe.status) && !isQueued(exe.status) && (
+                                <ActionIconButton
+                                  tone="danger"
+                                  label={`Cancel execution ${exe.executionCode}`}
+                                  onClick={() => setCancelTarget(exe)}
+                                >
+                                  <Ban className="w-4 h-4" strokeWidth={1.7} />
+                                </ActionIconButton>
+                              )}
+                            </div>
+                          </TableCell>
+                        )}
                       </TableRow>
                     );
                   })}
@@ -431,6 +532,18 @@ export function ExecutionsPage() {
             )}
 
             <div className="flex flex-wrap gap-2">
+              {canCancel && isQueued(selected.status) && (
+                <Button size="sm" variant="danger" onClick={() => setRemoveTarget(selected)}>
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Remove queued run
+                </Button>
+              )}
+              {canCancel && isCancellable(selected.status) && !isQueued(selected.status) && (
+                <Button size="sm" variant="danger" onClick={() => setCancelTarget(selected)}>
+                  <Ban className="w-3.5 h-3.5" />
+                  Cancel run
+                </Button>
+              )}
               {canAccessRoute('quarantine') && <Button size="sm" variant="secondary" onClick={() => navigate('quarantine')}>
                 <ShieldAlert className="w-3.5 h-3.5" />
                 Inspect Quarantined Rows
@@ -501,6 +614,54 @@ export function ExecutionsPage() {
         onClose={() => setBackfillOpen(false)}
         onQueued={() => load()}
       />
+
+      <Dialog
+        open={Boolean(removeTarget)}
+        title="Remove queued execution"
+        description={removeTarget ? `Remove ${removeTarget.executionCode}?` : ''}
+        onClose={() => {
+          if (!acting) setRemoveTarget(null);
+        }}
+        maxWidthClass="max-w-md"
+        footer={
+          <>
+            <Button variant="secondary" disabled={acting} onClick={() => setRemoveTarget(null)}>
+              Cancel
+            </Button>
+            <Button variant="danger" disabled={acting} onClick={() => void confirmRemove()}>
+              {acting ? 'Removing...' : 'Remove'}
+            </Button>
+          </>
+        }
+      >
+        <p className="text-sm text-ink-secondary">
+          This drops the queued run before the Python worker starts it.
+        </p>
+      </Dialog>
+
+      <Dialog
+        open={Boolean(cancelTarget)}
+        title="Cancel execution"
+        description={cancelTarget ? `Cancel ${cancelTarget.executionCode}?` : ''}
+        onClose={() => {
+          if (!acting) setCancelTarget(null);
+        }}
+        maxWidthClass="max-w-md"
+        footer={
+          <>
+            <Button variant="secondary" disabled={acting} onClick={() => setCancelTarget(null)}>
+              Keep running
+            </Button>
+            <Button variant="danger" disabled={acting} onClick={() => void confirmCancel()}>
+              {acting ? 'Cancelling...' : 'Cancel run'}
+            </Button>
+          </>
+        }
+      >
+        <p className="text-sm text-ink-secondary">
+          The run is marked cancelled so the worker can stop it.
+        </p>
+      </Dialog>
     </div>
   );
 }
