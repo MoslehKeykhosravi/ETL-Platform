@@ -1,5 +1,4 @@
 import React from 'react';
-import { IconBadge } from './IconBadge';
 import type { SemanticTone } from './semantic-colors';
 
 export interface SectionCount {
@@ -77,38 +76,43 @@ export function SectionHero({
   const badges = counts ?? countsFromLabel(countLabel);
 
   return (
-    <section className="gradian-section-banner rounded-[var(--gradian-radius-hero)] px-5 py-4 sm:px-6 sm:py-5 text-white soft-surface-card border border-white/[0.06] overflow-hidden min-h-[132px]">
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-3.5">
-        <div className="min-w-0 space-y-1">
+    <section className="relative isolate gradian-section-banner rounded-[var(--gradian-radius-hero)] px-5 py-4 sm:px-6 sm:py-5 text-white soft-surface-card border border-white/[0.06] overflow-visible min-h-[132px]">
+      <div className="relative z-10 flex flex-col md:flex-row md:items-center justify-between gap-3.5">
+        <div className="min-w-0 space-y-1 flex-1">
           <div className="flex items-center gap-1.5 text-[length:var(--gradian-fs-badge)] font-medium uppercase tracking-[0.16em] text-white/60">
             {Icon && <Icon className="w-3.5 h-3.5 text-violet-300 shrink-0" strokeWidth={1.65} aria-hidden="true" />}
             <span className="truncate">{eyebrow}</span>
           </div>
-          <div className="flex items-center gap-2 min-w-0">
-            {badges?.map((badge) => (
-              <IconBadge
-                key={`${badge.label}-${badge.count}`}
-                tone={badge.tone ?? 'violet'}
-                size="sm"
-                onDark
-                title={`${badge.count} ${badge.label}`}
-                className="tabular-nums"
-              >
-                <span className="text-[11px] font-semibold text-white">{badge.count > 99 ? '99+' : badge.count}</span>
-              </IconBadge>
-            ))}
+          <div className="flex items-center gap-1.5 min-w-0">
             <h2 className="text-lg sm:text-[length:var(--gradian-fs-hero)] font-semibold tracking-tight text-white leading-tight truncate">
               {title}
+              {badges && badges.length > 0 && (
+                <span className="inline-flex items-baseline gap-1 ms-1.5 align-baseline">
+                  {badges.map((badge) => {
+                    const display = badge.count > 99 ? '99+' : String(badge.count);
+                    return (
+                      <sup
+                        key={`${badge.label}-${badge.count}`}
+                        title={`${badge.count} ${badge.label}`}
+                        aria-label={`${badge.count} ${badge.label}`}
+                        className="text-[0.58em] font-medium tabular-nums text-violet-200/80 -top-[0.65em] leading-none select-none"
+                      >
+                        {display}
+                      </sup>
+                    );
+                  })}
+                </span>
+              )}
             </h2>
           </div>
           <p className="text-[length:var(--gradian-fs-body)] text-white/65 max-w-2xl leading-relaxed">
             {description}
           </p>
-          {children && <div className="pt-3">{children}</div>}
+          {children && <div className="pt-2">{children}</div>}
         </div>
 
         {actions && (
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 shrink-0 self-start md:self-center">
             {actions}
           </div>
         )}

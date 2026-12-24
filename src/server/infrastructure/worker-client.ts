@@ -284,6 +284,24 @@ export function discoverDatabasesFromWorker(conn: WorkerDiscoveryConnection) {
   });
 }
 
+export function discoverSchemasFromWorker(
+  conn: WorkerDiscoveryConnection,
+  opts: { database: string },
+) {
+  return postWorkerDiscovery<{ schemas: string[] }>('/v2/connections/discover/schemas', {
+    tenantId: conn.tenantId,
+    connectionId: conn.connectionId,
+    connectorType: conn.connectorType,
+    host: conn.host,
+    port: conn.port,
+    databaseName: opts.database,
+    username: conn.username,
+    password: conn.password ?? null,
+    sslEnabled: conn.sslEnabled,
+    timeoutSeconds: conn.timeoutSeconds,
+  });
+}
+
 export interface DiscoveredObjectDTO {
   objectId: string;
   schema: string;

@@ -15,11 +15,6 @@ import {
 } from 'recharts';
 import { apiRequest } from '../../shared/api/client';
 import {
-  DEMO_EXECUTION_SUMMARY,
-  DEMO_QUARANTINED_RECORDS,
-  DEMO_REJECTION_TREND,
-} from '../../shared/api/demo-seed-enterprise';
-import {
   buildCorrectionDiff,
   validateFieldValue,
   type ExpectedFieldRule,
@@ -48,17 +43,18 @@ import {
   TableToolbar,
 } from '../../shared/ui/DataTable';
 import { Drawer } from '../../shared/ui/Dialog';
+import { UserTag } from '../../shared/ui/EntityTags';
 import { EmptyState, Field, inputClass } from '../../shared/ui/FormPrimitives';
 import { SectionHero, visibleCountLabel } from '../../shared/ui/SectionHero';
 import { Panel, PanelHeader } from '../../shared/ui/Panel';
 import { StatusLabel } from '../../shared/ui/StatusLabel';
+import { useTableFilters } from '../../shared/ui/TableFilter';
 
 export function QuarantinePage({ embedded = false }: { embedded?: boolean }) {
   const { isLiveMode, locale, notify, can, activeTenantId } = useApp();
   const canWrite = can('quality:write');
-  const [records, setRecords] = useState<QuarantinedRecordDTO[]>(() =>
-    isLiveMode ? [] : DEMO_QUARANTINED_RECORDS,
-  );
+  const [records, setRecords] = useState<QuarantinedRecordDTO[]>([]);
+  const [loading, setLoading] = useState(false);
   const [statusFilter, setStatusFilter] = useState('all');
   const [viewMode, setViewMode] = useState<'table' | 'grid'>('table');
   const [selected, setSelected] = useState<QuarantinedRecordDTO | null>(null);
@@ -68,15 +64,20 @@ export function QuarantinePage({ embedded = false }: { embedded?: boolean }) {
 
   const load = async () => {
     if (!isLiveMode) {
-      setRecords(DEMO_QUARANTINED_RECORDS);
+      setRecords([]);
+      setLoading(false);
       return;
     }
+    setLoading(true);
     try {
       const tenantQuery = typeof activeTenantId === 'number' ? `?tenantId=${activeTenantId}` : '';
       const res = await apiRequest<{ records: QuarantinedRecordDTO[] }>(`/data-quality/quarantine${tenantQuery}`);
-      setRecords(res.records);
+      setRecords(res.records ?? []);
     } catch (err) {
+      setRecords([]);
       notify(err instanceof Error ? err.message : 'Failed to load quarantined records.', 'error');
+    } finally {
+      setLoading(false);
     }
   };
 
@@ -111,11 +112,30 @@ export function QuarantinePage({ embedded = false }: { embedded?: boolean }) {
     [records, statusFilter],
   );
 
+  const filterDefs = useMemo(
+    () => [
+      { id: 'id', label: 'ID', type: 'number' as const, accessor: (r: QuarantinedRecordDTO) => r.id },
+      { id: 'businessKey', label: 'Business Key', type: 'text' as const, accessor: (r: QuarantinedRecordDTO) => r.businessKey },
+      {
+        id: 'pipeline',
+        label: 'Pipeline',
+        accessor: (r: QuarantinedRecordDTO) => r.pipelineName ?? r.pipelineCode ?? `Pipeline #${r.pipelineId}`,
+      },
+      { id: 'sourceTable', label: 'Source Table', accessor: (r: QuarantinedRecordDTO) => r.sourceTable },
+      { id: 'errorCode', label: 'Error Code', accessor: (r: QuarantinedRecordDTO) => r.errorCode },
+      { id: 'status', label: 'Status', accessor: (r: QuarantinedRecordDTO) => r.status },
+      { id: 'detectedAt', label: 'Detected', type: 'date' as const, accessor: (r: QuarantinedRecordDTO) => r.detectedAt },
+    ],
+    [],
+  );
+
+  const tableFilters = useTableFilters(statusFiltered, filterDefs);
+
   const recordsTable = useTableState<
     QuarantinedRecordDTO,
     'id' | 'businessKey' | 'pipeline' | 'failure' | 'status' | 'detectedAt'
   >({
-    rows: statusFiltered,
+    rows: tableFilters.filteredRows,
     searchText: (r) =>
       `${r.id} ${r.businessKey} ${r.errorCode} ${r.errorMessage} ${r.sourceTable} ${r.pipelineName ?? ''} ${r.pipelineCode ?? ''} ${r.status}`,
     sortValue: (r, key) => {
@@ -130,6 +150,32 @@ export function QuarantinePage({ embedded = false }: { embedded?: boolean }) {
     initialDir: 'desc',
   });
 
+  const trendData = useMemo(() => {
+    const days: Array<{ key: string; day: string; rejected: number; resolved: number }> = [];
+    const now = new Date();
+    for (let i = 6; i >= 0; i -= 1) {
+      const d = new Date(now);
+      d.setHours(0, 0, 0, 0);
+      d.setDate(d.getDate() - i);
+      const key = d.toISOString().slice(0, 10);
+      const day = d.toLocaleDateString(locale === 'fa' ? 'fa-IR' : 'en-US', {
+        month: 'short',
+        day: 'numeric',
+      });
+      days.push({ key, day, rejected: 0, resolved: 0 });
+    }
+    const bucket = new Map(days.map((entry) => [entry.key, entry]));
+    for (const rec of records) {
+      const key = rec.detectedAt ? rec.detectedAt.slice(0, 10) : '';
+      const entry = bucket.get(key);
+      if (!entry) continue;
+      entry.rejected += 1;
+      if (rec.status === 'resolved') entry.resolved += 1;
+    }
+    return days;
+  }, [records, locale]);
+
+  const totalCount = records.length;
   const openCount = records.filter((r) => !['resolved', 'ignored'].includes(r.status)).length;
   const readyCount = records.filter((r) => r.status === 'ready_for_reprocessing').length;
   const resolvedCount = records.filter((r) => r.status === 'resolved').length;
@@ -290,34 +336,32 @@ export function QuarantinePage({ embedded = false }: { embedded?: boolean }) {
       {/* KPI Strip */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="rounded-[var(--gradian-radius-card)] border border-line/85 bg-surface soft-surface-card p-5">
-          <p className="text-xs text-ink-muted">Latest Run Extracted</p>
+          <p className="text-xs text-ink-muted">Total Quarantined</p>
           <p className="text-2xl font-semibold font-mono tabular-nums text-ink mt-1">
-            {formatNumber(DEMO_EXECUTION_SUMMARY.sourceRowsExtracted, locale)}
+            {formatNumber(totalCount, locale)}
           </p>
-          <p className="text-[11px] text-emerald-700 dark:text-emerald-400 mt-1 font-mono tabular-nums">
-            {formatNumber(DEMO_EXECUTION_SUMMARY.rowsValidatedOk, locale)} valid loaded
-          </p>
+          <p className="text-[11px] text-ink-subtle mt-1">Records captured in workspace</p>
         </div>
         <div className="rounded-[var(--gradian-radius-card)] border border-line/85 bg-surface soft-surface-card p-5">
           <p className="text-xs text-ink-muted">Open Quarantined</p>
           <p className="text-2xl font-semibold font-mono tabular-nums text-red-700 dark:text-red-400 mt-1">
-            {openCount}
+            {formatNumber(openCount, locale)}
           </p>
           <p className="text-[11px] text-ink-subtle mt-1">Requires review or correction</p>
         </div>
         <div className="rounded-[var(--gradian-radius-card)] border border-line/85 bg-surface soft-surface-card p-5">
           <p className="text-xs text-ink-muted">Ready to Reprocess</p>
           <p className="text-2xl font-semibold font-mono tabular-nums text-sky-700 dark:text-sky-400 mt-1">
-            {readyCount}
+            {formatNumber(readyCount, locale)}
           </p>
           <p className="text-[11px] text-ink-subtle mt-1">Validated corrections pending load</p>
         </div>
         <div className="rounded-[var(--gradian-radius-card)] border border-line/85 bg-surface soft-surface-card p-5">
           <p className="text-xs text-ink-muted">Resolved &amp; Loaded</p>
           <p className="text-2xl font-semibold font-mono tabular-nums text-emerald-700 dark:text-emerald-400 mt-1">
-            {resolvedCount}
+            {formatNumber(resolvedCount, locale)}
           </p>
-          <p className="text-[11px] text-slate-400 mt-1">Idempotently merged</p>
+          <p className="text-[11px] text-ink-subtle mt-1">Idempotently merged</p>
         </div>
       </div>
 
@@ -328,16 +372,26 @@ export function QuarantinePage({ embedded = false }: { embedded?: boolean }) {
           subtitle="Daily isolated invalid records compared against targeted resolutions."
         />
         <div className="h-[220px] px-4 pb-4">
-          <ResponsiveContainer width="100%" height="100%">
-            <BarChart data={DEMO_REJECTION_TREND}>
-              <CartesianGrid strokeDasharray="3 3" stroke="rgba(148,163,184,0.2)" />
-              <XAxis dataKey="day" tick={{ fontSize: 11 }} />
-              <YAxis tick={{ fontSize: 11 }} allowDecimals={false} />
-              <Tooltip />
-              <Bar dataKey="rejected" name="Quarantined" fill="#e11d48" radius={[4, 4, 0, 0]} />
-              <Bar dataKey="resolved" name="Resolved" fill="#059669" radius={[4, 4, 0, 0]} />
-            </BarChart>
-          </ResponsiveContainer>
+          {records.length === 0 ? (
+            <div className="h-full flex items-center justify-center">
+              <EmptyState
+                title="No quarantine activity in the last 7 days"
+                description="Rejection and resolution bars appear automatically when real quarantined records are recorded."
+                icon={ShieldAlert}
+              />
+            </div>
+          ) : (
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart data={trendData}>
+                <CartesianGrid strokeDasharray="3 3" stroke="rgba(148,163,184,0.2)" />
+                <XAxis dataKey="day" tick={{ fontSize: 11 }} />
+                <YAxis tick={{ fontSize: 11 }} allowDecimals={false} />
+                <Tooltip />
+                <Bar dataKey="rejected" name="Quarantined" fill="#e11d48" radius={[4, 4, 0, 0]} />
+                <Bar dataKey="resolved" name="Resolved" fill="#059669" radius={[4, 4, 0, 0]} />
+              </BarChart>
+            </ResponsiveContainer>
+          )}
         </div>
       </Panel>
 
@@ -349,6 +403,14 @@ export function QuarantinePage({ embedded = false }: { embedded?: boolean }) {
             searchValue={recordsTable.search}
             onSearchChange={recordsTable.onSearchChange}
             searchPlaceholder="Search key, rule, error..."
+            tableFilter={{
+              columns: tableFilters.columns,
+              rules: tableFilters.rules,
+              onChange: (next) => {
+                tableFilters.setRules(next);
+                recordsTable.setPage(1);
+              },
+            }}
             viewMode={viewMode === 'grid' ? 'grid' : 'list'}
             onViewModeChange={(mode) => setViewMode(mode === 'grid' ? 'grid' : 'table')}
             filters={
@@ -393,10 +455,12 @@ export function QuarantinePage({ embedded = false }: { embedded?: boolean }) {
           ) : undefined
         }
       >
-        {records.length === 0 ? (
+        {loading && records.length === 0 ? (
+          <p className="px-4 py-10 text-center text-xs text-ink-muted">Loading quarantined records…</p>
+        ) : records.length === 0 ? (
           <EmptyState
             title="No quarantined records"
-            description="Isolated invalid rows from partial executions will appear here."
+            description="Isolated invalid rows from live pipeline executions will appear here."
             icon={ShieldAlert}
           />
         ) : viewMode === 'grid' ? (
@@ -599,9 +663,10 @@ export function QuarantinePage({ embedded = false }: { embedded?: boolean }) {
                         <span className="text-emerald-600">{String(ch.after)}</span>
                       </p>
                     ))}
-                    <p className="text-[10px] text-slate-400">
-                      {c.actorEmail} · {formatDateTime(c.createdAt, locale)}
-                    </p>
+                    <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-slate-400">
+                      <UserTag username={c.actorEmail} />
+                      <span>{formatDateTime(c.createdAt, locale)}</span>
+                    </div>
                   </div>
                 ))}
                 {selected.reprocessingHistory.map((h) => (

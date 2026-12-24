@@ -33,14 +33,21 @@ function protectedHandler(
   };
 }
 
+const ALL_PERMISSION_IDS = PERMISSIONS.map(p => p.id);
+
 rolesRouter.get('/roles/options', protectedHandler(async (_req, res, actor) => {
-  res.json({ roles: [...actor.catalog.values()].filter(r => actor.canGrant(r.id)) });
+  res.json({
+    roles: [...actor.catalog.values()]
+      .filter(r => actor.canGrant(r.id))
+      .map(r => (r.id === 'platform_admin' ? { ...r, permissions: ALL_PERMISSION_IDS } : r)),
+  });
 }, 'user:manage'));
 
 rolesRouter.get('/roles', protectedHandler(async (_req, res, actor) => {
   const accounts = await listUsers(actor.tenantScope);
   const roles = [...actor.catalog.values()].map(role => ({
     ...role,
+    permissions: role.id === 'platform_admin' ? ALL_PERMISSION_IDS : role.permissions,
     members: accounts.flatMap(u => {
       const member = { userId: u.id, username: u.username, displayName: u.displayName };
       return [
@@ -59,11 +66,13 @@ const saveRole = protectedHandler(async (req, res, actor) => {
   const parsed = roleInput.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0].message });
   const permissions = [...new Set(parsed.data.permissions)];
-  if (permissions.some(p => !PERMISSIONS.some(def => def.id === p) || (id !== 'platform_admin' && platformPermissions.has(p)))) {
-    return res.status(400).json({ error: 'Unknown or platform-only permission.' });
+  if (id === 'platform_admin') {
+    return res.status(403).json({
+      error: 'The built-in Administrator role is protected and always retains all application permissions.',
+    });
   }
-  if (id === 'platform_admin' && !['role:manage', 'user:manage'].every(p => permissions.includes(p))) {
-    return res.status(400).json({ error: 'Administrator access to roles and users is required.' });
+  if (permissions.some(p => !PERMISSIONS.some(def => def.id === p) || platformPermissions.has(p))) {
+    return res.status(400).json({ error: 'Unknown or platform-only permission.' });
   }
   const data = { ...parsed.data, permissions };
   const [role] = creating

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Gauge, Layers } from 'lucide-react';
 import { apiRequest } from '../../shared/api/client';
 import { DEMO_BENCHMARK_RUNS, DEMO_TENANT_QUOTAS } from '../../shared/api/demo-seed-phase11';
@@ -21,6 +21,8 @@ import {
   TableState,
   TableToolbar,
 } from '../../shared/ui/DataTable';
+import { TenantTag } from '../../shared/ui/EntityTags';
+import { useTableFilters } from '../../shared/ui/TableFilter';
 
 export function QuotasBenchmarksSection() {
   const { isLiveMode } = useApp();
@@ -56,11 +58,22 @@ export function QuotasBenchmarksSection() {
     void load();
   }, [load]);
 
+  const quotaFilterDefs = useMemo(
+    () => [
+      { id: 'tenant', label: 'Tenant', accessor: (q: TenantResourceQuotaDTO) => q.tenantName ?? `Tenant #${q.tenantId}` },
+      { id: 'pipelines', label: 'Max Pipelines', type: 'number' as const, accessor: (q: TenantResourceQuotaDTO) => q.maxConcurrentPipelines },
+      { id: 'workers', label: 'Workers', type: 'number' as const, accessor: (q: TenantResourceQuotaDTO) => q.workerCount },
+      { id: 'memory', label: 'Memory MB', type: 'number' as const, accessor: (q: TenantResourceQuotaDTO) => q.memoryLimitMb },
+    ],
+    [],
+  );
+  const quotaFilters = useTableFilters(quotas, quotaFilterDefs);
+
   const quotasTable = useTableState<
     TenantResourceQuotaDTO,
     'id' | 'tenant' | 'pipelines' | 'workers' | 'memory' | 'batch' | 'timeout'
   >({
-    rows: quotas,
+    rows: quotaFilters.filteredRows,
     searchText: (q) =>
       `${q.id} ${q.tenantId} ${q.tenantName ?? ''} ${q.maxConcurrentPipelines} ${q.workerCount} ${q.memoryLimitMb}`,
     sortValue: (q, key) => {
@@ -76,11 +89,22 @@ export function QuotasBenchmarksSection() {
     initialDir: 'asc',
   });
 
+  const benchmarkFilterDefs = useMemo(
+    () => [
+      { id: 'engine', label: 'Engine', accessor: (b: BenchmarkRunDTO) => b.engineLabel },
+      { id: 'driver', label: 'Driver', accessor: (b: BenchmarkRunDTO) => b.driver },
+      { id: 'compression', label: 'Compression', accessor: (b: BenchmarkRunDTO) => b.compression },
+      { id: 'rowsPerSec', label: 'Rows/s', type: 'number' as const, accessor: (b: BenchmarkRunDTO) => b.rowsPerSec },
+    ],
+    [],
+  );
+  const benchmarkFilters = useTableFilters(benchmarks, benchmarkFilterDefs);
+
   const benchmarksTable = useTableState<
     BenchmarkRunDTO,
     'id' | 'engine' | 'config' | 'timing' | 'rowsPerSec' | 'peakMem' | 'fileSize'
   >({
-    rows: benchmarks,
+    rows: benchmarkFilters.filteredRows,
     searchText: (b) =>
       `${b.id} ${b.engineLabel} ${b.suiteName} ${b.driver} ${b.compression} ${b.batchSize}`,
     sortValue: (b, key) => {
@@ -107,6 +131,14 @@ export function QuotasBenchmarksSection() {
             searchValue={quotasTable.search}
             onSearchChange={quotasTable.onSearchChange}
             searchPlaceholder="Search quotas..."
+            tableFilter={{
+              columns: quotaFilters.columns,
+              rules: quotaFilters.rules,
+              onChange: (next) => {
+                quotaFilters.setRules(next);
+                quotasTable.setPage(1);
+              },
+            }}
             viewMode={quotaViewMode === 'grid' ? 'grid' : 'list'}
             onViewModeChange={(mode) => setQuotaViewMode(mode === 'grid' ? 'grid' : 'table')}
             actions={<Layers className="w-4 h-4 text-ink-subtle" />}
@@ -154,9 +186,12 @@ export function QuotasBenchmarksSection() {
                 title={q.tenantName ?? `Tenant #${q.tenantId}`}
                 subtitle={`#${q.id}`}
                 meta={
-                  <p className="text-ink-muted tabular-nums">
-                    {q.maxConcurrentPipelines} pipelines · {q.workerCount} workers · {q.memoryLimitMb.toLocaleString()} MB
-                  </p>
+                  <div className="space-y-1.5">
+                    <TenantTag name={q.tenantName} tenantId={q.tenantId} />
+                    <p className="text-ink-muted tabular-nums">
+                      {q.maxConcurrentPipelines} pipelines · {q.workerCount} workers · {q.memoryLimitMb.toLocaleString()} MB
+                    </p>
+                  </div>
                 }
               />
             )))}
@@ -224,8 +259,8 @@ export function QuotasBenchmarksSection() {
             quotasTable.pageRows.map((q) => (
               <TableRow key={q.id}>
                 <TableIdCell id={q.id} />
-                <TableCell className="font-medium text-ink whitespace-nowrap">
-                  {q.tenantName ?? `Tenant #${q.tenantId}`}
+                <TableCell className="whitespace-nowrap">
+                  <TenantTag name={q.tenantName} tenantId={q.tenantId} />
                 </TableCell>
                 <TableCell align="end" mono className="whitespace-nowrap">
                   {q.maxConcurrentPipelines} / {q.maxConcurrentNodes}
@@ -258,6 +293,14 @@ export function QuotasBenchmarksSection() {
             searchValue={benchmarksTable.search}
             onSearchChange={benchmarksTable.onSearchChange}
             searchPlaceholder="Search benchmarks..."
+            tableFilter={{
+              columns: benchmarkFilters.columns,
+              rules: benchmarkFilters.rules,
+              onChange: (next) => {
+                benchmarkFilters.setRules(next);
+                benchmarksTable.setPage(1);
+              },
+            }}
             viewMode={benchViewMode === 'grid' ? 'grid' : 'list'}
             onViewModeChange={(mode) => setBenchViewMode(mode === 'grid' ? 'grid' : 'table')}
             actions={<Gauge className="w-4 h-4 text-ink-subtle" />}

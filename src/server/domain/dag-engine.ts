@@ -423,8 +423,8 @@ export function validatePipelineGraph(graph: PipelineGraphDef): GraphValidationR
  */
 export function autoLayoutGraph(graph: PipelineGraphDef): PipelineGraphDef {
   const validation = validatePipelineGraph(graph);
-  const xSpacing = 310;
-  const ySpacing = 140;
+  const xSpacing = 248;
+  const ySpacing = 104;
   const positioned = new Map<string, { x: number; y: number }>();
 
   if (validation.stages.length > 0) {
@@ -709,6 +709,7 @@ export function compileExecutionPlan(graph: PipelineGraphDef) {
           readOnly: node.config.readOnly !== false,
           whereFilter: node.config.whereFilter ?? '',
           watermarkColumn: node.config.watermarkColumn ?? '',
+          loadWindow: node.config.loadWindow ?? '',
           dateFrom: node.config.dateFrom ?? '',
           dateTo: node.config.dateTo ?? '',
           customSql: node.config.extractionMode === 'custom_sql' ? String(node.config.customSql ?? '') : '',

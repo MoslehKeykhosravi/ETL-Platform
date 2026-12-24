@@ -44,9 +44,9 @@ import {
   Rows3,
   ShieldAlert,
   ShieldCheck,
+  Shuffle,
   Sigma,
   SlidersHorizontal,
-  Sparkles,
   Split,
   Table2,
   Terminal,
@@ -143,7 +143,7 @@ export const COMPONENT_ICON_MAP: Record<string, IconComp> = {
 
 export const CATEGORY_ICON_MAP: Record<ComponentCategory, IconComp> = {
   sources: Database,
-  transformations: Sparkles,
+  transformations: Shuffle,
   data_quality: ShieldCheck,
   custom_code: Code2,
   destinations: HardDrive,

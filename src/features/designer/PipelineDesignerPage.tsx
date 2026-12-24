@@ -14,29 +14,24 @@ import {
 import '@xyflow/react/dist/style.css';
 import {
   ArrowLeft,
-  BrainCircuit,
   CalendarClock,
   CheckCircle2,
-  ChevronDown,
-  ChevronRight,
   Copy,
-  Database,
+  Cpu,
   Eye,
   GitBranch,
   History,
+  Layers,
   LayoutGrid,
+  Loader2,
   Play,
   Redo2,
   Save,
-  Search,
   ShieldCheck,
   Undo2,
 } from 'lucide-react';
 import {
-  CATEGORY_LABELS,
-  COMPONENT_REGISTRY,
   getComponentById,
-  type ComponentCategory,
   type EtlComponentDefinition,
 } from '../../server/domain/component-registry';
 import {
@@ -45,46 +40,28 @@ import {
   validatePipelineGraph,
   type GraphValidationIssue,
   type PipelineEdgeDef,
+  type PipelineGraphDef,
   type PipelineNodeDef,
 } from '../../server/domain/dag-engine';
 import { apiRequest } from '../../shared/api/client';
 import { useApp } from '../../shared/lib/app-context';
 import type { ConnectionDTO, DiscoveryObjectType, ExecutionDTO, PipelineDTO } from '../../shared/types/platform';
+import type { PipelineTemplate } from '../../shared/lib/pipeline-phase3';
 import { CreatePipelineDialog } from '../pipelines/CreatePipelineDialog';
+import { PipelineTemplatesDialog } from '../pipelines/PipelineTemplatesDialog';
 import { Button } from '../../shared/ui/Button';
 import { ActionIconButton, AddActionButton } from '../../shared/ui/DataTable';
-import { ObjectTypeIcon } from '../../shared/ui/ConnectorIcon';
 import { Dialog } from '../../shared/ui/Dialog';
-import { PIPELINE_ROLE_TONES, SEMANTIC_TONES } from '../../shared/ui/semantic-colors';
 import { StatusLabel } from '../../shared/ui/StatusLabel';
-import {
-  CATEGORY_ICON_MAP,
-  PipelineComponentIcon,
-} from './component-icons';
+import { PipelineComponentIcon } from './component-icons';
 import {
   DESIGNER_NODE_TYPES,
   type DesignerFlowNode,
 } from './designer-nodes';
+import { DesignerAiSidebar } from './DesignerAiSidebar';
+import { DesignerComponentsMenu } from './DesignerComponentsMenu';
 import { NodeConfigPanel } from './NodeConfigPanel';
 import { ScheduleModal } from './ScheduleModal';
-
-const CATEGORY_ORDER: ComponentCategory[] = [
-  'sources',
-  'transformations',
-  'data_quality',
-  'custom_code',
-  'destinations',
-  'utilities',
-];
-
-const INITIAL_COLLAPSED: Record<string, boolean> = {
-  sources: false,
-  transformations: false,
-  data_quality: false,
-  custom_code: false,
-  destinations: false,
-  utilities: false,
-};
 
 function toFlowNode(n: PipelineNodeDef): DesignerFlowNode {
   const def = getComponentById(n.componentId);
@@ -141,9 +118,9 @@ export function PipelineDesignerPage() {
     navigate,
     locale,
     activeTenantId,
+    accessibleTenants,
     pendingDesignerPipelineId,
     clearPendingDesignerPipelineId,
-    openMeridianAi,
     can,
     canAccessRoute,
   } = useApp();
@@ -154,22 +131,28 @@ export function PipelineDesignerPage() {
   const [pipelines, setPipelines] = useState<PipelineDTO[]>([]);
   const [connections, setConnections] = useState<ConnectionDTO[]>([]);
   const [selectedPipelineId, setSelectedPipelineId] = useState<number | null>(null);
+  const [loadingContext, setLoadingContext] = useState(true);
+  const [loadingGraph, setLoadingGraph] = useState(false);
   const [nodes, setNodes, onNodesChange] = useNodesState<DesignerFlowNode>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
-  const [search, setSearch] = useState('');
-  const [expanded, setExpanded] = useState<Record<string, boolean>>(INITIAL_COLLAPSED);
+  const [componentsMenuOpen, setComponentsMenuOpen] = useState(false);
+  const [aiSidebarOpen, setAiSidebarOpen] = useState(false);
   const [issues, setIssues] = useState<GraphValidationIssue[]>([]);
   const [execStatus, setExecStatus] = useState<string>('draft');
   const [scheduleOpen, setScheduleOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [previewOpen, setPreviewOpen] = useState(false);
-  const [addSourceOpen, setAddSourceOpen] = useState(false);
   const [newPipelineOpen, setNewPipelineOpen] = useState(false);
+  const [createSeed, setCreateSeed] = useState<{ name?: string; description?: string; templateId?: string | null }>({});
+  const [templatesOpen, setTemplatesOpen] = useState(false);
   const [undoStack, setUndoStack] = useState<Array<{ nodes: DesignerFlowNode[]; edges: Edge[] }>>([]);
   const [redoStack, setRedoStack] = useState<Array<{ nodes: DesignerFlowNode[]; edges: Edge[] }>>([]);
   const clipboardRef = useRef<DesignerFlowNode | null>(null);
   const rfInstance = useRef<ReactFlowInstance<DesignerFlowNode, Edge> | null>(null);
+  const contextReqRef = useRef(0);
+  const graphReqRef = useRef(0);
+  const lastTenantRef = useRef<typeof activeTenantId>(activeTenantId);
 
   const selectedPipeline = pipelines.find((p) => p.id === selectedPipelineId) ?? null;
   const selectedNode = nodes.find((n) => n.id === selectedNodeId) ?? null;
@@ -179,17 +162,21 @@ export function PipelineDesignerPage() {
   }, [nodes, edges]);
 
   const loadPipelineGraph = useCallback(async (pid: number | null) => {
+    const reqId = ++graphReqRef.current;
+    setNodes([]);
+    setEdges([]);
+    setSelectedNodeId(null);
+    setIssues([]);
     if (!pid) {
-      setNodes([]);
-      setEdges([]);
-      setSelectedNodeId(null);
-      setIssues([]);
+      setLoadingGraph(false);
       return;
     }
+    setLoadingGraph(true);
     try {
       const res = await apiRequest<{
         graph: { nodes: PipelineNodeDef[]; edges: PipelineEdgeDef[] } | null;
       }>(`/pipelines/${pid}/graph`);
+      if (reqId !== graphReqRef.current) return;
       if (res.graph && res.graph.nodes.length > 0) {
         setNodes(res.graph.nodes.map(toFlowNode));
         setEdges(
@@ -202,12 +189,23 @@ export function PipelineDesignerPage() {
       setSelectedNodeId(null);
       setIssues([]);
     } catch {
+      if (reqId !== graphReqRef.current) return;
       setNodes([]);
       setEdges([]);
+    } finally {
+      if (reqId === graphReqRef.current) {
+        setLoadingGraph(false);
+      }
     }
   }, [setNodes, setEdges]);
 
   const loadContext = useCallback(async (preferredPipelineId?: number | null) => {
+    const reqId = ++contextReqRef.current;
+    setLoadingContext(true);
+    setNodes([]);
+    setEdges([]);
+    setSelectedNodeId(null);
+    setIssues([]);
     try {
       const tenantQuery =
         typeof activeTenantId === 'number' ? `?tenantId=${activeTenantId}` : '';
@@ -215,6 +213,7 @@ export function PipelineDesignerPage() {
         apiRequest<{ pipelines: PipelineDTO[] }>(`/pipelines${tenantQuery}`),
         apiRequest<{ connections: ConnectionDTO[] }>(`/connections${tenantQuery}`),
       ]);
+      if (reqId !== contextReqRef.current) return;
       setPipelines(pRes.pipelines);
       setConnections(cRes.connections);
       const target =
@@ -226,9 +225,14 @@ export function PipelineDesignerPage() {
       setExecStatus(found?.lastExecutionStatus || found?.status || 'draft');
       await loadPipelineGraph(target);
     } catch (err) {
+      if (reqId !== contextReqRef.current) return;
       notify(err instanceof Error ? err.message : 'Failed to load designer context.', 'error');
+    } finally {
+      if (reqId === contextReqRef.current) {
+        setLoadingContext(false);
+      }
     }
-  }, [activeTenantId, loadPipelineGraph, notify]);
+  }, [activeTenantId, loadPipelineGraph, notify, setEdges, setNodes]);
 
   const handledPendingRef = useRef<number | null>(null);
   const initialLoadDoneRef = useRef(false);
@@ -237,15 +241,22 @@ export function PipelineDesignerPage() {
     if (pendingDesignerPipelineId && handledPendingRef.current !== pendingDesignerPipelineId) {
       handledPendingRef.current = pendingDesignerPipelineId;
       initialLoadDoneRef.current = true;
+      lastTenantRef.current = activeTenantId;
       clearPendingDesignerPipelineId();
       void loadContext(pendingDesignerPipelineId);
       return;
     }
     if (!initialLoadDoneRef.current) {
       initialLoadDoneRef.current = true;
+      lastTenantRef.current = activeTenantId;
+      void loadContext();
+      return;
+    }
+    if (lastTenantRef.current !== activeTenantId) {
+      lastTenantRef.current = activeTenantId;
       void loadContext();
     }
-  }, [loadContext, pendingDesignerPipelineId, clearPendingDesignerPipelineId]);
+  }, [activeTenantId, loadContext, pendingDesignerPipelineId, clearPendingDesignerPipelineId]);
 
   const onConnect = useCallback(
     (conn: Connection) => {
@@ -259,7 +270,13 @@ export function PipelineDesignerPage() {
     [pushHistory, notify, setEdges],
   );
 
-  const addComponentNode = (comp: EtlComponentDefinition, position?: { x: number; y: number }) => {
+  const addComponentNode = (
+    comp: EtlComponentDefinition,
+    position?: { x: number; y: number },
+    initialConfig?: Record<string, unknown>,
+    customLabel?: string,
+    connectionMeta?: { connectionName?: string | null; connectionType?: string | null },
+  ) => {
     pushHistory();
     const id = `n_${comp.id}_${Date.now().toString(36)}`;
     const pos = position ?? {
@@ -270,15 +287,54 @@ export function PipelineDesignerPage() {
     const newNode = toFlowNode({
       id,
       componentId: comp.id,
-      label: comp.name,
+      label: customLabel ?? comp.name,
       category: comp.category,
       position: pos,
       config: isConnectorSource
-        ? { ...comp.defaultConfig, _sourceSetup: true }
-        : { ...comp.defaultConfig },
+        ? { ...comp.defaultConfig, _sourceSetup: true, ...(initialConfig ?? {}) }
+        : { ...comp.defaultConfig, ...(initialConfig ?? {}) },
     });
+    if (connectionMeta?.connectionName) newNode.data.connectionName = connectionMeta.connectionName;
+    if (connectionMeta?.connectionType) newNode.data.connectionType = connectionMeta.connectionType;
     setNodes((prev) => [...prev, newNode]);
     setSelectedNodeId(id);
+  };
+
+  const handleSelectSourceConnection = (
+    connection: ConnectionDTO,
+    comp: EtlComponentDefinition,
+  ) => {
+    addComponentNode(
+      comp,
+      undefined,
+      {
+        connectionId: String(connection.id),
+        database: connection.databaseName ?? '',
+        schema: '',
+        table: '',
+        _sourceSetup: true,
+      },
+      connection.name,
+      { connectionName: connection.name, connectionType: connection.type },
+    );
+  };
+
+  const handleSelectDestinationConnection = (
+    connection: ConnectionDTO,
+    comp: EtlComponentDefinition,
+  ) => {
+    addComponentNode(
+      comp,
+      undefined,
+      {
+        connectionId: String(connection.id),
+        database: connection.databaseName ?? '',
+        schema: '',
+        table: '',
+      },
+      connection.name,
+      { connectionName: connection.name, connectionType: connection.type },
+    );
   };
 
   const handleAddSourceObjects = (
@@ -591,19 +647,43 @@ export function PipelineDesignerPage() {
     return () => window.removeEventListener('keydown', onKeyDown);
   });
 
-  const hasSearch = search.trim().length > 0;
-  const groupedPalette = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return CATEGORY_ORDER.map((cat) => ({
-      category: cat,
-      label: CATEGORY_LABELS[cat],
-      items: COMPONENT_REGISTRY.filter((c) => {
-        if (c.category !== cat) return false;
-        if (!q) return true;
-        return c.name.toLowerCase().includes(q) || c.shortDescription.toLowerCase().includes(q);
-      }),
-    })).filter((g) => g.items.length > 0);
-  }, [search]);
+  const toggleComponentsMenu = () => {
+    setComponentsMenuOpen((prev) => !prev);
+  };
+
+  const effectiveTenantId =
+    selectedPipeline?.tenantId ??
+    (typeof activeTenantId === 'number' ? activeTenantId : accessibleTenants[0]?.id);
+
+  const handleApplyAiGraph = useCallback(
+    (graph: PipelineGraphDef, label?: string) => {
+      if (!graph.nodes || graph.nodes.length === 0) {
+        notify('The proposed pipeline contains no nodes.', 'warning');
+        return;
+      }
+      pushHistory();
+      const laidOut = autoLayoutGraph({ nodes: graph.nodes, edges: graph.edges ?? [] });
+      setNodes(laidOut.nodes.map(toFlowNode));
+      setEdges(
+        laidOut.edges.map((e) => ({
+          id: e.id,
+          source: e.source,
+          target: e.target,
+          sourceHandle: e.sourceHandle,
+          targetHandle: e.targetHandle,
+          label: e.label,
+        })),
+      );
+      setSelectedNodeId(null);
+      setIssues([]);
+      setTimeout(() => rfInstance.current?.fitView({ padding: 0.16 }), 60);
+      notify(
+        `Applied ${label ? `"${label}"` : 'proposed pipeline'} (${laidOut.nodes.length} nodes) to the designer canvas.`,
+        'success',
+      );
+    },
+    [notify, pushHistory, setEdges, setNodes],
+  );
 
   const scopedConnections = useMemo(() => {
     if (selectedPipeline?.tenantId) {
@@ -638,19 +718,13 @@ export function PipelineDesignerPage() {
     });
   }, [nodes, connections]);
 
-  const legendItems: Array<{ category: ComponentCategory; label: string }> = [
-    { category: 'sources', label: 'Source' },
-    { category: 'destinations', label: 'Destination' },
-    { category: 'transformations', label: 'Transformation' },
-    { category: 'data_quality', label: 'Data Quality' },
-    { category: 'custom_code', label: 'Custom Code' },
-  ];
+
 
   return (
-    <div className="flex flex-col h-[calc(100vh-140px)] min-h-[600px] rounded-[var(--gradian-radius-card)] border border-line bg-surface soft-surface-card overflow-hidden">
+    <div className="flex-1 min-h-0 w-full min-w-0 flex flex-col rounded-[var(--gradian-radius-card)] border border-line bg-surface soft-surface-card overflow-hidden">
       {/* Top Toolbar */}
-      <div className="px-3 py-2 border-b border-line flex flex-wrap items-center justify-between gap-2 bg-surface-subtle">
-        <div className="flex items-center gap-2 min-w-0 shrink-0">
+      <div className="px-3 py-2 border-b border-line flex flex-wrap items-center justify-between gap-2 bg-surface-subtle shrink-0">
+        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
           <ActionIconButton
             label={locale === 'fa' ? 'بازگشت به پایپ‌لاین‌ها' : 'Back to pipelines'}
             onClick={() => navigate('pipelines')}
@@ -659,7 +733,7 @@ export function PipelineDesignerPage() {
           </ActionIconButton>
           <select
             aria-label="Select pipeline"
-            className="h-[var(--gradian-control-h-sm)] rounded-[var(--gradian-radius-sm)] border border-line bg-surface px-2.5 text-[length:var(--gradian-fs-input)] font-semibold text-ink max-w-[220px] truncate focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500/30"
+            className="h-[var(--gradian-control-h-sm)] rounded-[var(--gradian-radius-sm)] border border-line bg-surface px-2.5 text-[length:var(--gradian-fs-input)] font-semibold text-ink max-w-[200px] truncate focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500/30"
             value={selectedPipelineId ?? ''}
             onChange={(e) => {
               const pid = e.target.value ? Number(e.target.value) : null;
@@ -670,7 +744,7 @@ export function PipelineDesignerPage() {
             }}
           >
             {pipelines.length === 0 ? (
-              <option value="">No pipelines yet</option>
+              <option value="">{loadingContext ? 'Loading pipelines…' : 'No pipelines yet'}</option>
             ) : (
               pipelines.map((p) => (
                 <option key={p.id} value={p.id}>
@@ -679,41 +753,35 @@ export function PipelineDesignerPage() {
               ))
             )}
           </select>
-          <AddActionButton
-            icon={GitBranch}
-            label="New Pipeline"
-            onClick={() => setNewPipelineOpen(true)}
-            className="shrink-0"
-          />
           {selectedPipeline && (
-            <span className="shrink-0 whitespace-nowrap flex items-center gap-1.5">
-              <span className="hidden 2xl:inline font-mono text-[length:var(--gradian-fs-meta)] text-ink-muted">
-                {selectedPipeline.code}
+            <>
+              <button
+                type="button"
+                data-components-menu-trigger="true"
+                onClick={toggleComponentsMenu}
+                title="Components"
+                aria-label="Components"
+                aria-expanded={componentsMenuOpen}
+                aria-haspopup="dialog"
+                className={`inline-flex items-center justify-center w-[var(--gradian-control-h-sm)] h-[var(--gradian-control-h-sm)] rounded-[var(--gradian-radius-sm)] border transition-colors duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500/35 shrink-0 ${
+                  componentsMenuOpen
+                    ? 'border-[var(--gradian-primary-border)] bg-accent-soft text-accent-ink ring-2 ring-violet-500/20'
+                    : 'border-line bg-surface text-ink-secondary hover:text-ink hover:bg-surface-hover hover:border-line-strong'
+                }`}
+              >
+                <Cpu className="w-4 h-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+              </button>
+              <span className="shrink-0 whitespace-nowrap flex items-center gap-1.5 ms-1">
+                <span className="hidden 2xl:inline font-mono text-[length:var(--gradian-fs-meta)] text-ink-muted">
+                  {selectedPipeline.code}
+                </span>
+                {execStatus.toLowerCase() !== 'draft' && <StatusLabel status={execStatus} />}
               </span>
-              <StatusLabel status={execStatus} />
-            </span>
+            </>
           )}
         </div>
 
         <div className="flex flex-wrap xl:flex-nowrap items-center gap-1 shrink-0">
-          {canUseAi && (
-            <Button
-              size="sm"
-              variant="outlineAccent"
-              onClick={() => openMeridianAi({ pipelineId: selectedPipelineId })}
-              className="px-2.5 whitespace-nowrap"
-            >
-              <BrainCircuit className="w-3.5 h-3.5" strokeWidth={1.65} />
-              Meridian AI
-            </Button>
-          )}
-          {canWrite && (
-            <AddActionButton
-              icon={Database}
-              label="Add Source"
-              onClick={() => setAddSourceOpen(true)}
-            />
-          )}
           <Button size="sm" variant="ghost" onClick={handleUndo} disabled={undoStack.length === 0} title="Undo (Ctrl+Z)" className="px-2">
             <Undo2 className="w-3.5 h-3.5" strokeWidth={1.65} />
           </Button>
@@ -723,6 +791,21 @@ export function PipelineDesignerPage() {
           <Button size="sm" variant="ghost" onClick={handleAutoLayout} title="Auto Layout" className="px-2 whitespace-nowrap">
             <LayoutGrid className="w-3.5 h-3.5" strokeWidth={1.65} />
             Layout
+          </Button>
+          <Button
+            size="sm"
+            variant="secondary"
+            onClick={() => setTemplatesOpen(true)}
+            title="Pipeline Templates"
+            aria-label="Pipeline Templates"
+            className={`px-2.5 whitespace-nowrap ${
+              templatesOpen
+                ? '!border-[var(--gradian-primary-border)] !bg-accent-soft !text-accent-ink ring-2 ring-violet-500/20'
+                : ''
+            }`}
+          >
+            <Layers className="w-3.5 h-3.5" strokeWidth={1.65} aria-hidden="true" />
+            Template
           </Button>
           <Button size="sm" variant="secondary" onClick={handleValidate} className="px-2.5 whitespace-nowrap">
             <ShieldCheck className="w-3.5 h-3.5" strokeWidth={1.65} />
@@ -757,111 +840,18 @@ export function PipelineDesignerPage() {
         </div>
       </div>
 
-      {/* Semantic Role & Object Legend Bar */}
-      <div className="px-4 py-1.5 border-b border-line-subtle bg-surface flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-[11px] text-ink-muted">
-        <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1">
-          <span className="font-semibold text-ink-subtle uppercase tracking-wider text-[10px]">
-            Legend
-          </span>
-          {legendItems.map((item) => {
-            const tone = SEMANTIC_TONES[PIPELINE_ROLE_TONES[item.category]];
-            return (
-              <span key={item.category} className="inline-flex items-center gap-1.5 whitespace-nowrap">
-                <span className={`w-2 h-2 rounded-full ${tone.dot}`} aria-hidden="true" />
-                <span className="font-medium text-ink-secondary">{item.label}</span>
-              </span>
-            );
-          })}
-        </div>
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-ink-subtle">
-          <span className="inline-flex items-center gap-1 whitespace-nowrap">
-            <ObjectTypeIcon objectType="table" className="w-3 h-3" />
-            Table
-          </span>
-          <span className="inline-flex items-center gap-1 whitespace-nowrap">
-            <ObjectTypeIcon objectType="view" className="w-3 h-3" />
-            View
-          </span>
-          <span className="inline-flex items-center gap-1 whitespace-nowrap">
-            <ObjectTypeIcon objectType="stored_procedure" className="w-3 h-3" />
-            Stored Procedure
-          </span>
-        </div>
-      </div>
-
-      {/* Main 3-pane Workspace */}
-      <div className="flex-1 flex min-h-0">
-        {/* Left Component Palette */}
-        <aside className="hidden md:flex w-[248px] shrink-0 border-e border-line-subtle flex-col bg-surface">
-          <div className="p-2.5 border-b border-line-subtle">
-            <div className="relative">
-              <Search className="w-3.5 h-3.5 text-ink-subtle absolute start-2.5 top-1/2 -translate-y-1/2" strokeWidth={1.65} />
-              <input
-                type="text"
-                placeholder="Search components..."
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                className="w-full h-[var(--gradian-control-h-sm)] ps-8 pe-2.5 rounded-[var(--gradian-radius-sm)] border border-line bg-surface-subtle text-[length:var(--gradian-fs-input)] text-ink placeholder:text-ink-subtle focus:outline-none focus:border-[var(--gradian-primary-border)] focus:ring-2 focus:ring-violet-500/20"
-              />
-            </div>
-          </div>
-
-          <div className="flex-1 overflow-y-auto p-2 space-y-1">
-            {groupedPalette.map((group) => {
-              const isOpen = hasSearch ? true : Boolean(expanded[group.category]);
-              const CatIcon = CATEGORY_ICON_MAP[group.category];
-              return (
-                <div key={group.category}>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setExpanded((prev) => ({ ...prev, [group.category]: !isOpen }))
-                    }
-                    className="w-full flex items-center justify-between px-2 py-1.5 text-[length:var(--gradian-fs-table-head)] font-semibold uppercase tracking-wide text-ink-muted hover:text-ink cursor-pointer rounded-md hover:bg-surface-subtle transition-colors"
-                  >
-                    <span className="inline-flex items-center gap-1.5">
-                      <CatIcon className="w-3.5 h-3.5 shrink-0 text-ink-subtle" strokeWidth={1.65} />
-                      {group.label} ({group.items.length})
-                    </span>
-                    {isOpen ? (
-                      <ChevronDown className="w-3 h-3" strokeWidth={1.65} />
-                    ) : (
-                      <ChevronRight className="w-3 h-3 rtl:rotate-180" strokeWidth={1.65} />
-                    )}
-                  </button>
-                  {isOpen && (
-                    <div className="space-y-1 mt-0.5 mb-2">
-                      {group.items.map((comp) => (
-                        <div
-                          key={comp.id}
-                          draggable
-                          onDragStart={(e) =>
-                            e.dataTransfer.setData('application/meridian-component', comp.id)
-                          }
-                          onClick={() => addComponentNode(comp)}
-                          className="group px-2.5 py-2 rounded-[var(--gradian-radius-sm)] border border-line-subtle bg-surface hover:border-[var(--gradian-primary-border)] hover:bg-accent-soft cursor-grab active:cursor-grabbing transition-colors flex items-start gap-2.5"
-                        >
-                          <PipelineComponentIcon
-                            componentId={comp.id}
-                            category={comp.category}
-                            size="sm"
-                            className="mt-0.5"
-                          />
-                          <div className="min-w-0">
-                            <p className="text-[length:var(--gradian-fs-table-body)] font-medium text-ink truncate group-hover:text-accent-ink">
-                              {comp.name}
-                            </p>
-                            <p className="text-[length:var(--gradian-fs-badge)] text-ink-subtle line-clamp-1">{comp.shortDescription}</p>
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        </aside>
+      {/* Main Workspace: Collapsible Meridian AI Sidebar + Canvas + Config Panel */}
+      <div className="flex-1 flex min-h-0 min-w-0 overflow-hidden">
+        {canUseAi && (
+          <DesignerAiSidebar
+            open={aiSidebarOpen}
+            onToggleOpen={() => setAiSidebarOpen((prev) => !prev)}
+            pipelineId={selectedPipelineId}
+            pipelineName={selectedPipeline?.name ?? null}
+            tenantId={effectiveTenantId}
+            onApplyGraphToCanvas={handleApplyAiGraph}
+          />
+        )}
 
         {/* React Flow Canvas */}
         <div
@@ -895,23 +885,80 @@ export function PipelineDesignerPage() {
             />
           </ReactFlow>
 
-          {nodes.length === 0 && (
-            <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-6">
-              <div className="pointer-events-auto max-w-sm text-center rounded-[var(--gradian-radius-card)] border border-dashed border-line bg-surface/95 soft-surface-card px-6 py-5 space-y-3">
-                <div>
-                  <p className="text-[length:var(--gradian-fs-card-title)] font-semibold text-ink">
-                    {selectedPipeline ? 'Start building your pipeline' : 'Create your first pipeline'}
-                  </p>
-                  <p className="text-[length:var(--gradian-fs-table-body)] text-ink-muted mt-1">
-                    {selectedPipeline
-                      ? 'Click "Add Source" to pick a data source and add tables, views, or stored procedures directly to the canvas.'
-                      : 'Click "New Pipeline" in the toolbar to create a pipeline in your active tenant.'}
-                  </p>
-                </div>
-                {selectedPipeline && (
-                  <AddActionButton icon={Database} label="Add Source" onClick={() => setAddSourceOpen(true)} />
-                )}
+          <DesignerComponentsMenu
+            open={componentsMenuOpen}
+            onClose={() => setComponentsMenuOpen(false)}
+            connections={scopedConnections}
+            onSelectSourceConnection={handleSelectSourceConnection}
+            onSelectDestinationConnection={handleSelectDestinationConnection}
+            onSelectComponent={(comp) => addComponentNode(comp)}
+            onCreateConnection={() => navigate('connections')}
+          />
+
+          {(loadingContext || loadingGraph) && (
+            <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-canvas/60 backdrop-blur-[1px]">
+              <div className="inline-flex items-center gap-2 rounded-[var(--gradian-radius-sm)] border border-line bg-surface/95 px-3.5 py-2 text-xs text-ink-muted shadow-xs">
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-accent-ink" strokeWidth={1.75} aria-hidden="true" />
+                <span>{locale === 'fa' ? 'در حال بارگذاری پایپ‌لاین…' : 'Loading pipeline…'}</span>
               </div>
+            </div>
+          )}
+
+          {!loadingContext && !loadingGraph && nodes.length === 0 && (
+            <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-6">
+              {selectedPipeline ? (
+                <div className="pointer-events-auto max-w-sm text-center rounded-[var(--gradian-radius-card)] border border-dashed border-line bg-surface/95 soft-surface-card px-6 py-5 space-y-3">
+                  <div>
+                    <p className="text-[length:var(--gradian-fs-card-title)] font-semibold text-ink">
+                      Start building your pipeline
+                    </p>
+                    <p className="text-[length:var(--gradian-fs-table-body)] text-ink-muted mt-1">
+                      Open Components to add connections or transforms, or pick a saved template.
+                    </p>
+                  </div>
+                  <div className="flex items-center justify-center">
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => setComponentsMenuOpen(true)}
+                    >
+                      <Cpu className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                      Components
+                    </Button>
+                  </div>
+                </div>
+              ) : (
+                <div className="pointer-events-auto max-w-xs text-center rounded-[var(--gradian-radius-card)] border border-dashed border-line bg-surface/95 soft-surface-card px-7 py-6 space-y-4">
+                  <p className="text-[length:var(--gradian-fs-card-title)] font-semibold text-ink">
+                    Create your first pipeline
+                  </p>
+                  <div className="flex items-center justify-center gap-2">
+                    <AddActionButton
+                      icon={GitBranch}
+                      label="New Pipeline"
+                      onClick={() => {
+                        setCreateSeed({});
+                        setNewPipelineOpen(true);
+                      }}
+                    />
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => setTemplatesOpen(true)}
+                      title="Pipeline Templates"
+                      aria-label="Pipeline Templates"
+                      className={`px-2.5 whitespace-nowrap ${
+                        templatesOpen
+                          ? '!border-[var(--gradian-primary-border)] !bg-accent-soft !text-accent-ink ring-2 ring-violet-500/20'
+                          : ''
+                      }`}
+                    >
+                      <Layers className="w-3.5 h-3.5" strokeWidth={1.65} aria-hidden="true" />
+                      Template
+                    </Button>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
@@ -947,42 +994,31 @@ export function PipelineDesignerPage() {
         )}
       </div>
 
-      {/* Add Source Component Selector */}
-      <Dialog
-        open={addSourceOpen}
-        title="Add Source"
-        description="Select a source type to add to the pipeline, then choose its connection, database, and tables, views, or stored procedures."
-        onClose={() => setAddSourceOpen(false)}
-        maxWidthClass="max-w-2xl"
-      >
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-          {COMPONENT_REGISTRY.filter((c) => c.category === 'sources').map((comp) => (
-            <button
-              key={comp.id}
-              type="button"
-              onClick={() => {
-                addComponentNode(comp);
-                setAddSourceOpen(false);
-              }}
-              className="group text-start p-3 rounded-[14px] border border-line bg-surface hover:border-[var(--gradian-primary-border)] hover:bg-accent-soft transition-colors cursor-pointer flex items-start gap-2.5"
-            >
-              <PipelineComponentIcon componentId={comp.id} category="sources" size="md" className="mt-0.5" />
-              <div className="min-w-0">
-                <p className="text-[length:var(--gradian-fs-table-body)] font-semibold text-ink group-hover:text-accent-ink">
-                  {comp.name}
-                </p>
-                <p className="text-[length:var(--gradian-fs-meta)] text-ink-muted line-clamp-2 mt-0.5">
-                  {comp.shortDescription}
-                </p>
-              </div>
-            </button>
-          ))}
-        </div>
-      </Dialog>
+
+
+      <PipelineTemplatesDialog
+        open={templatesOpen}
+        onClose={() => setTemplatesOpen(false)}
+        onSelectTemplate={(tpl: PipelineTemplate) => {
+          setCreateSeed({
+            name: tpl.name,
+            description: tpl.summary,
+            templateId: tpl.id,
+          });
+          setTemplatesOpen(false);
+          setNewPipelineOpen(true);
+          notify(`Loaded template "${tpl.name}". Confirm the pipeline name and tenant to create it.`, 'info');
+        }}
+      />
 
       <CreatePipelineDialog
         open={newPipelineOpen}
-        onClose={() => setNewPipelineOpen(false)}
+        initial={createSeed}
+        initialTemplateId={createSeed.templateId}
+        onClose={() => {
+          setNewPipelineOpen(false);
+          setCreateSeed({});
+        }}
         onCreated={(pipeline) => loadContext(pipeline.id)}
       />
 

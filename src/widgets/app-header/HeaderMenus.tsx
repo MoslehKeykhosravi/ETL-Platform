@@ -19,7 +19,15 @@ import { useApp } from '../../shared/lib/app-context';
 import { apiRequest } from '../../shared/api/client';
 import type { NotificationCategory, NotificationFeedItemDTO } from '../../shared/types/platform';
 import type { RouteId } from '../../shared/config/navigation';
-import { NOTIFICATIONS_CHANGED_EVENT, notifyNotificationsChanged } from '../../shared/lib/notification-events';
+import {
+  NOTIFICATIONS_CHANGED_EVENT,
+  getCachedNotificationFeed,
+  getNotificationCacheKey,
+  markCachedNotificationsRead,
+  notifyNotificationsChanged,
+  setCachedNotificationFeed,
+  type NotificationsChangedDetail,
+} from '../../shared/lib/notification-events';
 
 type CategoryFilter = 'all' | NotificationCategory;
 
@@ -72,21 +80,39 @@ function formatRelative(ts: string, locale: string): string {
 }
 
 export function NotificationBellDropdown() {
-  const { locale, navigate, activeTenantId, isLiveMode, user } = useApp();
+  const { locale, navigate, activeTenantId, isLiveMode, user, notify } = useApp();
   const [open, setOpen] = useState(false);
   const [category, setCategory] = useState<CategoryFilter>('all');
-  const [items, setItems] = useState<NotificationFeedItemDTO[]>([]);
-  const [unreadCount, setUnreadCount] = useState(0);
+  const initialCache = isLiveMode && user ? getCachedNotificationFeed(activeTenantId) : null;
+  const [items, setItems] = useState<NotificationFeedItemDTO[]>(() => initialCache?.items ?? []);
+  const [unreadCount, setUnreadCount] = useState(() => initialCache?.unreadCount ?? 0);
   const [loading, setLoading] = useState(false);
+  const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [refreshingItemId, setRefreshingItemId] = useState<string | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
 
-  const fetchFeed = useCallback(async () => {
+  useEffect(() => {
     if (!isLiveMode || !user) {
       setItems([]);
       setUnreadCount(0);
       return;
     }
-    setLoading(true);
+    const cached = getCachedNotificationFeed(activeTenantId);
+    if (cached) {
+      setItems(cached.items);
+      setUnreadCount(cached.unreadCount);
+    }
+  }, [activeTenantId, isLiveMode, user]);
+
+  const fetchFeed = useCallback(async (opts?: { silent?: boolean }) => {
+    if (!isLiveMode || !user) {
+      setItems([]);
+      setUnreadCount(0);
+      return;
+    }
+    if (!opts?.silent) {
+      setLoading(true);
+    }
     try {
       const qs =
         typeof activeTenantId === 'number'
@@ -96,29 +122,47 @@ export function NotificationBellDropdown() {
         items?: NotificationFeedItemDTO[];
         unreadCount?: number;
       }>(`/notifications/feed${qs}`);
-      setItems(Array.isArray(data.items) ? data.items : []);
-      setUnreadCount(typeof data.unreadCount === 'number' ? data.unreadCount : 0);
+      const nextItems = Array.isArray(data.items) ? data.items : [];
+      const nextUnread =
+        typeof data.unreadCount === 'number'
+          ? data.unreadCount
+          : nextItems.filter((it) => !it.read).length;
+      setItems(nextItems);
+      setUnreadCount(nextUnread);
+      setCachedNotificationFeed(activeTenantId, nextItems, nextUnread);
     } catch {
       // Quietly fail header polling
     } finally {
-      setLoading(false);
+      if (!opts?.silent) {
+        setLoading(false);
+      }
     }
   }, [activeTenantId, isLiveMode, user]);
 
   useEffect(() => {
-    void fetchFeed();
+    void fetchFeed({ silent: Boolean(getCachedNotificationFeed(activeTenantId)) });
     const timer = window.setInterval(() => {
-      void fetchFeed();
+      void fetchFeed({ silent: true });
     }, 20000);
-    const onChanged = () => {
-      void fetchFeed();
+    const onChanged = (event: Event) => {
+      const detail = (event as CustomEvent<NotificationsChangedDetail>).detail;
+      const myKey = getNotificationCacheKey(activeTenantId);
+      if (detail?.cacheKey && detail.cacheKey !== myKey) return;
+      const cached = getCachedNotificationFeed(activeTenantId);
+      if (cached) {
+        setItems(cached.items);
+        setUnreadCount(cached.unreadCount);
+      }
+      if (!detail?.skipFetch) {
+        void fetchFeed({ silent: true });
+      }
     };
     window.addEventListener(NOTIFICATIONS_CHANGED_EVENT, onChanged);
     return () => {
       window.clearInterval(timer);
       window.removeEventListener(NOTIFICATIONS_CHANGED_EVENT, onChanged);
     };
-  }, [fetchFeed]);
+  }, [activeTenantId, fetchFeed]);
 
   useEffect(() => {
     if (!open) return;
@@ -138,38 +182,100 @@ export function NotificationBellDropdown() {
     };
   }, [open]);
 
+  // Dropdown exclusively shows unread notifications (plus the currently expanded item while reading details).
+  // Read notifications remain preserved in the shared cache and Notification Center history.
+  const unreadItems = useMemo(
+    () => items.filter((item) => !item.read || item.id === expandedId),
+    [items, expandedId],
+  );
+
   const filteredItems = useMemo(() => {
-    if (category === 'all') return items;
-    return items.filter((item) => item.category === category);
-  }, [category, items]);
+    if (category === 'all') return unreadItems;
+    return unreadItems.filter((item) => item.category === category);
+  }, [category, unreadItems]);
 
   const handleMarkRead = async (id: string) => {
-    setItems((prev) => prev.map((it) => (it.id === id ? { ...it, read: true } : it)));
-    setUnreadCount((prev) => Math.max(0, prev - 1));
+    const prevItems = items;
+    const prevUnread = unreadCount;
+    const nextItems = markCachedNotificationsRead(activeTenantId, [id]) ??
+      items.map((it) => (it.id === id ? { ...it, read: true } : it));
+    const nextUnread = nextItems.filter((it) => !it.read).length;
+    setItems(nextItems);
+    setUnreadCount(nextUnread);
+    setCachedNotificationFeed(activeTenantId, nextItems, nextUnread);
+    notifyNotificationsChanged({ cacheKey: getNotificationCacheKey(activeTenantId), skipFetch: true });
+
+    setRefreshingItemId(id);
     try {
-      await apiRequest(`/notifications/feed/${encodeURIComponent(id)}/read`, {
-        method: 'PATCH',
-      });
-      notifyNotificationsChanged();
-      await fetchFeed();
-    } catch {
-      await fetchFeed();
+      const qs =
+        typeof activeTenantId === 'number'
+          ? `?tenantId=${encodeURIComponent(String(activeTenantId))}`
+          : '';
+      const res = await apiRequest<{ ok: boolean; unreadCount?: number }>(
+        `/notifications/feed/${encodeURIComponent(id)}/read${qs}`,
+        { method: 'PATCH' },
+      );
+      if (typeof res.unreadCount === 'number') {
+        setUnreadCount(res.unreadCount);
+        setCachedNotificationFeed(activeTenantId, nextItems, res.unreadCount);
+      }
+      notifyNotificationsChanged({ cacheKey: getNotificationCacheKey(activeTenantId), skipFetch: true });
+    } catch (err) {
+      setItems(prevItems);
+      setUnreadCount(prevUnread);
+      setCachedNotificationFeed(activeTenantId, prevItems, prevUnread);
+      notifyNotificationsChanged({ cacheKey: getNotificationCacheKey(activeTenantId), skipFetch: true });
+      notify(err instanceof Error ? err.message : 'Failed to mark notification as read.', 'error');
+    } finally {
+      setRefreshingItemId((curr) => (curr === id ? null : curr));
     }
   };
 
   const handleMarkAllRead = async () => {
-    const ids = items.map((it) => it.id);
-    setItems((prev) => prev.map((it) => ({ ...it, read: true })));
+    const prevItems = items;
+    const prevUnread = unreadCount;
+    const unreadIds = items.filter((it) => !it.read).map((it) => it.id);
+    if (unreadIds.length === 0 && unreadCount === 0) return;
+
+    const nextItems = items.map((it) => ({ ...it, read: true }));
+    setExpandedId(null);
+    setItems(nextItems);
     setUnreadCount(0);
+    setCachedNotificationFeed(activeTenantId, nextItems, 0);
+    notifyNotificationsChanged({ cacheKey: getNotificationCacheKey(activeTenantId), skipFetch: true });
+
     try {
-      await apiRequest('/notifications/feed/mark-all-read', {
-        method: 'POST',
-        body: JSON.stringify({ ids }),
-      });
-      notifyNotificationsChanged();
-      await fetchFeed();
-    } catch {
-      await fetchFeed();
+      const payload: { ids: string[]; tenantId?: number } = { ids: unreadIds };
+      if (typeof activeTenantId === 'number') payload.tenantId = activeTenantId;
+      const res = await apiRequest<{ ok: boolean; markedReadCount?: number; unreadCount?: number }>(
+        '/notifications/feed/mark-all-read',
+        {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        },
+      );
+      const remaining = typeof res.unreadCount === 'number' ? res.unreadCount : 0;
+      setUnreadCount(remaining);
+      setCachedNotificationFeed(activeTenantId, nextItems, remaining);
+      notifyNotificationsChanged({ cacheKey: getNotificationCacheKey(activeTenantId), skipFetch: true });
+      const count = typeof res.markedReadCount === 'number' && res.markedReadCount > 0
+        ? res.markedReadCount
+        : unreadIds.length;
+      notify(
+        locale === 'fa'
+          ? `${count} اعلان خوانده شد و در مرکز اعلان‌ها محفوظ است.`
+          : `Marked ${count} notification${count === 1 ? '' : 's'} as read. History remains in Notification Center.`,
+        'success',
+      );
+      if (remaining > 0) {
+        await fetchFeed({ silent: true });
+      }
+    } catch (err) {
+      setItems(prevItems);
+      setUnreadCount(prevUnread);
+      setCachedNotificationFeed(activeTenantId, prevItems, prevUnread);
+      notifyNotificationsChanged({ cacheKey: getNotificationCacheKey(activeTenantId), skipFetch: true });
+      notify(err instanceof Error ? err.message : 'Failed to mark all notifications as read.', 'error');
     }
   };
 
@@ -189,7 +295,7 @@ export function NotificationBellDropdown() {
         onClick={() => {
           const next = !open;
           setOpen(next);
-          if (next) void fetchFeed();
+          if (next) void fetchFeed({ silent: items.length > 0 });
         }}
         aria-label={locale === 'fa' ? 'اعلان‌ها' : 'Notifications'}
         title={locale === 'fa' ? 'اعلان‌ها' : 'Notifications'}
@@ -232,10 +338,11 @@ export function NotificationBellDropdown() {
                 <button
                   type="button"
                   onClick={() => void handleMarkAllRead()}
+                  title={locale === 'fa' ? 'علامت‌گذاری همه اعلان‌های خوانده‌نشده به‌عنوان خوانده‌شده' : 'Mark all unread notifications as read (keeps history in Notification Center)'}
                   className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium text-accent-ink hover:bg-accent-soft transition-colors cursor-pointer"
                 >
                   <CheckCheck className="w-3.5 h-3.5" strokeWidth={1.8} />
-                  <span>{locale === 'fa' ? 'همه خوانده شد' : 'Mark all read'}</span>
+                  <span>{locale === 'fa' ? 'خواندن همه' : 'Read All'}</span>
                 </button>
               )}
               <button
@@ -266,17 +373,30 @@ export function NotificationBellDropdown() {
             ))}
           </div>
 
-          <div className="max-h-[320px] overflow-y-auto divide-y divide-line-subtle">
-            {filteredItems.length === 0 ? (
+          <div className="max-h-[360px] overflow-y-auto divide-y divide-line-subtle">
+            {loading && items.length === 0 ? (
+              <div className="divide-y divide-line-subtle" aria-busy="true" aria-label="Loading notifications">
+                {[0, 1, 2].map((idx) => (
+                  <div key={idx} className="px-3.5 py-3 flex items-start gap-2.5 animate-pulse">
+                    <span className="w-8 h-8 rounded-full bg-surface-muted shrink-0 mt-0.5" />
+                    <div className="min-w-0 flex-1 space-y-2">
+                      <div className="h-3 w-2/3 rounded bg-surface-muted" />
+                      <div className="h-2.5 w-full rounded bg-surface-subtle" />
+                      <div className="h-2 w-1/3 rounded bg-surface-subtle" />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : filteredItems.length === 0 ? (
               <div className="py-10 px-4 text-center">
                 <Bell className="w-6 h-6 text-ink-subtle mx-auto mb-2" strokeWidth={1.5} />
                 <p className="text-xs font-medium text-ink-secondary">
-                  {locale === 'fa' ? 'اعلانی در این دسته وجود ندارد' : 'You are all caught up'}
+                  {locale === 'fa' ? 'اعلان خوانده‌نشده‌ای وجود ندارد' : 'No unread notifications'}
                 </p>
                 <p className="text-[11px] text-ink-muted mt-0.5">
                   {locale === 'fa'
-                    ? 'رویدادهای جدید در اینجا نمایش داده می‌شوند.'
-                    : 'Execution failures, pipeline events, and alerts will appear here.'}
+                    ? 'تاریخچه اعلان‌های خوانده‌شده در مرکز اعلان‌ها محفوظ است.'
+                    : 'You are all caught up. Read notifications remain in the Notification Center.'}
                 </p>
               </div>
             ) : (
@@ -288,42 +408,77 @@ export function NotificationBellDropdown() {
                   tone: 'text-amber-600 bg-amber-100/80 dark:bg-amber-500/18 dark:text-amber-300',
                 };
                 const CatIcon = meta.Icon;
+                const isExpanded = expandedId === item.id;
+                const isUpdating = refreshingItemId === item.id;
                 return (
-                  <button
+                  <div
                     key={item.id}
-                    type="button"
-                    onClick={() => {
-                      if (!item.read) void handleMarkRead(item.id);
-                      if (item.route) {
-                        navigate(item.route as RouteId);
-                        setOpen(false);
-                      }
-                    }}
-                    className={`w-full px-3.5 py-2.5 flex items-start gap-2.5 text-start transition-colors cursor-pointer hover:bg-surface-hover ${
-                      !item.read ? 'bg-accent-soft/25' : ''
-                    }`}
+                    className={`transition-colors ${!item.read ? 'bg-accent-soft/25' : ''}`}
                   >
-                    <span
-                      className={`w-8 h-8 rounded-full flex items-center justify-center shrink-0 mt-0.5 ${meta.tone}`}
-                      aria-hidden="true"
+                    <button
+                      type="button"
+                      aria-expanded={isExpanded}
+                      onClick={() => {
+                        setExpandedId((prev) => (prev === item.id ? null : item.id));
+                        if (!item.read) void handleMarkRead(item.id);
+                      }}
+                      className="w-full px-3.5 py-2.5 flex items-start gap-2.5 text-start transition-colors cursor-pointer hover:bg-surface-hover"
                     >
-                      <CatIcon className="w-4 h-4" strokeWidth={1.75} />
-                    </span>
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-start justify-between gap-2">
-                        <p className="text-xs font-semibold text-ink truncate">{item.title}</p>
-                        {!item.read && (
-                          <span className="w-2 h-2 rounded-full bg-violet-600 dark:bg-violet-400 shrink-0 mt-1" />
+                      <span
+                        className={`w-8 h-8 rounded-full flex items-center justify-center shrink-0 mt-0.5 ${meta.tone}`}
+                        aria-hidden="true"
+                      >
+                        <CatIcon className="w-4 h-4" strokeWidth={1.75} />
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-start justify-between gap-2">
+                          <p className="text-xs font-semibold text-ink truncate">{item.title}</p>
+                          {!item.read && (
+                            <span className="w-2 h-2 rounded-full bg-violet-600 dark:bg-violet-400 shrink-0 mt-1" />
+                          )}
+                        </div>
+                        {!isExpanded && (
+                          <p className="text-[11px] text-ink-muted line-clamp-2 mt-0.5">{item.message}</p>
                         )}
+                        <div className="flex items-center gap-2 mt-1 text-[10px] text-ink-subtle">
+                          <span>{locale === 'fa' ? meta.labelFa : meta.labelEn}</span>
+                          <span>•</span>
+                          <span className="tabular-nums">{formatRelative(item.timestamp, locale)}</span>
+                        </div>
                       </div>
-                      <p className="text-[11px] text-ink-muted line-clamp-2 mt-0.5">{item.message}</p>
-                      <div className="flex items-center gap-2 mt-1 text-[10px] text-ink-subtle">
-                        <span>{locale === 'fa' ? meta.labelFa : meta.labelEn}</span>
-                        <span>•</span>
-                        <span className="tabular-nums">{formatRelative(item.timestamp, locale)}</span>
+                    </button>
+
+                    {isExpanded && (
+                      <div className="px-3.5 pb-3 ps-[54px] space-y-2 text-[11.5px] leading-relaxed text-ink-secondary bg-surface-subtle/50 border-t border-line-subtle/60 pt-2">
+                        <p className="whitespace-pre-wrap break-words">{item.message}</p>
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                          <div className="flex flex-wrap items-center gap-2 text-[10px] text-ink-muted">
+                            {item.resourceType && (
+                              <span className="inline-flex items-center px-1.5 py-0.5 rounded border border-line bg-surface font-mono capitalize">
+                                {item.resourceType.replace(/_/g, ' ')}
+                                {item.resourceId != null ? ` #${item.resourceId}` : ''}
+                              </span>
+                            )}
+                            {isUpdating && (
+                              <span className="text-ink-subtle">{locale === 'fa' ? 'در حال به‌روزرسانی…' : 'Syncing…'}</span>
+                            )}
+                          </div>
+                          {item.route && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                navigate(item.route as RouteId);
+                                setOpen(false);
+                              }}
+                              className="text-[11px] font-medium text-accent-ink hover:underline cursor-pointer shrink-0"
+                            >
+                              {locale === 'fa' ? 'باز کردن صفحه مرتبط' : 'Open details'}
+                            </button>
+                          )}
+                        </div>
                       </div>
-                    </div>
-                  </button>
+                    )}
+                  </div>
                 );
               })
             )}

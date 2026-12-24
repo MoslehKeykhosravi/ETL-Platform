@@ -501,6 +501,22 @@ def v2_discover_databases(payload: dict[str, Any]):
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
+@app.post("/v2/connections/discover/schemas", dependencies=[Depends(_verify_worker_token)])
+def v2_discover_schemas(payload: dict[str, Any]):
+    connector = _open_sqlserver_discovery_connector(payload)
+    database = str(payload.get("databaseName") or "").strip()
+    if not database:
+        raise HTTPException(status_code=400, detail="databaseName is required.")
+    try:
+        with connector:
+            schemas = connector.discover_schemas(database=database)
+        return {"schemas": schemas}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
 @app.post("/v2/connections/discover/objects", dependencies=[Depends(_verify_worker_token)])
 def v2_discover_objects(payload: dict[str, Any]):
     connector = _open_sqlserver_discovery_connector(payload)

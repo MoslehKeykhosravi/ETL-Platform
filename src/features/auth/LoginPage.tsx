@@ -22,12 +22,14 @@ const SOURCE_NODES = [
   { type: 'postgresql', label: 'PostgreSQL' },
   { type: 'mysql', label: 'MySQL' },
   { type: 'csv', label: 'CSV' },
+  { type: 'rest_api', label: 'REST API' },
 ] as const;
 
 const DESTINATION_NODES = [
   { type: 'clickhouse', label: 'ClickHouse', warehouse: false },
   { type: 'warehouse', label: 'Data Warehouse', warehouse: true },
   { type: 'parquet', label: 'Parquet', warehouse: false },
+  { type: 'duckdb', label: 'DuckDB', warehouse: false },
 ] as const;
 
 const SOURCE_TIMING = [
@@ -35,12 +37,14 @@ const SOURCE_TIMING = [
   { dur: '2.8s', delay: '0.55s' },
   { dur: '3.3s', delay: '1.1s' },
   { dur: '3.0s', delay: '0.35s' },
+  { dur: '2.9s', delay: '0.85s' },
 ] as const;
 
 const DEST_TIMING = [
   { dur: '3.0s', delay: '0.35s' },
   { dur: '2.6s', delay: '0.9s' },
   { dur: '3.2s', delay: '1.4s' },
+  { dur: '2.85s', delay: '0.65s' },
 ] as const;
 
 type FlowPath = {
@@ -271,16 +275,16 @@ export function LoginPage() {
   const isDestLit = activeStage === 'destinations' || activeStage === 'core';
 
   return (
-    <div className="min-h-screen w-full flex flex-col lg:flex-row login-canvas-light login-canvas-dark text-slate-900 dark:text-slate-100 lg:p-4 lg:gap-4 transition-colors duration-300">
+    <div className="min-h-screen w-full overflow-x-hidden flex flex-col lg:flex-row login-canvas-light login-canvas-dark text-slate-900 dark:text-slate-100 lg:p-4 lg:gap-4 transition-colors duration-300">
       {/* Left Authentication Surface */}
-      <main className="relative flex-1 flex flex-col justify-between px-6 py-7 sm:px-12 lg:px-14 xl:px-20 lg:w-[50%]">
+      <main className="relative flex-1 flex flex-col justify-between px-5 py-6 sm:px-10 lg:px-12 xl:px-18 lg:w-[50%]">
         {/* Top-left Brand Logo (faithful minimal placement) */}
         <header className="flex items-center justify-between">
           <MeridianLogo variant="auto" size="md" framedSymbol />
         </header>
 
         {/* Centered Minimal Form */}
-        <div className="w-full max-w-[400px] mx-auto my-auto py-10 lg:py-6">
+        <div className="w-full max-w-[400px] mx-auto my-auto py-7 sm:py-9 lg:py-6">
           <div className="mb-8">
             <h1 className="text-[34px] sm:text-[42px] font-bold tracking-[-0.03em] leading-[1.08] text-[#101116] dark:text-white">
               {isSetupMode
@@ -530,13 +534,13 @@ export function LoginPage() {
         <div aria-hidden="true" className="hidden lg:block h-4" />
       </main>
 
-      {/* Right Sculptural Arcs + Interactive ETL Pipeline Panel */}
+      {/* Right Sculptural Arcs + Interactive ETL Pipeline Panel (responsive across all viewports) */}
       <aside
         aria-label="Meridian data pipeline visualization"
         onPointerMove={handlePanelPointerMove}
         onPointerLeave={handlePanelPointerLeave}
         dir="ltr"
-        className="hidden lg:flex lg:w-[50%] xl:w-[51%] relative rounded-[28px] overflow-hidden login-arcs-panel border border-violet-200/60 dark:border-white/[0.09] flex-col items-center justify-end p-6 xl:p-10 2xl:p-12 select-none"
+        className="flex w-[calc(100%-2rem)] mx-4 mb-6 sm:w-[calc(100%-3rem)] sm:mx-6 lg:w-[50%] xl:w-[51%] lg:mx-0 lg:mb-0 relative rounded-[24px] lg:rounded-[28px] overflow-hidden login-arcs-panel border border-violet-200/60 dark:border-white/[0.09] flex-col items-center justify-center lg:justify-end px-3 py-7 sm:px-6 sm:py-8 lg:p-6 xl:p-10 2xl:p-12 select-none"
       >
         {/* Sculptural Overlapping Concentric Arc Spheres (reference visual signature) */}
         <div aria-hidden="true" className="pointer-events-none absolute inset-0 overflow-hidden">
@@ -569,12 +573,12 @@ export function LoginPage() {
         </div>
 
         {/* Pipeline diagram sits just above the Data in Motion lockup */}
-        <div className="relative z-10 mt-auto flex w-full flex-col items-center gap-6 xl:gap-7 pb-1">
+        <div className="relative z-10 lg:mt-auto flex w-full flex-col items-center gap-5 lg:gap-7 pb-1">
           <div
             ref={boardRef}
             className="relative w-full max-w-[min(100%,38rem)]"
           >
-            <div className="relative grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-[clamp(0.4rem,1.6vw,1.15rem)] min-h-[clamp(15.5rem,34vh,19.5rem)]">
+            <div className="relative grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-[clamp(0.25rem,1.4vw,1.15rem)] min-h-[clamp(14.5rem,36vh,21.5rem)]">
               <svg
                 aria-hidden="true"
                 viewBox={geometry ? `0 0 ${geometry.width} ${geometry.height}` : '0 0 616 280'}
@@ -652,12 +656,12 @@ export function LoginPage() {
                 onMouseEnter={() => setActiveStage('sources')}
                 onMouseLeave={() => setActiveStage(null)}
                 onFocus={() => setActiveStage('sources')}
-                className="relative z-10 flex flex-col items-center gap-[clamp(0.45rem,1.4vh,0.85rem)]"
+                className="relative z-10 flex flex-col items-center gap-[clamp(0.35rem,1.2vh,0.75rem)]"
               >
                 {SOURCE_NODES.map((src, index) => (
                   <div
                     key={src.type}
-                    className={`flex w-[clamp(4.6rem,9vw,5.75rem)] flex-col items-center gap-1.5 transition-all duration-200 ${
+                    className={`flex w-[clamp(3.8rem,9vw,5.75rem)] flex-col items-center gap-1 transition-all duration-200 ${
                       isSourceLit ? '-translate-y-0.5' : ''
                     }`}
                   >
@@ -669,12 +673,12 @@ export function LoginPage() {
                     >
                       <ConnectorIcon
                         type={src.type}
-                        className={`h-[clamp(2.25rem,3.4vw,2.85rem)] w-[clamp(2.25rem,3.4vw,2.85rem)] shadow-[0_8px_20px_-12px_rgba(16,17,22,0.28)] ${
+                        className={`h-[clamp(1.95rem,3.1vw,2.7rem)] w-[clamp(1.95rem,3.1vw,2.7rem)] shadow-[0_8px_20px_-12px_rgba(16,17,22,0.28)] ${
                           isSourceLit ? 'ring-2 ring-violet-300/80 dark:ring-violet-400/50' : ''
                         }`}
                       />
                     </span>
-                    <span className="text-center text-[clamp(10px,1.05vw,11px)] font-medium leading-tight text-slate-700 dark:text-slate-100">
+                    <span className="text-center text-[clamp(9px,1vw,11px)] font-medium leading-tight text-slate-700 dark:text-slate-100 whitespace-nowrap">
                       {src.label}
                     </span>
                   </div>
@@ -689,15 +693,15 @@ export function LoginPage() {
                 onFocus={() => setActiveStage('core')}
                 onBlur={() => setActiveStage(null)}
                 aria-label="Highlight Meridian orchestration core"
-                className={`login-core-orb relative z-10 flex h-[clamp(6.1rem,9.4vw,8.25rem)] w-[clamp(6.1rem,9.4vw,8.25rem)] flex-col items-center justify-center gap-1.5 rounded-full border backdrop-blur-xl transition-all duration-300 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500/60 ${
+                className={`login-core-orb relative z-10 flex h-[clamp(4.85rem,9vw,8rem)] w-[clamp(4.85rem,9vw,8rem)] flex-col items-center justify-center gap-1 rounded-full border backdrop-blur-xl transition-all duration-300 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500/60 ${
                   activeStage === 'core'
                     ? 'scale-[1.06] border-violet-400/80'
                     : 'border-violet-200/90 dark:border-violet-400/40'
                 }`}
               >
-                <span className="pointer-events-none absolute inset-2 rounded-full border border-violet-300/40 dark:border-violet-300/25" aria-hidden="true" />
-                <MeridianSymbol variant="auto" className="h-[clamp(2.1rem,3.2vw,2.75rem)] w-[clamp(2.1rem,3.2vw,2.75rem)]" label="" />
-                <span className="text-[clamp(9.5px,1vw,10.5px)] font-semibold uppercase tracking-[0.08em] text-slate-600 dark:text-violet-100">
+                <span className="pointer-events-none absolute inset-1.5 sm:inset-2 rounded-full border border-violet-300/40 dark:border-violet-300/25" aria-hidden="true" />
+                <MeridianSymbol variant="auto" className="h-[clamp(1.75rem,3.1vw,2.65rem)] w-[clamp(1.75rem,3.1vw,2.65rem)]" label="" />
+                <span className="text-[clamp(8.5px,0.95vw,10.5px)] font-semibold uppercase tracking-[0.08em] text-slate-600 dark:text-violet-100">
                   Core
                 </span>
               </button>
@@ -706,12 +710,12 @@ export function LoginPage() {
                 onMouseEnter={() => setActiveStage('destinations')}
                 onMouseLeave={() => setActiveStage(null)}
                 onFocus={() => setActiveStage('destinations')}
-                className="relative z-10 flex flex-col items-center gap-[clamp(0.7rem,1.8vh,1.15rem)]"
+                className="relative z-10 flex flex-col items-center gap-[clamp(0.45rem,1.4vh,0.95rem)]"
               >
                 {DESTINATION_NODES.map((dst, index) => (
                   <div
                     key={dst.label}
-                    className={`flex w-[clamp(5.4rem,10vw,6.75rem)] flex-col items-center gap-1.5 transition-all duration-200 ${
+                    className={`flex w-[clamp(4.35rem,10vw,6.75rem)] flex-col items-center gap-1 transition-all duration-200 ${
                       isDestLit ? '-translate-y-0.5' : ''
                     }`}
                   >
@@ -726,18 +730,18 @@ export function LoginPage() {
                           icon={Warehouse}
                           tone="indigo"
                           size="lg"
-                          className={`h-[clamp(2.25rem,3.4vw,2.85rem)] w-[clamp(2.25rem,3.4vw,2.85rem)] ${isDestLit ? 'ring-2 ring-violet-300/80 dark:ring-violet-400/50' : ''}`}
+                          className={`h-[clamp(1.95rem,3.1vw,2.7rem)] w-[clamp(1.95rem,3.1vw,2.7rem)] ${isDestLit ? 'ring-2 ring-violet-300/80 dark:ring-violet-400/50' : ''}`}
                         />
                       ) : (
                         <ConnectorIcon
                           type={dst.type}
-                          className={`h-[clamp(2.25rem,3.4vw,2.85rem)] w-[clamp(2.25rem,3.4vw,2.85rem)] shadow-[0_8px_20px_-12px_rgba(16,17,22,0.28)] ${
+                          className={`h-[clamp(1.95rem,3.1vw,2.7rem)] w-[clamp(1.95rem,3.1vw,2.7rem)] shadow-[0_8px_20px_-12px_rgba(16,17,22,0.28)] ${
                             isDestLit ? 'ring-2 ring-violet-300/80 dark:ring-violet-400/50' : ''
                           }`}
                         />
                       )}
                     </span>
-                    <span className="text-center text-[clamp(10px,1.05vw,11px)] font-medium leading-tight text-slate-700 dark:text-slate-100">
+                    <span className="text-center text-[clamp(9px,1vw,11px)] font-medium leading-tight text-slate-700 dark:text-slate-100 whitespace-nowrap">
                       {dst.label}
                     </span>
                   </div>

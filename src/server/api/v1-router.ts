@@ -1,5 +1,7 @@
 import { authorize as checkPermissionOrDeny, accessProfile, mayManageUser, type AuthorizedActor } from '../middleware/access.ts';
 import { rolesRouter } from './roles-router.ts';
+import { logManagementRouter } from './log-management-router.ts';
+import { isNotificationReadSettingKey } from '../infrastructure/notification-read-store.ts';
 import crypto from 'node:crypto';
 import { Router, type Response } from 'express';
 import { z } from 'zod';
@@ -108,12 +110,10 @@ import {
   getUserTenantMemberships,
   hasLocalAdminPasswordHash,
   listAlertChannels,
-  listAuditLogs,
   listCdcStreams,
   listConnections,
   listDataContracts,
   listExecutions,
-  listLogs,
   listMetadataAssets,
   listPipelines,
   listPipelineVersions,
@@ -154,6 +154,7 @@ import { SecretConfigurationError, isSecretEncryptionConfigured } from '../infra
 import {
   discoverColumnsFromWorker,
   discoverDatabasesFromWorker,
+  discoverSchemasFromWorker,
   discoverObjectsFromWorker,
   discoverProcedureParametersFromWorker,
   fetchWorkerExecutionStatus,
@@ -584,6 +585,7 @@ v1Router.use(rolesRouter);
 v1Router.use('/', enterpriseRouter);
 v1Router.use('/', phase11Router);
 v1Router.use('/', tagsAndNotificationsRouter);
+v1Router.use('/', logManagementRouter);
 v1Router.use('/', aiRouter);
 
 v1Router.get('/me', async (req: AuthRequest, res) => {
@@ -985,6 +987,10 @@ v1Router.patch('/users/:id', async (req: AuthRequest, res) => {
       sendError(res, 404, 'User not found.');
       return;
     }
+    if (target.role === 'platform_admin') {
+      sendError(res, 403, 'The Administrator account is protected. Only password changes are permitted.');
+      return;
+    }
     if (!(await mayManageUser(actor, target))) {
       sendError(res, 403, 'You cannot manage this account.');
       return;
@@ -1081,6 +1087,10 @@ v1Router.patch('/users/:id/role', async (req: AuthRequest, res) => {
       sendError(res, 404, 'User not found.');
       return;
     }
+    if (target.role === 'platform_admin') {
+      sendError(res, 403, 'The Administrator role cannot be modified or removed.');
+      return;
+    }
     if (!(await mayManageUser(actor, target)) || !actor.canGrant(parsed.data.role)) {
       denyGrant(res);
       return;
@@ -1118,8 +1128,8 @@ v1Router.patch('/users/:id/tenants', async (req: AuthRequest, res) => {
       sendError(res, 404, 'User not found.');
       return;
     }
-    if (target.role === 'platform_admin' && actor.role !== 'platform_admin') {
-      sendError(res, 403, 'You cannot manage this account.');
+    if (target.role === 'platform_admin') {
+      sendError(res, 403, 'The Administrator account has global access and its role assignments cannot be modified.');
       return;
     }
     if (!assignmentsAllowed(actor, parsed.data.assignments)) {
@@ -1164,8 +1174,8 @@ v1Router.delete('/users/:id/tenants/:tenantId', async (req: AuthRequest, res) =>
       sendError(res, 404, 'User not found.');
       return;
     }
-    if (target.role === 'platform_admin' && actor.role !== 'platform_admin') {
-      sendError(res, 403, 'You cannot manage this account.');
+    if (target.role === 'platform_admin') {
+      sendError(res, 403, 'The Administrator account has global access and its role assignments cannot be modified.');
       return;
     }
     const deleted = await removeUserTenantAssignment(id, tenantId);
@@ -1402,6 +1412,90 @@ v1Router.get('/connections/:id/databases', async (req: AuthRequest, res) => {
     res.json({ configured: true, source: 'worker', databases: result.data?.databases ?? [] });
   } catch (error) {
     sendError(res, 500, error instanceof Error ? error.message : 'Failed to discover databases.');
+  }
+});
+
+v1Router.get('/connections/:id/schemas', async (req: AuthRequest, res) => {
+  try {
+    const actor = await checkPermissionOrDeny(req, res, 'connection:read');
+    if (!actor) return;
+    const id = parseOptionalId(req.params.id);
+    const database = typeof req.query.database === 'string' ? req.query.database.trim() : '';
+    if (!id || !database) {
+      sendError(res, 400, 'Valid connection id and database query parameter are required.');
+      return;
+    }
+    const conn = await getConnectionById(id);
+    if (!conn) {
+      sendError(res, 404, 'Connection not found.');
+      return;
+    }
+    if (!canAccessTenant(actor.tenantScope, conn.tenantId)) {
+      denyTenant(res);
+      return;
+    }
+    const password = await getConnectionSecretForWorker(conn.secretRefKey);
+    const connPayload = {
+      tenantId: conn.tenantId,
+      connectionId: conn.id,
+      connectorType: conn.type,
+      host: conn.host,
+      port: conn.port,
+      databaseName: database,
+      username: conn.username,
+      password,
+      sslEnabled: conn.sslEnabled,
+      timeoutSeconds: conn.timeoutSeconds,
+    };
+    const result = await discoverSchemasFromWorker(connPayload, { database });
+    if (result.ok) {
+      const schemas = Array.from(
+        new Set((result.data?.schemas ?? []).map((s) => String(s).trim()).filter(Boolean)),
+      ).sort();
+      res.json({ configured: true, source: 'worker', schemas });
+      return;
+    }
+
+    // If the worker is configured but predates /discover/schemas, derive from discovered objects.
+    if (result.configured && result.error && /404|405|Not Found/i.test(result.error)) {
+      const objsRes = await discoverObjectsFromWorker(connPayload, { database, objectType: 'all' });
+      if (objsRes.ok) {
+        const schemas = Array.from(
+          new Set((objsRes.data?.objects ?? []).map((o) => String(o.schema ?? '').trim()).filter(Boolean)),
+        ).sort();
+        res.json({ configured: true, source: 'worker', schemas });
+        return;
+      }
+    }
+
+    if (!result.configured) {
+      const assets = await listMetadataAssets(conn.tenantId, actor.tenantScope);
+      const catalogSchemas = Array.from(
+        new Set(
+          assets
+            .filter((a) => a.connectionId === conn.id && a.databaseName.toLowerCase() === database.toLowerCase())
+            .map((a) => a.schemaName.trim())
+            .filter(Boolean),
+        ),
+      ).sort();
+      if (catalogSchemas.length > 0) {
+        res.json({ configured: true, source: 'catalog', schemas: catalogSchemas });
+        return;
+      }
+      if (conn.defaultSchema?.trim()) {
+        res.json({ configured: true, source: 'connection', schemas: [conn.defaultSchema.trim()] });
+        return;
+      }
+    }
+
+    res.status(result.configured ? 503 : 200).json({
+      configured: result.configured,
+      source: 'none',
+      schemas: [],
+      error: result.error,
+    });
+  } catch (error) {
+    sendError(res, 500, error instanceof Error ? error.message : 'Failed to discover schemas.');
   }
 });
 
@@ -2576,39 +2670,7 @@ v1Router.post('/quality-rules', async (req: AuthRequest, res) => {
   }
 });
 
-// Observability & Audit
-v1Router.get('/logs', async (req: AuthRequest, res) => {
-  try {
-    const actor = await checkPermissionOrDeny(req, res, 'logs:read');
-    if (!actor) return;
-    const tenantId = parseOptionalId(req.query.tenantId);
-    if (tenantId !== undefined && !canAccessTenant(actor.tenantScope, tenantId)) {
-      denyTenant(res);
-      return;
-    }
-    const level = typeof req.query.level === 'string' && req.query.level !== 'ALL' ? req.query.level : undefined;
-    const rows = await listLogs(level, tenantId, actor.tenantScope);
-    res.json({ logs: rows });
-  } catch (error) {
-    sendError(res, 500, error instanceof Error ? error.message : 'Failed to load logs.');
-  }
-});
-
-v1Router.get('/audit', async (req: AuthRequest, res) => {
-  try {
-    const actor = await checkPermissionOrDeny(req, res, 'audit:read');
-    if (!actor) return;
-    const tenantId = parseOptionalId(req.query.tenantId);
-    if (tenantId !== undefined && !canAccessTenant(actor.tenantScope, tenantId)) {
-      denyTenant(res);
-      return;
-    }
-    const rows = await listAuditLogs(tenantId, actor.tenantScope);
-    res.json({ events: rows });
-  } catch (error) {
-    sendError(res, 500, error instanceof Error ? error.message : 'Failed to load audit history.');
-  }
-});
+// Observability & Audit routes are mounted via logManagementRouter.
 
 const RESERVED_SETTING_KEYS = new Set([
   'worker_registry',
@@ -2630,7 +2692,7 @@ v1Router.get('/settings', async (req: AuthRequest, res) => {
     const settings = await getSettings();
     const sanitized: Record<string, Record<string, unknown>> = {};
     for (const [k, v] of Object.entries(settings)) {
-      if (!RESERVED_SETTING_KEYS.has(k)) {
+      if (!RESERVED_SETTING_KEYS.has(k) && !isNotificationReadSettingKey(k)) {
         sanitized[k] = v;
       }
     }
@@ -2645,7 +2707,7 @@ v1Router.put('/settings/:key', async (req: AuthRequest, res) => {
     const actor = await checkPermissionOrDeny(req, res, 'settings:manage');
     if (!actor) return;
     const key = req.params.key.replace(/[^a-z0-9_.-]/gi, '');
-    if (!key || RESERVED_SETTING_KEYS.has(key)) {
+    if (!key || RESERVED_SETTING_KEYS.has(key) || isNotificationReadSettingKey(key)) {
       sendError(res, 400, 'Invalid or reserved setting key.');
       return;
     }

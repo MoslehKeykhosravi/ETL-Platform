@@ -64,7 +64,7 @@ export const CONNECTOR_LABELS: Record<NormalizedConnectorKey, string> = {
   default: 'Data Source',
 };
 
-const CONNECTOR_CONTAINER_TONE: Record<NormalizedConnectorKey, string> = {
+export const CONNECTOR_CONTAINER_TONE: Record<NormalizedConnectorKey, string> = {
   sqlserver: 'bg-red-50/90 border-red-200/80 dark:bg-red-500/12 dark:border-red-500/25',
   postgresql: 'bg-sky-50/90 border-sky-200/80 dark:bg-sky-500/12 dark:border-sky-500/25',
   mysql: 'bg-blue-50/90 border-blue-200/80 dark:bg-blue-500/12 dark:border-blue-500/25',
@@ -81,6 +81,25 @@ const CONNECTOR_CONTAINER_TONE: Record<NormalizedConnectorKey, string> = {
   excel: 'bg-emerald-50/90 border-emerald-200/80 dark:bg-emerald-500/12 dark:border-emerald-500/25',
   rest_api: 'bg-cyan-50/90 border-cyan-200/80 dark:bg-cyan-500/12 dark:border-cyan-500/25',
   default: 'bg-surface-muted border-line',
+};
+
+export const CONNECTOR_TAG_TEXT_TONE: Record<NormalizedConnectorKey, string> = {
+  sqlserver: 'text-red-700 dark:text-red-300',
+  postgresql: 'text-sky-700 dark:text-sky-300',
+  mysql: 'text-blue-700 dark:text-blue-300',
+  mariadb: 'text-indigo-700 dark:text-indigo-300',
+  oracle: 'text-rose-700 dark:text-rose-300',
+  sqlite: 'text-cyan-700 dark:text-cyan-300',
+  clickhouse: 'text-amber-700 dark:text-amber-300',
+  duckdb: 'text-yellow-800 dark:text-yellow-300',
+  sharepoint: 'text-teal-700 dark:text-teal-300',
+  s3: 'text-orange-700 dark:text-orange-300',
+  parquet: 'text-teal-700 dark:text-teal-300',
+  csv: 'text-emerald-700 dark:text-emerald-300',
+  json: 'text-violet-700 dark:text-violet-300',
+  excel: 'text-emerald-700 dark:text-emerald-300',
+  rest_api: 'text-cyan-700 dark:text-cyan-300',
+  default: 'text-ink-secondary',
 };
 
 function renderBrandGlyph(key: NormalizedConnectorKey) {

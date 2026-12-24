@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { ArrowRight, CalendarClock, CalendarRange, GitBranch, Layers, Pencil, Play, Trash2, Workflow } from 'lucide-react';
+import { ArrowRight, CalendarClock, CalendarRange, GitBranch, Layers, Play, Trash2, Workflow } from 'lucide-react';
 import { apiRequest } from '../../shared/api/client';
 import { DEMO_CONNECTIONS, DEMO_PIPELINES, DEMO_TENANTS, DEMO_VERSIONS } from '../../shared/api/demo-seed';
 import { EXTRACTION_STRATEGIES } from '../../server/domain/etl-logic';
@@ -16,13 +16,11 @@ import type {
 } from '../../shared/types/platform';
 import { useEntityTags } from '../../shared/lib/use-entity-tags';
 import { Button } from '../../shared/ui/Button';
-import { ConnectorIcon } from '../../shared/ui/ConnectorIcon';
 import {
   ActionIconButton,
   AddActionButton,
   EditSessionActions,
   RefreshIconButton,
-  SegmentedTabs,
   Table,
   TableBody,
   TableCell,
@@ -39,9 +37,11 @@ import {
 } from '../../shared/ui/DataTable';
 import { Dialog } from '../../shared/ui/Dialog';
 import { EmptyState, Field, inputClass } from '../../shared/ui/FormPrimitives';
+import { ConnectionTag, PipelineTag, TenantTag } from '../../shared/ui/EntityTags';
 import { IconBadge } from '../../shared/ui/IconBadge';
 import { SectionHero, visibleCountLabel } from '../../shared/ui/SectionHero';
 import { StatusLabel } from '../../shared/ui/StatusLabel';
+import { useTableFilters } from '../../shared/ui/TableFilter';
 import { TagFilterBar } from '../../shared/ui/TagManager';
 import { BackfillModal } from './BackfillModal';
 import { CreatePipelineDialog } from './CreatePipelineDialog';
@@ -84,14 +84,13 @@ export function PipelinesPage() {
   const [scheduleTarget, setScheduleTarget] = useState<PipelineDTO | null>(null);
   const [showDiff, setShowDiff] = useState(false);
   const [restoring, setRestoring] = useState(false);
-  const [statusFilter, setStatusFilter] = useState('all');
   const [localSearch, setLocalSearch] = useState('');
   const [viewMode, setViewMode] = useState<'table' | 'grid'>('table');
-  const [sortKey, setSortKey] = useState<'id' | 'code' | 'name' | 'status' | 'version' | 'source' | 'strategy'>('id');
+  const [sortKey, setSortKey] = useState<'id' | 'code' | 'tenant' | 'name' | 'status' | 'version' | 'source' | 'destination' | 'strategy'>('id');
   const [sortDir, setSortDir] = useState<SortDirection>('desc');
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(10);
-  const [createSeed, setCreateSeed] = useState<{ name?: string; description?: string; pipelineType?: string }>({});
+  const [createSeed, setCreateSeed] = useState<{ name?: string; description?: string; templateId?: string | null }>({});
   const [deleteTarget, setDeleteTarget] = useState<PipelineDTO | null>(null);
   const [deleting, setDeleting] = useState(false);
 
@@ -181,7 +180,7 @@ export function PipelinesPage() {
     setCreateSeed({
       name: tpl.name,
       description: tpl.summary,
-      pipelineType: tpl.pipelineType,
+      templateId: tpl.id,
     });
     setTemplatesOpen(false);
     setCreateOpen(true);
@@ -307,6 +306,20 @@ export function PipelinesPage() {
     return map;
   }, [connections]);
 
+  const getSourceMeta = (p: PipelineDTO) => {
+    const conn = p.sourceConnectionId ? connectionById.get(p.sourceConnectionId) : undefined;
+    const name = conn?.name || p.sourceConnectionName || p.sourceTable || '';
+    const type = conn?.type ?? p.sourceConnectionType ?? 'default';
+    return { name, type, table: p.sourceTable };
+  };
+
+  const getDestinationMeta = (p: PipelineDTO) => {
+    const conn = p.destinationConnectionId ? connectionById.get(p.destinationConnectionId) : undefined;
+    const name = conn?.name || p.destinationConnectionName || p.destinationTable || '';
+    const type = conn?.type ?? p.destinationConnectionType ?? 'clickhouse';
+    return { name, type, table: p.destinationTable };
+  };
+
   const toggleSort = (key: typeof sortKey) => {
     if (sortKey !== key) {
       setSortKey(key);
@@ -316,16 +329,36 @@ export function PipelinesPage() {
     }
   };
 
+  const pipelineFilterDefs = useMemo(
+    () => [
+      { id: 'id', label: 'ID', type: 'number' as const, accessor: (p: PipelineDTO) => p.id },
+      { id: 'code', label: 'Code', type: 'text' as const, accessor: (p: PipelineDTO) => p.code },
+      { id: 'tenant', label: 'Tenant', accessor: (p: PipelineDTO) => p.tenantName ?? `Tenant #${p.tenantId}` },
+      { id: 'name', label: 'Pipeline', type: 'text' as const, accessor: (p: PipelineDTO) => p.name },
+      { id: 'source', label: 'Source', type: 'text' as const, accessor: (p: PipelineDTO) => p.sourceConnectionName ?? p.sourceTable },
+      { id: 'destination', label: 'Destination', type: 'text' as const, accessor: (p: PipelineDTO) => p.destinationConnectionName ?? p.destinationTable },
+      { id: 'status', label: 'Status', accessor: (p: PipelineDTO) => p.status },
+      { id: 'version', label: 'Version', type: 'number' as const, accessor: (p: PipelineDTO) => p.currentVersion },
+    ],
+    [],
+  );
+
+  const tableFilters = useTableFilters(pipelines, pipelineFilterDefs);
+
   const q = (localSearch || globalSearch).trim().toLowerCase();
-  const filtered = pipelines
+  const filtered = tableFilters.filteredRows
     .filter((p) => {
-      if (statusFilter !== 'all' && p.status !== statusFilter) return false;
       if (!matchesTagFilter(p.id)) return false;
       if (!q) return true;
+      const src = getSourceMeta(p);
+      const dst = getDestinationMeta(p);
       return (
         String(p.id).includes(q) ||
         p.name.toLowerCase().includes(q) ||
         p.code.toLowerCase().includes(q) ||
+        (p.tenantName ?? '').toLowerCase().includes(q) ||
+        src.name.toLowerCase().includes(q) ||
+        dst.name.toLowerCase().includes(q) ||
         p.sourceTable.toLowerCase().includes(q) ||
         p.destinationTable.toLowerCase().includes(q)
       );
@@ -334,24 +367,27 @@ export function PipelinesPage() {
       const dir = sortDir === 'desc' ? -1 : 1;
       if (sortKey === 'id') return (a.id - b.id) * dir;
       if (sortKey === 'code') return a.code.localeCompare(b.code) * dir;
+      if (sortKey === 'tenant') return (a.tenantName ?? `Tenant #${a.tenantId}`).localeCompare(b.tenantName ?? `Tenant #${b.tenantId}`) * dir;
       if (sortKey === 'version') return (a.currentVersion - b.currentVersion) * dir;
       if (sortKey === 'status') return a.status.localeCompare(b.status) * dir;
-      if (sortKey === 'source') return `${a.sourceTable}${a.destinationTable}`.localeCompare(`${b.sourceTable}${b.destinationTable}`) * dir;
+      if (sortKey === 'source') return getSourceMeta(a).name.localeCompare(getSourceMeta(b).name) * dir;
+      if (sortKey === 'destination') return getDestinationMeta(a).name.localeCompare(getDestinationMeta(b).name) * dir;
       if (sortKey === 'strategy') return `${a.extractionStrategy}${a.loadStrategy}`.localeCompare(`${b.extractionStrategy}${b.loadStrategy}`) * dir;
       return a.name.localeCompare(b.name) * dir;
     });
   const paged = filtered.slice((page - 1) * pageSize, page * pageSize);
 
   const editingSchedule = canSchedule && detailMode === 'edit';
-  const editAction = (pipeline: PipelineDTO) => (
+  const showActionsColumn = canDesign || canDelete;
+  const rowActions = (pipeline: PipelineDTO) => (
     <>
-      {canSchedule && (
+      {canDesign && (
         <ActionIconButton
           tone="accent"
-          label={`Edit schedule for ${pipeline.name}`}
-          onClick={() => void openDetails(pipeline).then(() => setDetailMode('edit'))}
+          label={`Open ${pipeline.name} in Pipeline Designer`}
+          onClick={() => openPipelineInDesigner(pipeline.id)}
         >
-          <Pencil className="w-4 h-4" strokeWidth={1.7} />
+          <Workflow className="w-4 h-4" strokeWidth={1.7} />
         </ActionIconButton>
       )}
       {canDelete && (
@@ -445,24 +481,18 @@ export function PipelinesPage() {
                 setPage(1);
               }}
               searchPlaceholder="Search pipelines by ID, name, code, or table..."
+              tableFilter={{
+                columns: tableFilters.columns,
+                rules: tableFilters.rules,
+                onChange: (next) => {
+                  tableFilters.setRules(next);
+                  setPage(1);
+                },
+              }}
               viewMode={viewMode === 'grid' ? 'grid' : 'list'}
               onViewModeChange={(mode) => setViewMode(mode === 'grid' ? 'grid' : 'table')}
               filters={
-                <div className="flex flex-wrap items-center gap-2.5">
-                  <SegmentedTabs
-                    ariaLabel="Filter pipelines by status"
-                    value={statusFilter}
-                    onChange={(val) => {
-                      setStatusFilter(val);
-                      setPage(1);
-                    }}
-                    options={[
-                      { id: 'all', label: 'All', count: pipelines.length },
-                      { id: 'draft', label: 'Draft', count: pipelines.filter((p) => p.status === 'draft').length },
-                      { id: 'published', label: 'Published', count: pipelines.filter((p) => p.status === 'published').length },
-                      { id: 'scheduled', label: 'Scheduled', count: pipelines.filter((p) => p.status === 'scheduled').length },
-                    ]}
-                  />
+                availableTags.length > 0 ? (
                   <TagFilterBar
                     tags={availableTags}
                     selectedTagId={selectedTagId}
@@ -471,7 +501,7 @@ export function PipelinesPage() {
                       setPage(1);
                     }}
                   />
-                </div>
+                ) : undefined
               }
               actions={
                 <>
@@ -495,13 +525,14 @@ export function PipelinesPage() {
               onExport={() =>
                 downloadTableCsv(
                   'pipelines',
-                  ['ID', 'Code', 'Name', 'Source', 'Destination', 'Strategy', 'Status', 'Version'],
+                  ['ID', 'Code', 'Tenant', 'Pipeline', 'Source', 'Destination', 'Strategy', 'Status', 'Version'],
                   filtered.map((p) => [
                     p.id,
                     p.code,
+                    p.tenantName ?? `Tenant #${p.tenantId}`,
                     p.name,
-                    p.sourceTable,
-                    p.destinationTable,
+                    getSourceMeta(p).name || p.sourceTable,
+                    getDestinationMeta(p).name || p.destinationTable,
                     `${p.extractionStrategy} / ${p.loadStrategy}`,
                     p.status,
                     p.currentVersion,
@@ -524,25 +555,52 @@ export function PipelinesPage() {
           />
         ) : viewMode === 'grid' ? (
           <TableEntityGrid>
-            {paged.map((p) => (
-              <TableEntityGridCard
-                key={p.id}
-                selected={selected?.id === p.id}
-                onClick={() => void openDetails(p)}
-                title={p.name}
-                subtitle={`#${p.id} · ${p.code}`}
-                status={<StatusLabel status={p.status} />}
-                meta={
-                  <>
-                    <p className="font-mono text-ink-secondary truncate">{p.sourceTable} → {p.destinationTable}</p>
-                    <p className="text-ink-muted capitalize">
-                      {p.extractionStrategy.replace(/_/g, ' ')} · {p.loadStrategy.replace(/_/g, ' ')} · v{p.currentVersion}
-                    </p>
-                  </>
-                }
-                actions={editAction(p)}
-              />
-            ))}
+            {paged.map((p) => {
+              const src = getSourceMeta(p);
+              const dst = getDestinationMeta(p);
+              return (
+                <TableEntityGridCard
+                  key={p.id}
+                  selected={selected?.id === p.id}
+                  onClick={() => void openDetails(p)}
+                  title={<PipelineTag name={p.name} maxWidthClass="max-w-full" />}
+                  subtitle={`#${p.id} · ${p.code}`}
+                  status={<StatusLabel status={p.status} />}
+                  meta={
+                    <div className="space-y-2">
+                      <TenantTag name={p.tenantName} tenantId={p.tenantId} />
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {src.name ? (
+                          <ConnectionTag
+                            colorful
+                            type={src.type}
+                            name={src.name}
+                            title={src.table && src.table !== src.name ? `${src.name} · ${src.table}` : src.name}
+                            maxWidthClass="max-w-[190px]"
+                          />
+                        ) : null}
+                        {src.name && dst.name ? (
+                          <ArrowRight className="w-3 h-3 text-ink-subtle shrink-0 rtl:rotate-180" />
+                        ) : null}
+                        {dst.name ? (
+                          <ConnectionTag
+                            colorful
+                            type={dst.type}
+                            name={dst.name}
+                            title={dst.table && dst.table !== dst.name ? `${dst.name} · ${dst.table}` : dst.name}
+                            maxWidthClass="max-w-[190px]"
+                          />
+                        ) : null}
+                      </div>
+                      <p className="text-ink-muted capitalize">
+                        {p.extractionStrategy.replace(/_/g, ' ')} · {p.loadStrategy.replace(/_/g, ' ')} · v{p.currentVersion}
+                      </p>
+                    </div>
+                  }
+                  actions={rowActions(p)}
+                />
+              );
+            })}
           </TableEntityGrid>
         ) : (
           <Table>
@@ -554,11 +612,17 @@ export function PipelinesPage() {
                 <TableHeaderCell sortDir={sortKey === 'code' ? sortDir : null} onSort={() => toggleSort('code')}>
                   Code
                 </TableHeaderCell>
+                <TableHeaderCell sortDir={sortKey === 'tenant' ? sortDir : null} onSort={() => toggleSort('tenant')}>
+                  Tenant
+                </TableHeaderCell>
                 <TableHeaderCell sortDir={sortKey === 'name' ? sortDir : null} onSort={() => toggleSort('name')}>
                   Pipeline
                 </TableHeaderCell>
                 <TableHeaderCell sortDir={sortKey === 'source' ? sortDir : null} onSort={() => toggleSort('source')}>
-                  Source → Destination
+                  Source
+                </TableHeaderCell>
+                <TableHeaderCell sortDir={sortKey === 'destination' ? sortDir : null} onSort={() => toggleSort('destination')}>
+                  Destination
                 </TableHeaderCell>
                 <TableHeaderCell sortDir={sortKey === 'strategy' ? sortDir : null} onSort={() => toggleSort('strategy')}>
                   Strategy
@@ -567,44 +631,63 @@ export function PipelinesPage() {
                   Status
                 </TableHeaderCell>
                 <TableHeaderCell
-                  align="end"
                   sortDir={sortKey === 'version' ? sortDir : null}
                   onSort={() => toggleSort('version')}
                 >
                   Version
                 </TableHeaderCell>
-                {(canSchedule || canDelete) && <TableHeaderCell align="end">Actions</TableHeaderCell>}
+                {showActionsColumn && <TableHeaderCell>Actions</TableHeaderCell>}
               </tr>
             </TableHead>
             <TableBody>
               {paged.map((p) => {
-                const srcConn = p.sourceConnectionId ? connectionById.get(p.sourceConnectionId) : undefined;
-                const dstConn = p.destinationConnectionId ? connectionById.get(p.destinationConnectionId) : undefined;
+                const src = getSourceMeta(p);
+                const dst = getDestinationMeta(p);
                 return (
                   <TableRow key={p.id} interactive selected={selected?.id === p.id} onClick={() => openDetails(p)}>
                     <TableIdCell id={p.id} />
                     <TableCell mono className="whitespace-nowrap">
                       {p.code}
                     </TableCell>
-                    <TableCell className="max-w-[240px]">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <IconBadge icon={GitBranch} tone="violet" size="xs" title="Pipeline" />
-                        <div className="min-w-0">
-                          <p className="font-medium text-ink truncate" title={p.name}>{p.name}</p>
-                          <p className="text-[11px] text-ink-muted mt-0.5 truncate">
-                            {p.tenantName ?? `Tenant #${p.tenantId}`}
-                          </p>
-                        </div>
+                    <TableCell className="whitespace-nowrap">
+                      <div className="inline-flex justify-center">
+                        <TenantTag name={p.tenantName} tenantId={p.tenantId} maxWidthClass="max-w-[180px]" />
                       </div>
                     </TableCell>
-                    <TableCell mono className="text-ink-secondary max-w-[280px]">
-                      <div className="flex items-center gap-1.5 min-w-0">
-                        <ConnectorIcon type={srcConn?.type ?? 'default'} className="w-4 h-4 rounded-md shrink-0" />
-                        <span className="truncate" title={p.sourceTable}>{p.sourceTable}</span>
-                        <ArrowRight className="w-3 h-3 text-ink-subtle shrink-0 rtl:rotate-180" />
-                        <ConnectorIcon type={dstConn?.type ?? 'clickhouse'} className="w-4 h-4 rounded-md shrink-0" />
-                        <span className="truncate" title={p.destinationTable}>{p.destinationTable}</span>
+                    <TableCell className="whitespace-nowrap">
+                      <div className="inline-flex justify-center">
+                        <PipelineTag name={p.name} maxWidthClass="max-w-[220px]" />
                       </div>
+                    </TableCell>
+                    <TableCell className="whitespace-nowrap">
+                      {src.name ? (
+                        <div className="inline-flex justify-center">
+                          <ConnectionTag
+                            colorful
+                            type={src.type}
+                            name={src.name}
+                            title={src.table && src.table !== src.name ? `${src.name} · ${src.table}` : src.name}
+                            maxWidthClass="max-w-[200px]"
+                          />
+                        </div>
+                      ) : (
+                        <span className="text-ink-subtle">—</span>
+                      )}
+                    </TableCell>
+                    <TableCell className="whitespace-nowrap">
+                      {dst.name ? (
+                        <div className="inline-flex justify-center">
+                          <ConnectionTag
+                            colorful
+                            type={dst.type}
+                            name={dst.name}
+                            title={dst.table && dst.table !== dst.name ? `${dst.name} · ${dst.table}` : dst.name}
+                            maxWidthClass="max-w-[200px]"
+                          />
+                        </div>
+                      ) : (
+                        <span className="text-ink-subtle">—</span>
+                      )}
                     </TableCell>
                     <TableCell className="text-xs capitalize whitespace-nowrap">
                       {p.extractionStrategy.replace(/_/g, ' ')} · {p.loadStrategy.replace(/_/g, ' ')}
@@ -612,13 +695,13 @@ export function PipelinesPage() {
                     <TableCell className="whitespace-nowrap">
                       <StatusLabel status={p.status} />
                     </TableCell>
-                    <TableCell align="end" mono className="text-ink-muted whitespace-nowrap">
+                    <TableCell mono className="text-ink-muted whitespace-nowrap">
                       v{p.currentVersion}
                     </TableCell>
-                    {(canSchedule || canDelete) && (
-                      <TableCell align="end" className="whitespace-nowrap">
-                        <div className="inline-flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
-                          {editAction(p)}
+                    {showActionsColumn && (
+                      <TableCell className="whitespace-nowrap">
+                        <div className="inline-flex items-center justify-center gap-1" onClick={(e) => e.stopPropagation()}>
+                          {rowActions(p)}
                         </div>
                       </TableCell>
                     )}
@@ -905,6 +988,7 @@ export function PipelinesPage() {
       <CreatePipelineDialog
         open={canCreate && createOpen}
         initial={createSeed}
+        initialTemplateId={createSeed.templateId}
         onClose={() => {
           setCreateOpen(false);
           setCreateSeed({});

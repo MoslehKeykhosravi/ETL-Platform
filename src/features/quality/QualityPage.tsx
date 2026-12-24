@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { BadgeCheck } from 'lucide-react';
 import { apiRequest } from '../../shared/api/client';
 import { DEMO_QUALITY_RULES, DEMO_TENANTS } from '../../shared/api/demo-seed';
@@ -29,6 +29,7 @@ import { Dialog } from '../../shared/ui/Dialog';
 import { EmptyState, Field, inputClass } from '../../shared/ui/FormPrimitives';
 import { SectionHero, visibleCountLabel } from '../../shared/ui/SectionHero';
 import { StatusLabel } from '../../shared/ui/StatusLabel';
+import { useTableFilters } from '../../shared/ui/TableFilter';
 import { QuarantinePage } from './QuarantinePage';
 import { QualityReportsSection } from './QualityReportsSection';
 
@@ -42,11 +43,23 @@ export function QualityPage() {
   const [rules, setRules] = useState<QualityRuleDTO[]>(() => (isLiveMode ? [] : DEMO_QUALITY_RULES));
   const [open, setOpen] = useState(false);
   const [viewMode, setViewMode] = useState<'table' | 'grid'>('table');
+  const ruleFilterDefs = useMemo(
+    () => [
+      { id: 'id', label: 'ID', type: 'number' as const, accessor: (r: QualityRuleDTO) => r.id },
+      { id: 'name', label: 'Rule', type: 'text' as const, accessor: (r: QualityRuleDTO) => r.name },
+      { id: 'dimension', label: 'Dimension', accessor: (r: QualityRuleDTO) => r.dimension },
+      { id: 'failure', label: 'On Failure', accessor: (r: QualityRuleDTO) => r.failureAction },
+      { id: 'status', label: 'Last Result', accessor: (r: QualityRuleDTO) => r.lastStatus },
+    ],
+    [],
+  );
+  const ruleFilters = useTableFilters(rules, ruleFilterDefs);
+
   const rulesTable = useTableState<
     QualityRuleDTO,
     'id' | 'code' | 'name' | 'dimension' | 'target' | 'failure' | 'status'
   >({
-    rows: rules,
+    rows: ruleFilters.filteredRows,
     searchText: (rule) =>
       `${rule.id} ${rule.pipelineCode ?? ''} ${rule.name} ${rule.dimension} ${rule.ruleType} ${rule.targetTable} ${rule.targetColumn ?? ''} ${rule.expression} ${rule.failureAction} ${rule.lastStatus}`,
     sortValue: (rule, key) => {
@@ -143,6 +156,14 @@ export function QualityPage() {
               searchValue={rulesTable.search}
               onSearchChange={rulesTable.onSearchChange}
               searchPlaceholder="Search validation rules..."
+              tableFilter={{
+                columns: ruleFilters.columns,
+                rules: ruleFilters.rules,
+                onChange: (next) => {
+                  ruleFilters.setRules(next);
+                  rulesTable.setPage(1);
+                },
+              }}
               viewMode={viewMode === 'grid' ? 'grid' : 'list'}
               onViewModeChange={(mode) => setViewMode(mode === 'grid' ? 'grid' : 'table')}
               actions={

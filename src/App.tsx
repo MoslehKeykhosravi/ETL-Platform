@@ -184,12 +184,24 @@ function PlatformShell() {
     }
   };
 
+  const isFullHeightRoute = activeRoute === 'designer';
+
   return (
-    <div className="min-h-screen flex bg-canvas text-ink lg:p-3 lg:gap-3.5 overflow-x-clip">
+    <div
+      className={`${
+        isFullHeightRoute ? 'h-dvh overflow-hidden' : 'min-h-screen'
+      } flex bg-canvas text-ink lg:p-3 lg:gap-3.5 overflow-x-clip`}
+    >
       <AppSidebar mobileOpen={mobileOpen} onCloseMobile={() => setMobileOpen(false)} />
-      <div className="flex-1 min-w-0 flex flex-col">
+      <div className={`flex-1 min-w-0 flex flex-col ${isFullHeightRoute ? 'min-h-0 overflow-hidden' : ''}`}>
         <AppHeader onOpenMobile={() => setMobileOpen(true)} />
-        <main className="flex-1 min-w-0 px-4 pb-6 pt-2 lg:px-2 lg:pb-8 max-w-[1440px] w-full mx-auto overflow-x-clip">
+        <main
+          className={
+            isFullHeightRoute
+              ? 'flex-1 min-w-0 min-h-0 px-2 pb-2 pt-1 lg:px-1 lg:pb-1 w-full overflow-hidden flex flex-col'
+              : 'flex-1 min-w-0 px-4 pb-6 pt-2 lg:px-2 lg:pb-8 max-w-[1440px] w-full mx-auto overflow-x-clip'
+          }
+        >
           {renderPage()}
         </main>
       </div>

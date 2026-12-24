@@ -33,8 +33,8 @@ import {
 import { Dialog, Drawer } from '../../shared/ui/Dialog';
 import { EmptyState } from '../../shared/ui/FormPrimitives';
 import { SectionHero, visibleCountLabel } from '../../shared/ui/SectionHero';
-import { SelectDropdown } from '../../shared/ui/SelectDropdown';
 import { StatusLabel } from '../../shared/ui/StatusLabel';
+import { useTableFilters } from '../../shared/ui/TableFilter';
 import { TagFilterBar } from '../../shared/ui/TagManager';
 import { BackfillModal } from '../pipelines/BackfillModal';
 import { CdcStreamsSection } from './CdcStreamsSection';
@@ -51,7 +51,6 @@ export function ExecutionsPage() {
   const [activeTab, setActiveTab] = useState<'runs' | 'checkpoints' | 'cdc'>('runs');
   const [executions, setExecutions] = useState<ExecutionDTO[]>([]);
   const [pipelines, setPipelines] = useState<PipelineDTO[]>([]);
-  const [statusFilter, setStatusFilter] = useState('all');
   const [localSearch, setLocalSearch] = useState('');
   const [viewMode, setViewMode] = useState<'table' | 'grid'>('table');
   const [sortKey, setSortKey] = useState<'id' | 'code' | 'pipeline' | 'trigger' | 'status' | 'rowsExtracted' | 'rowsLoaded' | 'durationMs'>('id');
@@ -151,10 +150,27 @@ export function ExecutionsPage() {
     }
   };
 
+  const executionFilterDefs = useMemo(
+    () => [
+      { id: 'id', label: 'ID', type: 'number' as const, accessor: (e: ExecutionDTO) => e.id },
+      { id: 'code', label: 'Code', type: 'text' as const, accessor: (e: ExecutionDTO) => e.executionCode },
+      {
+        id: 'pipeline',
+        label: 'Pipeline',
+        type: 'text' as const,
+        accessor: (e: ExecutionDTO) => e.pipelineName ?? e.pipelineCode ?? `Pipeline #${e.pipelineId}`,
+      },
+      { id: 'trigger', label: 'Trigger', type: 'select' as const, accessor: (e: ExecutionDTO) => e.triggerType },
+      { id: 'status', label: 'Status', type: 'select' as const, accessor: (e: ExecutionDTO) => e.status },
+      { id: 'stage', label: 'Stage', type: 'text' as const, accessor: (e: ExecutionDTO) => e.currentStage.replace(/_/g, ' ') },
+    ],
+    [],
+  );
+  const executionFilters = useTableFilters(executions, executionFilterDefs);
+
   const q = (localSearch || globalSearch).trim().toLowerCase();
-  const filtered = executions
+  const filtered = executionFilters.filteredRows
     .filter((e) => {
-      if (statusFilter !== 'all' && e.status !== statusFilter) return false;
       if (!matchesTagFilter(e.id)) return false;
       if (!q) return true;
       return (
@@ -222,37 +238,27 @@ export function ExecutionsPage() {
                     setPage(1);
                   }}
                   searchPlaceholder="Search executions by ID, code, or pipeline..."
+                  tableFilter={{
+                    columns: executionFilters.columns,
+                    rules: executionFilters.rules,
+                    onChange: (next) => {
+                      executionFilters.setRules(next);
+                      setPage(1);
+                    },
+                  }}
                   viewMode={viewMode === 'grid' ? 'grid' : 'list'}
                   onViewModeChange={(mode) => setViewMode(mode === 'grid' ? 'grid' : 'table')}
                   filters={
-                    <div className="flex flex-wrap items-center gap-2.5">
-                    <SelectDropdown
-                      size="sm"
-                      ariaLabel="Filter executions by status"
-                      value={statusFilter}
-                      onChange={(val) => {
-                        setStatusFilter(val);
-                        setPage(1);
-                      }}
-                      options={[
-                        { value: 'all', label: 'All Statuses' },
-                        { value: 'queued', label: 'Queued' },
-                        { value: 'running', label: 'Running' },
-                        { value: 'succeeded', label: 'Succeeded' },
-                        { value: 'partially_succeeded', label: 'Partially succeeded' },
-                        { value: 'failed', label: 'Failed' },
-                      ]}
-                      className="min-w-[170px]"
-                    />
-                    <TagFilterBar
-                      tags={availableTags}
-                      selectedTagId={selectedTagId}
-                      onSelect={(id) => {
-                        setSelectedTagId(id);
-                        setPage(1);
-                      }}
-                    />
-                    </div>
+                    availableTags.length > 0 ? (
+                      <TagFilterBar
+                        tags={availableTags}
+                        selectedTagId={selectedTagId}
+                        onSelect={(id) => {
+                          setSelectedTagId(id);
+                          setPage(1);
+                        }}
+                      />
+                    ) : undefined
                   }
                   actions={
                     <>
@@ -299,7 +305,7 @@ export function ExecutionsPage() {
           >
             {filtered.length === 0 ? (
               <EmptyState
-                title={executions.length === 0 && !q && statusFilter === 'all' && !selectedTagId ? 'No executions yet' : t.common.noResults}
+                title={executions.length === 0 && !q && executionFilters.activeCount === 0 && !selectedTagId ? 'No executions yet' : t.common.noResults}
                 description="Execution records will appear here once pipelines are triggered or backfilled."
                 icon={Activity}
               />

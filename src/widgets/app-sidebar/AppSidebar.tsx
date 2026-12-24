@@ -292,11 +292,28 @@ export function AppSidebar({ mobileOpen, onCloseMobile }: AppSidebarProps) {
                               strokeWidth={1.65}
                               aria-hidden="true"
                             />
-                            {!isCompact && <span className="truncate">{t.nav[item.id]}</span>}
-                            {item.id === 'notifications' && unreadNotifications > 0 && (
-                              <span className={`${isCompact ? 'absolute -top-0.5 -end-0.5' : 'ms-auto'} min-w-4 h-4 px-1 rounded-full bg-amber-500 text-white text-[10px] font-semibold tabular-nums inline-flex items-center justify-center`}>
-                                {unreadNotifications > 99 ? '99+' : unreadNotifications}
+                            {!isCompact && (
+                              <span className="truncate">
+                                {t.nav[item.id]}
+                                {item.id === 'notifications' && unreadNotifications > 0 && (
+                                  <sup
+                                    aria-label={`${unreadNotifications} unread`}
+                                    className={`ms-1 text-[0.72em] font-medium tabular-nums -top-[0.48em] leading-none ${
+                                      active ? 'text-[var(--gradian-obsidian-fg)]/80' : 'text-amber-600 dark:text-amber-400'
+                                    }`}
+                                  >
+                                    {unreadNotifications > 99 ? '99+' : unreadNotifications}
+                                  </sup>
+                                )}
                               </span>
+                            )}
+                            {isCompact && item.id === 'notifications' && unreadNotifications > 0 && (
+                              <sup
+                                aria-label={`${unreadNotifications} unread`}
+                                className="absolute -top-0.5 end-0 text-[9px] font-semibold tabular-nums leading-none text-amber-600 dark:text-amber-400"
+                              >
+                                {unreadNotifications > 99 ? '99+' : unreadNotifications}
+                              </sup>
                             )}
                           </button>
                           {showChildren && (

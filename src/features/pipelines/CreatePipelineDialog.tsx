@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { apiRequest } from '../../shared/api/client';
 import { useApp } from '../../shared/lib/app-context';
+import { PIPELINE_TEMPLATES } from '../../shared/lib/pipeline-phase3';
 import type { PipelineDTO } from '../../shared/types/platform';
 import { Button } from '../../shared/ui/Button';
 import { Dialog } from '../../shared/ui/Dialog';
@@ -10,7 +11,6 @@ const EMPTY_FORM = {
   name: '',
   description: '',
   tenantId: '',
-  pipelineType: 'incremental',
   environment: 'production',
 };
 
@@ -19,21 +19,31 @@ export function CreatePipelineDialog({
   onClose,
   onCreated,
   initial,
+  initialTemplateId,
 }: {
   open: boolean;
   onClose: () => void;
   onCreated: (pipeline: PipelineDTO) => void | Promise<void>;
   initial?: Partial<typeof EMPTY_FORM>;
+  initialTemplateId?: string | null;
 }) {
   const { notify, accessibleTenants, activeTenantId, isPlatformAdmin, isLiveMode } = useApp();
   const [form, setForm] = useState({ ...EMPTY_FORM, ...initial });
+  const [selectedTemplateId, setSelectedTemplateId] = useState<string | null>(initialTemplateId ?? null);
   const [creating, setCreating] = useState(false);
 
   useEffect(() => {
-    if (open) setForm({ ...EMPTY_FORM, ...initial });
+    if (open) {
+      setForm({ ...EMPTY_FORM, ...initial });
+      setSelectedTemplateId(initialTemplateId ?? null);
+    }
     // Reset the shared dialog whenever it opens, including template defaults.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open]);
+  }, [open, initialTemplateId]);
+
+  const selectedTemplate = selectedTemplateId
+    ? PIPELINE_TEMPLATES.find((tpl) => tpl.id === selectedTemplateId) ?? null
+    : null;
 
   const close = () => {
     if (creating) return;
@@ -53,18 +63,35 @@ export function CreatePipelineDialog({
     }
     setCreating(true);
     try {
+      const payload: Record<string, unknown> = {
+        tenantId,
+        name: form.name.trim(),
+        description: form.description.trim(),
+        environment: form.environment,
+      };
+      if (selectedTemplate) {
+        payload.pipelineType = selectedTemplate.pipelineType;
+        payload.extractionStrategy = selectedTemplate.extractionStrategy;
+        payload.loadStrategy = selectedTemplate.loadStrategy;
+        payload.batchSize = selectedTemplate.batchSize;
+        payload.parallelism = selectedTemplate.parallelism;
+        payload.tags = selectedTemplate.tags;
+        if (selectedTemplate.watermarkColumn) payload.watermarkColumn = selectedTemplate.watermarkColumn;
+        if (selectedTemplate.primaryKeyColumn) payload.primaryKeyColumn = selectedTemplate.primaryKeyColumn;
+        if (selectedTemplate.scheduleCron) payload.scheduleCron = selectedTemplate.scheduleCron;
+      }
       const res = await apiRequest<{ pipeline: PipelineDTO }>('/pipelines', {
         method: 'POST',
-        body: JSON.stringify({
-          tenantId,
-          name: form.name.trim(),
-          description: form.description.trim(),
-          pipelineType: form.pipelineType,
-          environment: form.environment,
-        }),
+        body: JSON.stringify(payload),
       });
-      notify(`Pipeline "${res.pipeline.name}" (${res.pipeline.code}) created.`, 'success');
+      notify(
+        selectedTemplate
+          ? `Pipeline "${res.pipeline.name}" (${res.pipeline.code}) created from "${selectedTemplate.name}".`
+          : `Pipeline "${res.pipeline.name}" (${res.pipeline.code}) created.`,
+        'success',
+      );
       setForm(EMPTY_FORM);
+      setSelectedTemplateId(null);
       onClose();
       await onCreated(res.pipeline);
     } catch (err) {
@@ -78,7 +105,11 @@ export function CreatePipelineDialog({
     <Dialog
       open={open}
       title="Create New Pipeline"
-      description="Define a pipeline workspace and start designing its DAG immediately."
+      description={
+        selectedTemplate
+          ? `Creating pipeline from template "${selectedTemplate.name}".`
+          : 'Create a blank pipeline and configure connections and DAG nodes in the designer.'
+      }
       onClose={close}
       maxWidthClass="max-w-lg"
     >
@@ -115,20 +146,6 @@ export function CreatePipelineDialog({
               </select>
             </Field>
           )}
-          <Field label="Pipeline Type" htmlFor="new-pipe-type">
-            <select
-              id="new-pipe-type"
-              className={inputClass}
-              value={form.pipelineType}
-              onChange={(e) => setForm({ ...form, pipelineType: e.target.value })}
-            >
-              <option value="full">Full / Batch</option>
-              <option value="incremental">Incremental</option>
-              <option value="cdc">CDC</option>
-              <option value="snapshot">Snapshot</option>
-              <option value="transformation">Transformation</option>
-            </select>
-          </Field>
           <Field label="Environment" htmlFor="new-pipe-env">
             <select
               id="new-pipe-env"

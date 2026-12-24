@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { CheckCircle2, FileCheck, RefreshCw, Trash2, XCircle, AlertTriangle } from 'lucide-react';
 import { apiRequest } from '../../shared/api/client';
 import { DEMO_ASSETS, DEMO_DATA_CONTRACTS, DEMO_EXECUTIONS, DEMO_SCHEMA_CHANGES } from '../../shared/api/demo-seed';
@@ -32,8 +32,11 @@ import {
 } from '../../shared/ui/DataTable';
 import { Dialog } from '../../shared/ui/Dialog';
 import { EmptyState, Field, inputClass } from '../../shared/ui/FormPrimitives';
+import { KpiCard } from '../../shared/ui/KpiCard';
 import { Panel } from '../../shared/ui/Panel';
+import { SectionHero, visibleCountLabel } from '../../shared/ui/SectionHero';
 import { StatusLabel } from '../../shared/ui/StatusLabel';
+import { useTableFilters } from '../../shared/ui/TableFilter';
 
 export function ContractsSection() {
   const { isLiveMode, locale, notify, t, can } = useApp();
@@ -192,11 +195,27 @@ export function ContractsSection() {
     }
   };
 
+  const contractFilterDefs = useMemo(
+    () => [
+      { id: 'id', label: 'ID', type: 'text' as const, accessor: (c: DataContractDTO) => c.id },
+      { id: 'name', label: 'Contract', type: 'text' as const, accessor: (c: DataContractDTO) => c.name },
+      { id: 'targetTable', label: 'Target Table', type: 'text' as const, accessor: (c: DataContractDTO) => c.targetTable },
+      { id: 'owner', label: 'Owner', type: 'select' as const, accessor: (c: DataContractDTO) => c.owner },
+      { id: 'producerTeam', label: 'Producer Team', type: 'select' as const, accessor: (c: DataContractDTO) => c.producerTeam },
+      { id: 'consumerTeam', label: 'Consumer Team', type: 'select' as const, accessor: (c: DataContractDTO) => c.consumerTeam },
+      { id: 'enforcement', label: 'Enforcement', type: 'select' as const, accessor: (c: DataContractDTO) => c.enforcementMode },
+      { id: 'status', label: 'Status', type: 'select' as const, accessor: (c: DataContractDTO) => c.lastEvaluation?.status ?? 'pending' },
+      { id: 'freshness', label: 'SLA (min)', type: 'number' as const, accessor: (c: DataContractDTO) => c.maxFreshnessMinutes },
+    ],
+    [],
+  );
+  const contractFilters = useTableFilters(contracts, contractFilterDefs);
+
   const contractsTable = useTableState<
     DataContractDTO,
     'id' | 'name' | 'enforcement' | 'freshness' | 'status'
   >({
-    rows: contracts,
+    rows: contractFilters.filteredRows,
     searchText: (c) =>
       `${c.id} ${c.name} ${c.targetTable} ${c.owner} ${c.producerTeam} ${c.consumerTeam} ${c.enforcementMode} ${c.lastEvaluation?.status ?? ''}`,
     sortValue: (c, key) => {
@@ -216,43 +235,20 @@ export function ContractsSection() {
   const violatedCount = contracts.filter((c) => c.lastEvaluation?.status === 'violated').length;
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <h1 className="text-xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">
-            {t.nav.contracts}
-          </h1>
-          <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
-            Producer/consumer schema expectations, freshness SLAs, row-volume floors, and pipeline enforcement policies.
-          </p>
-        </div>
-      </div>
+    <div className="space-y-5 min-w-0 max-w-full">
+      <SectionHero
+        eyebrow="Data Governance"
+        title={t.nav.contracts}
+        description="Producer/consumer schema expectations, freshness SLAs, row-volume floors, and pipeline enforcement policies."
+        countLabel={visibleCountLabel([{ count: contracts.length, singular: 'contract' }])}
+        icon={FileCheck}
+      />
 
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-3">
-          <p className="text-[11px] text-slate-500 dark:text-slate-400">Total Contracts</p>
-          <p className="text-lg font-semibold text-slate-900 dark:text-slate-100 tabular-nums mt-0.5">
-            {contracts.length}
-          </p>
-        </div>
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-3">
-          <p className="text-[11px] text-slate-500 dark:text-slate-400">Passing</p>
-          <p className="text-lg font-semibold text-emerald-700 dark:text-emerald-400 tabular-nums mt-0.5">
-            {passingCount}
-          </p>
-        </div>
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-3">
-          <p className="text-[11px] text-slate-500 dark:text-slate-400">Warning</p>
-          <p className="text-lg font-semibold text-amber-700 dark:text-amber-400 tabular-nums mt-0.5">
-            {warningCount}
-          </p>
-        </div>
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-3">
-          <p className="text-[11px] text-slate-500 dark:text-slate-400">Violated</p>
-          <p className="text-lg font-semibold text-red-700 dark:text-red-400 tabular-nums mt-0.5">
-            {violatedCount}
-          </p>
-        </div>
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
+        <KpiCard label="Total Contracts" value={String(contracts.length)} icon={FileCheck} tone="violet" />
+        <KpiCard label="Passing" value={String(passingCount)} icon={CheckCircle2} tone="green" />
+        <KpiCard label="Warning" value={String(warningCount)} icon={AlertTriangle} tone="amber" />
+        <KpiCard label="Violated" value={String(violatedCount)} icon={XCircle} tone="red" />
       </div>
 
       <div className="grid grid-cols-1 xl:grid-cols-3 gap-6">
@@ -266,6 +262,14 @@ export function ContractsSection() {
               searchValue={contractsTable.search}
               onSearchChange={contractsTable.onSearchChange}
               searchPlaceholder="Search contracts..."
+              tableFilter={{
+                columns: contractFilters.columns,
+                rules: contractFilters.rules,
+                onChange: (next) => {
+                  contractFilters.setRules(next);
+                  contractsTable.setPage(1);
+                },
+              }}
               viewMode={viewMode === 'grid' ? 'grid' : 'list'}
               onViewModeChange={(mode) => setViewMode(mode === 'grid' ? 'grid' : 'table')}
               actions={
@@ -446,10 +450,10 @@ export function ContractsSection() {
         >
           <div className="p-5 space-y-3 text-xs">
             {!selected || !selected.lastEvaluation ? (
-              <p className="text-slate-500">Click Evaluate to inspect schema, freshness, and drift checks.</p>
+              <p className="text-ink-muted">Click Evaluate to inspect schema, freshness, and drift checks.</p>
             ) : (
               <>
-                <p className="text-[11px] text-slate-500 tabular-nums">
+                <p className="text-[11px] text-ink-muted tabular-nums">
                   Evaluated {formatDateTime(selected.lastEvaluation.evaluatedAt, locale)}
                 </p>
                 <ul className="space-y-2.5">
@@ -465,17 +469,17 @@ export function ContractsSection() {
                         ? 'text-emerald-700 dark:text-emerald-400'
                         : chk.status === 'warning'
                           ? 'text-amber-700 dark:text-amber-400'
-                          : 'text-red-700 dark:text-red-400';
+                          : 'text-rose-700 dark:text-rose-400';
                     return (
                       <li
                         key={chk.check}
-                        className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3 space-y-1"
+                        className="rounded-lg border border-line bg-surface-subtle p-3 space-y-1"
                       >
                         <div className={`flex items-center gap-1.5 font-mono text-[11px] font-medium ${color}`}>
                           <Icon className="w-3.5 h-3.5 shrink-0" />
                           <span>{chk.check}</span>
                         </div>
-                        <p className="text-slate-600 dark:text-slate-300 leading-relaxed">{chk.detail}</p>
+                        <p className="text-ink-secondary leading-relaxed">{chk.detail}</p>
                       </li>
                     );
                   })}

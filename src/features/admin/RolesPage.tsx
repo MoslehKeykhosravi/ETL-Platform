@@ -1,5 +1,15 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { LockKeyhole, Pencil, ShieldCheck, Trash2, UserPlus, Users } from 'lucide-react';
+import {
+  CheckCircle2,
+  Loader2,
+  LockKeyhole,
+  Pencil,
+  ShieldCheck,
+  Trash2,
+  UserPlus,
+  Users,
+  XCircle,
+} from 'lucide-react';
 import { apiRequest } from '../../shared/api/client';
 import { useApp } from '../../shared/lib/app-context';
 import { downloadTableCsv } from '../../shared/lib/export-table';
@@ -23,9 +33,11 @@ import {
   TableToolbar,
 } from '../../shared/ui/DataTable';
 import { Dialog } from '../../shared/ui/Dialog';
+import { TenantTag, UserTag } from '../../shared/ui/EntityTags';
 import { EmptyState, Field, inputClass } from '../../shared/ui/FormPrimitives';
 import { Panel } from '../../shared/ui/Panel';
 import { SectionHero, visibleCountLabel } from '../../shared/ui/SectionHero';
+import { useTableFilters } from '../../shared/ui/TableFilter';
 
 type Permission = {
   id: string;
@@ -56,7 +68,6 @@ type Modal = { kind: 'create' } | { kind: 'edit' | 'delete' | 'assign'; role: Ro
 type DialogActions = { saving: boolean; onClose: () => void };
 
 const adminId = 'platform_admin';
-const requiredGrants = ['role:manage', 'user:manage'];
 const pipelineNote = 'Pipeline deletion is unavailable to all roles.';
 
 function groupByModule(permissions: Permission[]) {
@@ -69,122 +80,218 @@ function groupByModule(permissions: Permission[]) {
   return Array.from(groups);
 }
 
-function PermissionSwitch({
-  granted,
-  disabled,
-  label,
-  busy,
-  onToggle,
-}: {
-  granted: boolean;
-  disabled: boolean;
-  label: string;
-  busy: boolean;
-  onToggle: () => void;
-}) {
-  return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={granted}
-      aria-label={`${label}: ${granted ? 'Access granted' : 'Access denied'}`}
-      disabled={disabled || busy}
-      onClick={onToggle}
-      className={`relative h-6 w-11 shrink-0 rounded-full transition-colors duration-200 cursor-pointer disabled:cursor-not-allowed disabled:opacity-60 ${
-        granted ? 'bg-emerald-500' : 'bg-rose-500'
-      }`}
-    >
-      <span
-        className={`absolute top-0.5 size-5 rounded-full bg-white shadow-sm transition-transform duration-200 ${
-          granted ? 'translate-x-5' : 'translate-x-0.5'
-        }`}
-      />
-    </button>
-  );
-}
-
 function Capabilities({
   role,
   permissions,
-  busyId,
+  busyIds,
   onToggle,
+  onBulkUpdate,
 }: {
   role: Role;
   permissions: Permission[];
-  busyId: string | null;
+  busyIds: Set<string>;
   onToggle: (permissionId: string, granted: boolean) => void;
+  onBulkUpdate: (nextPermissions: string[], message: string) => void;
 }) {
   const admin = role.id === adminId;
+  const manageableIds = useMemo(
+    () => (admin ? [] : permissions.filter((p) => !p.platformOnly).map((p) => p.id)),
+    [admin, permissions],
+  );
+  const allManageableSelected =
+    !admin &&
+    manageableIds.length > 0 &&
+    manageableIds.every((id) => role.permissions.includes(id));
+
+  const effectiveGranted = (permId: string) =>
+    admin ? true : role.permissions.includes(permId);
+
+  const toggleAllRolePermissions = () => {
+    if (admin || manageableIds.length === 0) return;
+    if (allManageableSelected) {
+      onBulkUpdate([], 'Cleared all editable permissions.');
+    } else {
+      onBulkUpdate(manageableIds, 'Selected all available permissions.');
+    }
+  };
+
+  const toggleModulePermissions = (items: Permission[]) => {
+    if (admin) return;
+    const moduleManageable = items.filter((p) => !p.platformOnly).map((p) => p.id);
+    if (moduleManageable.length === 0) return;
+    const allGranted = moduleManageable.every((id) => role.permissions.includes(id));
+    const next = allGranted
+      ? role.permissions.filter((id) => !moduleManageable.includes(id))
+      : Array.from(new Set([...role.permissions, ...moduleManageable]));
+    onBulkUpdate(next, allGranted ? 'Module permissions cleared.' : 'Module permissions selected.');
+  };
+
   return (
-    <div className="divide-y divide-line-subtle">
-      {groupByModule(permissions).map(([module, items]) => (
-        <div key={module} className="px-5 py-3 space-y-2">
-          <h4 className="text-xs font-semibold text-ink">{module}</h4>
-          <div className="grid gap-2 sm:grid-cols-2">
-            {items.map((item) => {
-              const granted = role.permissions.includes(item.id);
-              const required = admin && requiredGrants.includes(item.id);
-              const locked = required || (!admin && item.platformOnly);
-              return (
-                <div
-                  key={item.id}
-                  className={`flex items-start justify-between gap-3 rounded-2xl border px-3 py-2 ${
-                    granted
-                      ? 'border-emerald-200 bg-emerald-50/80 dark:border-emerald-500/30 dark:bg-emerald-500/10'
-                      : 'border-rose-200 bg-rose-50/80 dark:border-rose-500/30 dark:bg-rose-500/10'
-                  }`}
-                >
-                  <div className="min-w-0">
-                    <p className="text-xs font-medium text-ink">{item.label}</p>
-                    <p className={`text-[11px] font-semibold ${granted ? 'text-emerald-700 dark:text-emerald-300' : 'text-rose-700 dark:text-rose-300'}`}>
-                      {granted ? 'Access granted' : 'Access denied'}
-                      {locked ? ` · ${required ? 'Required' : 'Platform only'}` : ''}
-                    </p>
-                    <p className="text-[11px] text-ink-muted mt-0.5">{item.description}</p>
-                  </div>
-                  <PermissionSwitch
-                    granted={granted}
-                    disabled={locked}
-                    busy={busyId === item.id}
-                    label={item.label}
-                    onToggle={() => onToggle(item.id, !granted)}
-                  />
-                </div>
-              );
-            })}
-          </div>
+    <div>
+      <div className="px-4 py-2 border-b border-line-subtle bg-surface-subtle/40 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+        <div className="flex items-center gap-1.5 text-ink-muted">
+          {admin ? (
+            <>
+              <LockKeyhole className="w-3.5 h-3.5 text-violet-600 dark:text-violet-400 shrink-0" />
+              <span>Protected role — Administrator retains all {permissions.length} permissions.</span>
+            </>
+          ) : (
+            <span className="tabular-nums">
+              {role.permissions.length} of {manageableIds.length} available permissions assigned
+            </span>
+          )}
         </div>
-      ))}
-      <p className="px-5 py-3 text-xs text-ink-muted">{pipelineNote}</p>
+        {!admin && manageableIds.length > 0 && (
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={busyIds.size > 0}
+              onClick={toggleAllRolePermissions}
+              className="text-[11px] font-medium text-accent-ink hover:underline disabled:opacity-40 cursor-pointer"
+            >
+              {allManageableSelected ? 'Clear all' : 'Select all'}
+            </button>
+          </div>
+        )}
+      </div>
+
+      <div className="divide-y divide-line-subtle">
+        {groupByModule(permissions).map(([module, items]) => {
+          const moduleManageable = items.filter((p) => !p.platformOnly);
+          const moduleAllSelected =
+            !admin &&
+            moduleManageable.length > 0 &&
+            moduleManageable.every((i) => role.permissions.includes(i.id));
+          const grantedCount = items.filter((i) => effectiveGranted(i.id)).length;
+
+          return (
+            <div key={module} className="px-4 py-3 space-y-2">
+              <div className="flex items-center justify-between gap-2 pb-1 border-b border-line-subtle/60">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="w-1 h-3.5 rounded-full bg-violet-500/70 shrink-0" aria-hidden="true" />
+                  <h4 className="text-[11.5px] font-semibold text-ink tracking-tight truncate">{module}</h4>
+                  <span className="text-[10px] font-mono tabular-nums text-ink-subtle">
+                    {grantedCount}/{items.length}
+                  </span>
+                </div>
+                {!admin && moduleManageable.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={busyIds.size > 0}
+                    onClick={() => toggleModulePermissions(items)}
+                    className="text-[10.5px] font-medium text-ink-muted hover:text-accent-ink hover:underline disabled:opacity-40 cursor-pointer shrink-0"
+                  >
+                    {moduleAllSelected ? 'Clear' : 'Select all'}
+                  </button>
+                )}
+              </div>
+
+              <div className="grid gap-x-2 gap-y-0.5 ps-3 sm:grid-cols-2 xl:grid-cols-3">
+                {items.map((item) => {
+                  const granted = effectiveGranted(item.id);
+                  const locked = admin || item.platformOnly;
+                  const busy = busyIds.has(item.id);
+
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      role="checkbox"
+                      aria-checked={granted}
+                      aria-label={`${item.module} — ${item.label} (${granted ? 'Enabled' : 'Disabled'})`}
+                      title={
+                        locked
+                          ? `${item.description} (${admin ? 'Protected Administrator permission' : 'Platform only'})`
+                          : item.description
+                      }
+                      disabled={locked || busy}
+                      onClick={() => onToggle(item.id, !granted)}
+                      className={`group flex items-center gap-2 rounded-md px-2 py-1 text-start text-[11.5px] leading-snug transition-colors duration-100 min-w-0 cursor-pointer disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500/35 ${
+                        locked
+                          ? 'opacity-75'
+                          : 'hover:bg-surface-hover'
+                      }`}
+                    >
+                      <span className="inline-flex items-center justify-center shrink-0">
+                        {busy ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin text-accent-ink" />
+                        ) : granted ? (
+                          <CheckCircle2
+                            className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 transition-transform duration-100 group-hover:scale-110"
+                            strokeWidth={2.2}
+                            aria-hidden="true"
+                          />
+                        ) : (
+                          <XCircle
+                            className="w-3.5 h-3.5 text-rose-500/90 dark:text-rose-400/90 transition-transform duration-100 group-hover:scale-110"
+                            strokeWidth={2}
+                            aria-hidden="true"
+                          />
+                        )}
+                      </span>
+                      <span
+                        className={`truncate min-w-0 flex-1 ${
+                          granted ? 'text-ink font-medium' : 'text-ink-secondary'
+                        }`}
+                      >
+                        {item.label}
+                      </span>
+                      {locked && (
+                        <LockKeyhole className="w-3 h-3 text-ink-subtle shrink-0" aria-hidden="true" />
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          );
+        })}
+        <p className="px-4 py-2 text-[10.5px] text-ink-subtle">{pipelineNote}</p>
+      </div>
     </div>
   );
 }
 
 function RoleEditor({
-  role, permissions, saving, onClose, onSave,
+  role,
+  permissions,
+  saving,
+  onClose,
+  onSave,
 }: DialogActions & { role?: Role; permissions: Permission[]; onSave: (draft: RoleDraft) => void }) {
   const admin = role?.id === adminId;
   const [name, setName] = useState(role?.name ?? '');
   const [description, setDescription] = useState(role?.description ?? '');
   const [selected, setSelected] = useState(role?.permissions ?? []);
-  const grants = permissions
-    .filter((p) => (admin && requiredGrants.includes(p.id)) || ((admin || !p.platformOnly) && selected.includes(p.id)))
-    .map((p) => p.id);
+  const manageableIds = useMemo(
+    () => permissions.filter((p) => !p.platformOnly).map((p) => p.id),
+    [permissions],
+  );
+  const grants = admin
+    ? permissions.map((p) => p.id)
+    : permissions.filter((p) => !p.platformOnly && selected.includes(p.id)).map((p) => p.id);
+  const allSelected = !admin && manageableIds.length > 0 && manageableIds.every((id) => selected.includes(id));
 
   return (
     <Dialog
       open
       title={role ? 'Edit Role' : 'Create Role'}
-      description={admin ? 'The administrator name and management permissions are protected.' : 'Only platform administrators can hold platform-only permissions.'}
+      description={
+        admin
+          ? 'The built-in Administrator role is protected and cannot be modified.'
+          : 'Configure role details and assign permissions. Platform-only permissions remain restricted to Administrator.'
+      }
       maxWidthClass="max-w-3xl"
       onClose={onClose}
       footer={
         <>
           <span className="me-auto text-xs text-ink-muted tabular-nums">{grants.length} selected</span>
           <Button disabled={saving} onClick={onClose}>Cancel</Button>
-          <Button variant="primary" type="submit" form="role-editor" disabled={saving || !name.trim()}>
-            {saving ? 'Saving…' : role ? 'Save Changes' : 'Create Role'}
-          </Button>
+          {!admin && (
+            <Button variant="primary" type="submit" form="role-editor" disabled={saving || !name.trim()}>
+              {saving ? 'Saving…' : role ? 'Apply' : 'Create Role'}
+            </Button>
+          )}
         </>
       }
     >
@@ -193,7 +300,9 @@ function RoleEditor({
         className="space-y-4"
         onSubmit={(event) => {
           event.preventDefault();
-          if (name.trim() && !saving) onSave({ name: name.trim(), description: description.trim(), permissions: grants });
+          if (!admin && name.trim() && !saving) {
+            onSave({ name: name.trim(), description: description.trim(), permissions: grants });
+          }
         }}
       >
         <div className="grid gap-3 sm:grid-cols-[1fr_2fr]">
@@ -201,44 +310,105 @@ function RoleEditor({
             <input id="role-name" className={inputClass} required disabled={admin} value={name} onChange={(e) => setName(e.target.value)} />
           </Field>
           <Field label="Description" htmlFor="role-description">
-            <input id="role-description" className={inputClass} value={description} onChange={(e) => setDescription(e.target.value)} />
+            <input id="role-description" className={inputClass} disabled={admin} value={description} onChange={(e) => setDescription(e.target.value)} />
           </Field>
         </div>
-        <p className="text-xs text-ink-muted">{pipelineNote}</p>
-        {groupByModule(permissions).map(([module, items]) => (
-          <fieldset key={module} className="border-t border-line-subtle">
-            <legend className="pe-2 text-xs font-semibold text-ink">{module}</legend>
-            <div className="grid gap-x-4 gap-y-2 pt-2 sm:grid-cols-2">
-              {items.map((item) => {
-                const required = admin && requiredGrants.includes(item.id);
-                const locked = required || (!admin && item.platformOnly);
-                return (
-                  <label key={item.id} className={`flex items-start gap-2 text-xs ${locked ? 'text-ink-muted' : 'text-ink cursor-pointer'}`}>
-                    <input
-                      type="checkbox"
-                      className="mt-0.5 accent-violet-600"
-                      checked={grants.includes(item.id)}
-                      disabled={locked || saving}
-                      onChange={(e) => setSelected(e.target.checked ? [...selected, item.id] : selected.filter((id) => id !== item.id))}
-                    />
-                    <span>
-                      <span className="font-medium">{item.label}</span>
-                      {locked && <span className="ms-1.5 text-ink-muted">· {required ? 'Required' : 'Platform only'}</span>}
-                      <span className="block text-ink-muted mt-0.5">{item.description}</span>
+        <div className="flex items-center justify-between gap-2 text-xs text-ink-muted">
+          <span>{pipelineNote}</span>
+          {!admin && (
+            <button
+              type="button"
+              onClick={() => setSelected(allSelected ? [] : manageableIds)}
+              className="text-accent-ink font-medium hover:underline cursor-pointer"
+            >
+              {allSelected ? 'Clear all permissions' : 'Select all permissions'}
+            </button>
+          )}
+        </div>
+        <div className="divide-y divide-line-subtle border-t border-line-subtle">
+          {groupByModule(permissions).map(([module, items]) => {
+            const moduleManageable = items.filter((p) => !p.platformOnly).map((p) => p.id);
+            const moduleAllSelected =
+              !admin && moduleManageable.length > 0 && moduleManageable.every((id) => selected.includes(id));
+            const grantedCount = items.filter((item) => grants.includes(item.id)).length;
+
+            return (
+              <fieldset key={module} className="py-2.5 space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="w-1 h-3 rounded-full bg-violet-500/70 shrink-0" aria-hidden="true" />
+                    <legend className="text-[11.5px] font-semibold text-ink tracking-tight">{module}</legend>
+                    <span className="text-[10px] font-mono tabular-nums text-ink-subtle">
+                      {grantedCount}/{items.length}
                     </span>
-                  </label>
-                );
-              })}
-            </div>
-          </fieldset>
-        ))}
+                  </div>
+                  {!admin && moduleManageable.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={() => {
+                        const next = moduleAllSelected
+                          ? selected.filter((id) => !moduleManageable.includes(id))
+                          : Array.from(new Set([...selected, ...moduleManageable]));
+                        setSelected(next);
+                      }}
+                      className="text-[10.5px] font-medium text-ink-muted hover:text-accent-ink hover:underline cursor-pointer disabled:opacity-40"
+                    >
+                      {moduleAllSelected ? 'Clear' : 'Select all'}
+                    </button>
+                  )}
+                </div>
+                <div className="grid gap-x-2 gap-y-0.5 ps-3 sm:grid-cols-2">
+                  {items.map((item) => {
+                    const checked = grants.includes(item.id);
+                    const locked = admin || item.platformOnly;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        role="checkbox"
+                        aria-checked={checked}
+                        disabled={locked || saving}
+                        title={item.description}
+                        onClick={() =>
+                          setSelected(
+                            checked
+                              ? selected.filter((id) => id !== item.id)
+                              : [...selected, item.id],
+                          )
+                        }
+                        className={`flex items-center gap-2 rounded-md px-2 py-1 text-start text-[11.5px] leading-snug transition-colors min-w-0 cursor-pointer disabled:cursor-not-allowed ${
+                          locked ? 'opacity-75' : 'hover:bg-surface-hover'
+                        }`}
+                      >
+                        {checked ? (
+                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" strokeWidth={2.2} aria-hidden="true" />
+                        ) : (
+                          <XCircle className="w-3.5 h-3.5 text-rose-500/90 dark:text-rose-400/90 shrink-0" strokeWidth={2} aria-hidden="true" />
+                        )}
+                        <span className={`truncate flex-1 ${checked ? 'text-ink font-medium' : 'text-ink-secondary'}`}>
+                          {item.label}
+                        </span>
+                        {locked && <LockKeyhole className="w-3 h-3 text-ink-subtle shrink-0" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              </fieldset>
+            );
+          })}
+        </div>
       </form>
     </Dialog>
   );
 }
 
 function AssignmentDialog({
-  role, roles, saving, onClose, onAssign,
+  role,
+  roles,
+  saving,
+  onClose,
+  onAssign,
 }: DialogActions & { role: Role; roles: Role[]; onAssign: (user: UserDTO, tenantId: number | null) => void }) {
   const { accessibleTenants, user, t } = useApp();
   const [users, setUsers] = useState<UserDTO[]>([]);
@@ -255,11 +425,12 @@ function AssignmentDialog({
   }, []);
 
   const target = users.find((u) => String(u.id) === userId);
-  const accountOnly = role.id === adminId || target?.role === adminId;
+  const targetIsAdmin = target?.role === adminId;
+  const accountOnly = role.id === adminId;
   const tenantId = accountOnly || scope === 'account' ? null : Number(scope);
   const current = tenantId === null ? target?.role : target?.memberships?.find((m) => m.tenantId === tenantId)?.role;
   const currentName = roles.find((r) => r.id === current)?.name ?? current;
-  const ready = target && (accountOnly || scope) && current !== role.id;
+  const ready = target && !targetIsAdmin && (accountOnly || scope) && current !== role.id;
 
   return (
     <Dialog
@@ -289,14 +460,24 @@ function AssignmentDialog({
               onChange={(e) => { setUserId(e.target.value); setScope(''); }}
             >
               <option value="">Choose a user</option>
-              {users.map((u) => (
-                <option key={u.id} value={u.id} disabled={u.id === user?.id}>
-                  {u.displayName ? `${u.displayName} (${u.username})` : u.username}
-                </option>
-              ))}
+              {users.map((u) => {
+                const locked = u.id === user?.id || u.role === adminId;
+                return (
+                  <option key={u.id} value={u.id} disabled={locked}>
+                    {u.displayName ? `${u.displayName} (${u.username})` : u.username}
+                    {u.role === adminId ? ' — Protected Administrator' : ''}
+                  </option>
+                );
+              })}
             </select>
           </Field>
-          {!accountOnly && (
+          {targetIsAdmin && (
+            <p className="text-xs text-amber-700 dark:text-amber-300 flex items-center gap-1.5">
+              <LockKeyhole className="w-3.5 h-3.5 shrink-0" />
+              The Administrator account role is protected and cannot be modified.
+            </p>
+          )}
+          {!accountOnly && !targetIsAdmin && (
             <Field label="Scope" htmlFor="assignment-scope">
               <select id="assignment-scope" className={inputClass} value={scope} disabled={!target} onChange={(e) => setScope(e.target.value)}>
                 <option value="">Choose account or tenant</option>
@@ -310,16 +491,15 @@ function AssignmentDialog({
             </Field>
           )}
           <div className="space-y-1 text-xs text-ink-secondary" aria-live="polite">
-            {current && <p className="font-medium">{current === role.id ? 'Already assigned in this scope.' : `Replaces ${currentName}.`}</p>}
+            {current && !targetIsAdmin && (
+              <p className="font-medium">{current === role.id ? 'Already assigned in this scope.' : `Replaces ${currentName}.`}</p>
+            )}
             {role.id === adminId ? (
               <p>This account role grants global access across all tenants.</p>
             ) : (
-              <>
-                {target?.role === adminId && <p className="font-medium text-rose-600">Replacing this account role removes global administrator access.</p>}
-                <p>{tenantId === null
-                  ? 'The account role applies only without memberships. Existing tenant roles will stay in effect.'
-                  : 'A tenant role takes precedence in that tenant. Other memberships stay unchanged.'}</p>
-              </>
+              <p>{tenantId === null
+                ? 'The account role applies only without memberships. Existing tenant roles will stay in effect.'
+                : 'A tenant role takes precedence in that tenant. Other memberships stay unchanged.'}</p>
             )}
           </div>
         </div>
@@ -329,13 +509,17 @@ function AssignmentDialog({
 }
 
 async function assignRole(target: UserDTO, role: string, tenantId: number | null) {
+  if (target.role === adminId) {
+    throw new Error('The Administrator account role is protected and cannot be modified.');
+  }
   if (tenantId === null) {
     return apiRequest(`/users/${target.id}/role`, { method: 'PATCH', body: JSON.stringify({ role }) });
   }
-  // The tenant endpoint replaces the entire list. Keep changes made while the dialog was open.
   const { users } = await apiRequest<{ users: UserDTO[] }>('/users');
   const latest = users.find((u) => u.id === target.id);
-  if (!latest?.memberships || latest.role === adminId) throw new Error('User access changed. Reopen the assignment and try again.');
+  if (!latest?.memberships || latest.role === adminId) {
+    throw new Error('User access changed or is protected. Reopen the assignment and try again.');
+  }
   const assignments = latest.memberships
     .filter((m) => m.tenantId !== tenantId)
     .map(({ tenantId, role }) => ({ tenantId, role }));
@@ -354,7 +538,7 @@ export function RolesPage() {
   const [showMembers, setShowMembers] = useState(false);
   const [modal, setModal] = useState<Modal | null>(null);
   const [saving, setSaving] = useState(false);
-  const [permissionBusy, setPermissionBusy] = useState<string | null>(null);
+  const [busyIds, setBusyIds] = useState<Set<string>>(new Set());
 
   const load = useCallback(async (selectName?: string) => {
     if (!allowed) return;
@@ -395,46 +579,84 @@ export function RolesPage() {
           : `Tenant: ${member.tenantName || `#${member.tenantId}`}`,
     [selected?.id],
   );
-  const assignmentTable = useTableState<Role['members'][number], 'id' | 'user' | 'username' | 'scope'>({
-    rows: assignmentRows,
+  const assignmentFilterDefs = useMemo(
+    () => [
+      { id: 'id', label: 'ID', type: 'number' as const, accessor: (m: Role['members'][number]) => m.userId },
+      { id: 'username', label: 'User', accessor: (m: Role['members'][number]) => m.username },
+      { id: 'displayName', label: 'Full Name', type: 'text' as const, accessor: (m: Role['members'][number]) => m.displayName || m.username },
+      { id: 'scope', label: 'Scope', accessor: (m: Role['members'][number]) => assignmentScope(m) },
+    ],
+    [assignmentScope],
+  );
+  const assignmentFilters = useTableFilters(assignmentRows, assignmentFilterDefs);
+  const assignmentTable = useTableState<Role['members'][number], 'id' | 'username' | 'user' | 'scope'>({
+    rows: assignmentFilters.filteredRows,
     searchText: (member) =>
       `${member.userId} ${member.username} ${member.displayName} ${assignmentScope(member)} ${member.tenantName ?? ''}`,
     sortValue: (member, key) => {
       if (key === 'id') return member.userId;
-      if (key === 'user') return member.displayName || member.username;
       if (key === 'username') return member.username;
+      if (key === 'user') return member.displayName || member.username;
       return assignmentScope(member);
     },
-    initialSort: 'user',
+    initialSort: 'username',
   });
 
   if (!allowed) return <EmptyState title="Access restricted" description="Only platform administrators can manage roles." />;
 
   const dialogActions = { saving, onClose: () => { if (!saving) setModal(null); } };
 
-  const togglePermission = async (permissionId: string, granted: boolean) => {
-    if (!selected || permissionBusy) return;
-    const next = granted
-      ? [...selected.permissions, permissionId]
-      : selected.permissions.filter((id) => id !== permissionId);
-    setPermissionBusy(permissionId);
+  const persistRolePermissions = async (role: Role, nextPermissions: string[], affectedIds: string[], toastMsg: string) => {
+    const previousPermissions = role.permissions;
+    // Optimistic update for snappy check/uncheck feedback
+    setCatalog((prev) => ({
+      ...prev,
+      roles: prev.roles.map((r) => (r.id === role.id ? { ...r, permissions: nextPermissions } : r)),
+    }));
+    setBusyIds(new Set(affectedIds));
     try {
-      await apiRequest(`/roles/${encodeURIComponent(selected.id)}`, {
+      await apiRequest(`/roles/${encodeURIComponent(role.id)}`, {
         method: 'PUT',
         body: JSON.stringify({
-          name: selected.name,
-          description: selected.description,
-          permissions: next,
+          name: role.name,
+          description: role.description,
+          permissions: nextPermissions,
         }),
       });
-      notify(granted ? 'Permission granted.' : 'Permission removed.', 'success');
-      await load();
-      if (selected.id === adminId) await refreshProfile();
+      notify(toastMsg, 'success');
+      if (role.id === adminId) await refreshProfile();
     } catch (err) {
+      // Roll back optimistic state on failure
+      setCatalog((prev) => ({
+        ...prev,
+        roles: prev.roles.map((r) => (r.id === role.id ? { ...r, permissions: previousPermissions } : r)),
+      }));
       notify(err instanceof Error ? err.message : 'Could not update permission.', 'error');
     } finally {
-      setPermissionBusy(null);
+      setBusyIds(new Set());
     }
+  };
+
+  const togglePermission = (permissionId: string, granted: boolean) => {
+    if (!selected || selected.id === adminId || busyIds.size > 0) return;
+    const next = granted
+      ? Array.from(new Set([...selected.permissions, permissionId]))
+      : selected.permissions.filter((id) => id !== permissionId);
+    void persistRolePermissions(
+      selected,
+      next,
+      [permissionId],
+      granted ? 'Permission granted.' : 'Permission removed.',
+    );
+  };
+
+  const bulkUpdatePermissions = (nextPermissions: string[], message: string) => {
+    if (!selected || selected.id === adminId || busyIds.size > 0) return;
+    const diff = permissions
+      .filter((p) => !p.platformOnly && nextPermissions.includes(p.id) !== selected.permissions.includes(p.id))
+      .map((p) => p.id);
+    if (diff.length === 0) return;
+    void persistRolePermissions(selected, nextPermissions, diff, message);
   };
 
   const save = async (request: () => Promise<unknown>, message: string, selectName?: string) => {
@@ -461,7 +683,7 @@ export function RolesPage() {
         title="Roles"
         countLabel={visibleCountLabel([{ count: filtered.length, singular: 'role' }])}
         icon={ShieldCheck}
-        description="Tenant users do not share one fixed role. Analyst, engineer, operator, steward, auditor, tenant admin, and custom roles each grant different pages and actions. Membership roles apply inside that tenant. Pipeline deletion is unavailable. Permission changes take effect on the next request."
+        description="Manage role permissions inline with instant check/uncheck controls. The built-in Administrator role is protected and retains every permission."
       />
       <TableToolbar
         searchValue={search}
@@ -479,46 +701,55 @@ export function RolesPage() {
       ) : error || !selected ? (
         <EmptyState title={error ? 'Could not load roles' : 'No roles found'} description={error || 'Try another search or create a role.'} icon={ShieldCheck} />
       ) : (
-        <div className="grid items-start gap-4 lg:grid-cols-[16rem_minmax(0,1fr)]">
+        <div className="grid items-start gap-4 lg:grid-cols-[15.5rem_minmax(0,1fr)]">
           <Panel>
-            <div className="max-h-60 overflow-y-auto divide-y divide-line-subtle lg:max-h-[65vh]">
+            <div className="max-h-60 overflow-y-auto divide-y divide-line-subtle lg:max-h-[68vh]">
               {filtered.map((role) => (
                 <button
                   key={role.id}
                   type="button"
                   aria-pressed={selected.id === role.id}
                   onClick={() => setSelectedId(role.id)}
-                  className={`flex w-full items-center gap-2 px-4 py-3 text-start text-xs cursor-pointer ${selected.id === role.id ? 'bg-accent-soft text-accent-ink' : 'text-ink hover:bg-surface-muted'}`}
+                  className={`flex w-full items-center gap-2 px-3.5 py-2.5 text-start text-xs cursor-pointer transition-colors ${selected.id === role.id ? 'bg-accent-soft text-accent-ink' : 'text-ink hover:bg-surface-muted'}`}
                 >
                   <span className="min-w-0 flex-1">
-                    <span className="block font-semibold break-words">{role.name}</span>
-                    <span className="block mt-1 text-ink-muted">{role.system ? 'System' : 'Custom'} · {role.permissions.length} permissions</span>
+                    <span className="flex items-center gap-1.5 font-semibold break-words">
+                      {role.id === adminId && <LockKeyhole className="w-3 h-3 shrink-0 text-violet-600 dark:text-violet-400" />}
+                      <span className="truncate">{role.name}</span>
+                    </span>
+                    <span className="block mt-0.5 text-[11px] text-ink-muted">
+                      {role.system ? 'System' : 'Custom'} · {role.id === adminId ? permissions.length : role.permissions.length} perms
+                    </span>
                   </span>
-                  <span title="Assignments" className="inline-flex items-center gap-1 text-ink-muted tabular-nums">
-                    <Users className="size-3.5" />{role.members.length}
+                  <span title="Assignments" className="inline-flex items-center gap-1 text-[11px] text-ink-muted tabular-nums">
+                    <Users className="size-3" />{role.members.length}
                   </span>
                 </button>
               ))}
             </div>
           </Panel>
           <Panel>
-            <div className="flex flex-wrap items-start justify-between gap-3 px-5 pt-4 pb-3">
+            <div className="flex flex-wrap items-start justify-between gap-3 px-4 pt-3.5 pb-2.5">
               <div className="min-w-0 flex-1 basis-48">
-                <h3 className="flex items-center gap-2 text-sm font-semibold text-ink">
-                  {selected.id === adminId && <LockKeyhole className="size-4 shrink-0" aria-label="Protected role" />}
+                <h3 className="flex items-center gap-1.5 text-sm font-semibold text-ink">
+                  {selected.id === adminId && (
+                    <LockKeyhole className="size-3.5 text-violet-600 dark:text-violet-400 shrink-0" aria-label="Protected role" />
+                  )}
                   <span className="break-words">{selected.name}</span>
                 </h3>
-                <p className="text-xs text-ink-muted mt-1 break-words">{selected.description}</p>
+                <p className="text-[11.5px] text-ink-muted mt-0.5 break-words">{selected.description}</p>
               </div>
               <div className="flex items-center gap-1.5">
-                {can('user:manage') && (
+                {can('user:manage') && selected.id !== adminId && (
                   <Button size="sm" variant="outlineAccent" onClick={() => setModal({ kind: 'assign', role: selected })}>
                     <UserPlus className="size-3.5" /> Assign User
                   </Button>
                 )}
-                <ActionIconButton label="Edit role" onClick={() => setModal({ kind: 'edit', role: selected })}>
-                  <Pencil className="size-4" />
-                </ActionIconButton>
+                {selected.id !== adminId && (
+                  <ActionIconButton label="Edit role" onClick={() => setModal({ kind: 'edit', role: selected })}>
+                    <Pencil className="size-3.5" />
+                  </ActionIconButton>
+                )}
                 {!selected.system && (
                   <ActionIconButton
                     tone="danger"
@@ -526,14 +757,14 @@ export function RolesPage() {
                     disabled={!!selected.members.length}
                     onClick={() => setModal({ kind: 'delete', role: selected })}
                   >
-                    <Trash2 className="size-4" />
+                    <Trash2 className="size-3.5" />
                   </ActionIconButton>
                 )}
               </div>
             </div>
-            <div className="flex flex-wrap gap-1 border-b border-line-subtle px-4 pb-2.5">
+            <div className="flex flex-wrap gap-1 border-b border-line-subtle px-4 pb-2">
               <Button size="sm" variant={showMembers ? 'ghost' : 'secondary'} aria-pressed={!showMembers} onClick={() => setShowMembers(false)}>
-                Effective permissions · {selected.permissions.length}
+                Permissions · {selected.id === adminId ? permissions.length : selected.permissions.length}
               </Button>
               <Button size="sm" variant={showMembers ? 'secondary' : 'ghost'} aria-pressed={showMembers} onClick={() => setShowMembers(true)}>
                 Assignments · {selected.members.length}
@@ -543,8 +774,9 @@ export function RolesPage() {
               <Capabilities
                 role={selected}
                 permissions={permissions}
-                busyId={permissionBusy}
-                onToggle={(permissionId, granted) => void togglePermission(permissionId, granted)}
+                busyIds={busyIds}
+                onToggle={togglePermission}
+                onBulkUpdate={bulkUpdatePermissions}
               />
             ) : !selected.members.length ? (
               <EmptyState title="No assignments" description="Assign this role to a user to grant access." icon={Users} />
@@ -556,6 +788,14 @@ export function RolesPage() {
                     searchValue={assignmentTable.search}
                     onSearchChange={assignmentTable.onSearchChange}
                     searchPlaceholder="Search assignments by user or scope…"
+                    tableFilter={{
+                      columns: assignmentFilters.columns,
+                      rules: assignmentFilters.rules,
+                      onChange: (next) => {
+                        assignmentFilters.setRules(next);
+                        assignmentTable.setPage(1);
+                      },
+                    }}
                   />
                 }
                 footer={
@@ -569,11 +809,11 @@ export function RolesPage() {
                     onExport={() =>
                       downloadTableCsv(
                         `role-assignments-${selected.id}`,
-                        ['ID', 'User', 'Username', 'Scope'],
+                        ['ID', 'Username', 'Full Name', 'Scope'],
                         assignmentTable.pageRows.map((member) => [
                           member.userId,
-                          member.displayName || member.username,
                           member.username,
+                          member.displayName || member.username,
                           assignmentScope(member),
                         ]),
                       )
@@ -585,23 +825,23 @@ export function RolesPage() {
                   <TableHead>
                     <tr>
                       <TableHeaderCell
-                        className="w-[76px]"
+                        className="w-[72px]"
                         sortDir={assignmentTable.sortKey === 'id' ? assignmentTable.sortDir : null}
                         onSort={() => assignmentTable.toggleSort('id')}
                       >
                         ID
                       </TableHeaderCell>
                       <TableHeaderCell
-                        sortDir={assignmentTable.sortKey === 'user' ? assignmentTable.sortDir : null}
-                        onSort={() => assignmentTable.toggleSort('user')}
+                        sortDir={assignmentTable.sortKey === 'username' ? assignmentTable.sortDir : null}
+                        onSort={() => assignmentTable.toggleSort('username')}
                       >
                         User
                       </TableHeaderCell>
                       <TableHeaderCell
-                        sortDir={assignmentTable.sortKey === 'username' ? assignmentTable.sortDir : null}
-                        onSort={() => assignmentTable.toggleSort('username')}
+                        sortDir={assignmentTable.sortKey === 'user' ? assignmentTable.sortDir : null}
+                        onSort={() => assignmentTable.toggleSort('user')}
                       >
-                        Username
+                        Full Name
                       </TableHeaderCell>
                       <TableHeaderCell
                         align="end"
@@ -619,12 +859,18 @@ export function RolesPage() {
                       assignmentTable.pageRows.map((member) => (
                         <TableRow key={`${member.userId}-${member.tenantId}`}>
                           <TableIdCell id={member.userId} />
-                          <TableCell className="font-medium text-ink whitespace-nowrap">
-                            {member.displayName || member.username}
+                          <TableCell className="whitespace-nowrap">
+                            <UserTag username={member.username} />
                           </TableCell>
-                          <TableCell className="text-ink-muted whitespace-nowrap">@{member.username}</TableCell>
+                          <TableCell className="text-ink-secondary whitespace-nowrap">
+                            {member.displayName || '—'}
+                          </TableCell>
                           <TableCell align="end" className="text-ink-secondary whitespace-nowrap">
-                            {assignmentScope(member)}
+                            {selected.id === adminId || member.tenantId === null ? (
+                              assignmentScope(member)
+                            ) : (
+                              <TenantTag name={member.tenantName} tenantId={member.tenantId} />
+                            )}
                           </TableCell>
                         </TableRow>
                       ))

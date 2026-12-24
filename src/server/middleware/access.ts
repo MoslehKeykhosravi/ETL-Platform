@@ -3,22 +3,24 @@ import { eq } from 'drizzle-orm';
 import { db } from '../../db/index.ts';
 import { accessRoles, users } from '../../db/schema.ts';
 import type { AuthRequest } from '../../middleware/auth.ts';
-import { platformPermissions, type PermissionAction } from '../domain/permissions.ts';
+import { PERMISSIONS, platformPermissions, type PermissionAction } from '../domain/permissions.ts';
 import { getUserTenantMemberships, sanitizeUserRow } from '../repositories/platform-repo.ts';
 import type { TenantScopeFilter } from './tenant-scope.ts';
 
 type Role = typeof accessRoles.$inferSelect;
 type Membership = { tenantId: number; role: string };
+const ALL_PERMISSION_IDS: string[] = PERMISSIONS.map(p => p.id);
 
 // Never union permissions across tenants. A request needing two grants must
 // have both in the same membership, including when no tenant was selected.
 export function createAccess(role: string, memberships: Membership[], roles: Role[], selected?: number) {
   const catalog = new Map(roles.map(r => [r.id, r]));
   const platform = role === 'platform_admin';
-  const grants = (id: string) => catalog.get(id)?.permissions ?? [];
+  const grants = (id: string) => (id === 'platform_admin' ? ALL_PERMISSION_IDS : (catalog.get(id)?.permissions ?? []));
   const matches = (id: string, actions: PermissionAction[]) =>
-    catalog.has(id) && actions.every(action => action === 'workspace:read' ||
-      ((platform || !platformPermissions.has(action)) && grants(id).includes(action)));
+    (id === 'platform_admin' && platform) ||
+    (catalog.has(id) && actions.every(action => action === 'workspace:read' ||
+      ((platform || !platformPermissions.has(action)) && grants(id).includes(action))));
   function scopeFor(...actions: PermissionAction[]): TenantScopeFilter | null {
     if (platform) return matches(role, actions) ? { mode: 'all' } : null;
     if (!memberships.length && selected === undefined && !actions.includes('user:manage') && matches(role, actions)) {
@@ -45,9 +47,10 @@ export async function accessProfile(user: { id: number; role: string }) {
   const { catalog } = createAccess(user.role, memberships, roles);
   function describe(id: string, global: boolean) {
     const role = catalog.get(id);
+    const effective = id === 'platform_admin' && global ? ALL_PERMISSION_IDS : (role?.permissions ?? []);
     return {
-      roleName: role?.name,
-      permissions: (role?.permissions ?? []).filter(p => global || !platformPermissions.has(p)),
+      roleName: role?.name ?? (id === 'platform_admin' ? 'Administrator' : undefined),
+      permissions: effective.filter(p => global || !platformPermissions.has(p)),
     };
   }
   return {

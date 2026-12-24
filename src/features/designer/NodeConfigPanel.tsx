@@ -36,7 +36,6 @@ import type { GraphValidationIssue } from '../../server/domain/dag-engine';
 import { Button } from '../../shared/ui/Button';
 import { CONNECTOR_LABELS, ConnectorIcon, normalizeConnectorType, ObjectTypeIcon } from '../../shared/ui/ConnectorIcon';
 import {
-  AddActionButton,
   AddActionGlyph,
   Table,
   TableBody,
@@ -55,6 +54,11 @@ import { InlineEditActions } from '../../shared/ui/InlineEditActions';
 import { CATEGORY_BADGE_STYLE, CATEGORY_ROLE_LABEL, PipelineComponentIcon } from './component-icons';
 import type { DesignerFlowNode } from './designer-nodes';
 import { StoredProcedureParamsEditor } from './StoredProcedureParamsEditor';
+import {
+  DestinationDiscovery,
+  SourceDiscoveryTree,
+  type DiscoveredTreeObject,
+} from './UniversalDiscoveryTree';
 
 type PanelTab = 'general' | 'specific' | 'io' | 'advanced' | 'validation' | 'preview';
 type ObjectTab = 'config' | 'extraction' | 'columns' | 'preview';
@@ -202,20 +206,12 @@ export function NodeConfigPanel({
   const [dbSource, setDbSource] = useState<'worker' | 'catalog' | 'connection' | 'none'>('none');
   const [dbLoading, setDbLoading] = useState(false);
   const [dbNotice, setDbNotice] = useState<string | null>(null);
-  const [dbSearch, setDbSearch] = useState('');
 
   const [objects, setObjects] = useState<DiscoveredObject[]>([]);
   const [objSource, setObjSource] = useState<'worker' | 'catalog' | 'none'>('none');
   const [objLoading, setObjLoading] = useState(false);
   const [objNotice, setObjNotice] = useState<string | null>(null);
-  const [objSearch, setObjSearch] = useState('');
-  const [objTypeFilter, setObjTypeFilter] = useState<'all' | 'table' | 'view' | 'stored_procedure'>('all');
   const [selectedObjMap, setSelectedObjMap] = useState<Record<string, DiscoveredObject>>({});
-
-  // Manual fallback entry (only shown when live/catalog discovery returns no list)
-  const [manualName, setManualName] = useState('');
-  const [manualSchema, setManualSchema] = useState('');
-  const [manualType, setManualType] = useState<'table' | 'view' | 'stored_procedure'>('table');
 
   const [columns, setColumns] = useState<DiscoveredColumn[]>([]);
   const [colLoading, setColLoading] = useState(false);
@@ -349,9 +345,8 @@ export function NodeConfigPanel({
     try {
       const params = new URLSearchParams({
         database: selectedDatabase,
-        type: objTypeFilter,
+        type: 'all',
       });
-      if (objSearch.trim()) params.set('search', objSearch.trim());
       const res = await apiRequest<{
         configured: boolean;
         source?: 'worker' | 'catalog' | 'none';
@@ -387,7 +382,7 @@ export function NodeConfigPanel({
     } finally {
       setObjLoading(false);
     }
-  }, [isConnectorSource, selectedConnectionId, selectedDatabase, objTypeFilter, objSearch]);
+  }, [isConnectorSource, selectedConnectionId, selectedDatabase]);
 
   const loadColumns = useCallback(async () => {
     if (!isConnectorSource || !selectedConnectionId || !selectedDatabase || !selectedTable) return;
@@ -505,8 +500,6 @@ export function NodeConfigPanel({
     setPreviewLoaded(false);
     setSelectedObjMap({});
     setObjectTab('config');
-    setManualName('');
-    setManualSchema('');
     setSpParams([]);
     setSpNotice(null);
     setSpValidationErrors([]);
@@ -695,17 +688,24 @@ export function NodeConfigPanel({
     setConfigKey('columns', Array.from(next).join(', '));
   };
 
-  const filteredDatabases = databases.filter((db) =>
-    db.toLowerCase().includes(dbSearch.trim().toLowerCase()),
-  );
-
   const filteredColumns = columns.filter((col) =>
     col.name.toLowerCase().includes(colSearch.trim().toLowerCase()),
   );
 
+  // Prioritize date/datetime/timestamp columns for watermark selection
+  const watermarkCandidateColumns = useMemo(() => {
+    const isDateLike = (dt: string) => /date|time|stamp/i.test(dt);
+    return [...columns].sort((a, b) => {
+      const aDate = isDateLike(a.dataType) ? 0 : 1;
+      const bDate = isDateLike(b.dataType) ? 0 : 1;
+      if (aDate !== bDate) return aDate - bDate;
+      return a.name.localeCompare(b.name);
+    });
+  }, [columns]);
+
   const selectedObjectsList = useMemo(() => Object.values(selectedObjMap), [selectedObjMap]);
 
-  const toggleObjectSelection = (obj: DiscoveredObject) => {
+  const toggleObjectSelection = (obj: DiscoveredTreeObject) => {
     const key = getObjectSelectionKey(obj);
     setSelectedObjMap((prev) => {
       const next = { ...prev };
@@ -715,10 +715,10 @@ export function NodeConfigPanel({
     });
   };
 
-  const selectAllVisibleObjects = () => {
+  const selectAllVisibleObjects = (objs: DiscoveredTreeObject[]) => {
     setSelectedObjMap((prev) => {
       const next = { ...prev };
-      for (const obj of objects) {
+      for (const obj of objs) {
         next[getObjectSelectionKey(obj)] = obj;
       }
       return next;
@@ -727,20 +727,11 @@ export function NodeConfigPanel({
 
   const clearSelectedObjects = () => setSelectedObjMap({});
 
-  const addManualObjectToSelection = () => {
-    const name = manualName.trim();
-    if (!name) return;
-    const obj: DiscoveredObject = {
-      schema: manualSchema.trim(),
-      name,
-      objectType: manualType,
-    };
+  const addManualObjectToSelection = (obj: DiscoveredTreeObject) => {
     setSelectedObjMap((prev) => ({
       ...prev,
       [getObjectSelectionKey(obj)]: obj,
     }));
-    setManualName('');
-    setManualSchema('');
   };
 
   const confirmSelectedObjects = () => {
@@ -792,6 +783,19 @@ export function NodeConfigPanel({
               </option>
             ))}
           </select>
+          {compatibleConnections.length === 0 && onManageConnections && (
+            <div className="mt-1.5 flex items-center justify-between gap-2 rounded-[var(--gradian-radius-sm)] border border-dashed border-line bg-surface-subtle px-2.5 py-2 text-[11px] text-ink-muted">
+              <span>No compatible connections configured.</span>
+              <button
+                type="button"
+                onClick={onManageConnections}
+                className="inline-flex items-center gap-1 shrink-0 font-medium text-accent-ink hover:underline cursor-pointer"
+              >
+                <Plus className="w-3 h-3" strokeWidth={2} />
+                Create connection
+              </button>
+            </div>
+          )}
           {selectedConnection && (
             <div className="mt-1.5 flex items-center gap-2 text-[11px] text-slate-500">
               <ConnectorIcon type={selectedConnection.type} className="w-4 h-4" />
@@ -899,9 +903,9 @@ export function NodeConfigPanel({
   const showParallelAndFetch = activeDriver !== 'duckdb';
 
   return (
-    <aside className="w-full lg:w-[372px] shrink-0 border-s border-line bg-surface flex flex-col h-full">
+    <aside className="w-full lg:w-[344px] shrink-0 border-s border-line bg-surface flex flex-col h-full">
       {/* Header with canonical component icon & inline label edit */}
-      <div className="px-4 py-3 border-b border-line-subtle flex items-center justify-between gap-2 bg-surface-subtle/60">
+      <div className="px-3 py-2.5 border-b border-line-subtle flex items-center justify-between gap-2 bg-surface-subtle/60">
         <div className="flex items-center gap-2.5 min-w-0 flex-1">
           <PipelineComponentIcon
             componentId={node.data.componentId}
@@ -1015,27 +1019,27 @@ export function NodeConfigPanel({
       {/* ================== WORKFLOW 1: INITIAL SOURCE CONFIGURATION (3 SECTIONS ONLY) ================== */}
       {isInitialSourceSetup && (
         <>
-          <div className="flex-1 overflow-y-auto p-4 space-y-5 text-xs">
+          <div className="flex-1 overflow-y-auto p-3 space-y-3.5 text-xs">
             {/* Section 1: Connection */}
-            <section className="space-y-2">
+            <section className="space-y-1.5">
               <div className="flex items-center justify-between gap-2">
-                <h3 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                  1. Connection
+                <h3 className="text-[11px] font-semibold uppercase tracking-wide text-slate-600 dark:text-slate-300">
+                  Connection
                 </h3>
                 {onManageConnections && (
                   <button
                     type="button"
                     onClick={onManageConnections}
-                    className="inline-flex items-center gap-1 text-[11px] font-medium text-violet-700 dark:text-violet-400 hover:underline cursor-pointer"
+                    className="inline-flex items-center gap-1 text-[10.5px] font-medium text-violet-700 dark:text-violet-400 hover:underline cursor-pointer"
                   >
                     Manage
-                    <ExternalLink className="w-3 h-3" />
+                    <ExternalLink className="w-2.5 h-2.5" />
                   </button>
                 )}
               </div>
               <select
                 aria-label="Select connection"
-                className={inputClass}
+                className={`${inputClass} !h-8 !text-xs`}
                 value={selectedConnectionId}
                 onChange={(e) => {
                   const nextConnId = e.target.value;
@@ -1064,305 +1068,60 @@ export function NodeConfigPanel({
                   </option>
                 ))}
               </select>
+              {compatibleConnections.length === 0 && onManageConnections && (
+                <div className="flex items-center justify-between gap-2 rounded-[var(--gradian-radius-sm)] border border-dashed border-line bg-surface-subtle px-2.5 py-2 text-[11px] text-ink-muted">
+                  <span>No source connections configured.</span>
+                  <button
+                    type="button"
+                    onClick={onManageConnections}
+                    className="inline-flex items-center gap-1 shrink-0 font-medium text-accent-ink hover:underline cursor-pointer"
+                  >
+                    <Plus className="w-3 h-3" strokeWidth={2} />
+                    Create connection
+                  </button>
+                </div>
+              )}
               {selectedConnection && (
-                <div className="flex items-center gap-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5 text-[11px] text-slate-600 dark:text-slate-300">
-                  <ConnectorIcon type={selectedConnection.type} className="w-4 h-4" />
+                <div className="flex items-center gap-1.5 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 px-2 py-1 text-[10.5px] text-slate-600 dark:text-slate-300">
+                  <ConnectorIcon type={selectedConnection.type} className="w-3.5 h-3.5" />
                   <span className="font-medium truncate">{selectedConnection.name}</span>
-                  <span className="text-slate-400 ms-auto uppercase text-[10px]">
+                  <span className="text-slate-400 ms-auto uppercase text-[9.5px]">
                     {selectedConnection.type}
                   </span>
                 </div>
               )}
             </section>
 
-            {/* Section 2: Database */}
-            <section className="space-y-2 pt-4 border-t border-slate-100 dark:border-slate-800">
-              <div className="flex items-center justify-between gap-2">
-                <h3 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                  2. Database
-                </h3>
-                <button
-                  type="button"
-                  disabled={!selectedConnectionId || dbLoading}
-                  onClick={() => void loadDatabases()}
-                  className="inline-flex items-center gap-1 text-[11px] text-violet-700 dark:text-violet-400 hover:underline disabled:opacity-40 cursor-pointer"
-                >
-                  <RefreshCw className={`w-3 h-3 ${dbLoading ? 'animate-spin' : ''}`} />
-                  Refresh
-                </button>
-              </div>
-              {databases.length > 0 ? (
-                <div className="space-y-1.5">
-                  {databases.length > 6 && (
-                    <input
-                      type="search"
-                      placeholder="Filter databases..."
-                      value={dbSearch}
-                      onChange={(e) => setDbSearch(e.target.value)}
-                      className="w-full px-2.5 py-1.5 text-[11px] rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
-                    />
-                  )}
-                  <select
-                    aria-label="Select database"
-                    className={inputClass}
-                    value={selectedDatabase}
-                    onChange={(e) => {
-                      setSelectedObjMap({});
-                      setConfigKey('database', e.target.value);
-                    }}
-                  >
-                    <option value="">Select database...</option>
-                    {filteredDatabases.map((db) => (
-                      <option key={db} value={db}>
-                        {db}
-                      </option>
-                    ))}
-                  </select>
-                  {dbSource === 'catalog' && (
-                    <p className="text-[11px] text-slate-500">
-                      Showing databases from synced metadata catalog.
-                    </p>
-                  )}
-                </div>
-              ) : (
-                <input
-                  aria-label="Database name"
-                  dir="ltr"
-                  disabled={!selectedConnectionId}
-                  className={`${inputClass} font-mono`}
-                  value={selectedDatabase}
-                  onChange={(e) => {
-                    setSelectedObjMap({});
-                    setConfigKey('database', e.target.value);
-                  }}
-                  placeholder={selectedConnectionId ? 'Enter database name...' : 'Select a connection first'}
-                />
-              )}
-              {dbNotice && selectedConnectionId && (
-                <p className="text-[11px] text-amber-700 dark:text-amber-400 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/60 rounded-md px-2.5 py-1.5">
-                  {dbNotice}
-                </p>
-              )}
-            </section>
-
-            {/* Section 3: Tables, Views & Stored Procedures (ALL schemas combined) */}
-            <section className="space-y-2.5 pt-4 border-t border-slate-100 dark:border-slate-800">
-              <div className="flex items-center justify-between gap-2">
-                <h3 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                  3. Objects (Tables / Views / Procedures)
-                </h3>
-                <div className="flex items-center gap-2">
-                  {selectedObjectsList.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={clearSelectedObjects}
-                      className="text-[11px] text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 hover:underline cursor-pointer"
-                    >
-                      Clear ({selectedObjectsList.length})
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    disabled={!selectedConnectionId || !selectedDatabase || objLoading}
-                    onClick={() => void loadObjects()}
-                    className="inline-flex items-center gap-1 text-[11px] text-violet-700 dark:text-violet-400 hover:underline disabled:opacity-40 cursor-pointer"
-                  >
-                    <RefreshCw className={`w-3 h-3 ${objLoading ? 'animate-spin' : ''}`} />
-                    Refresh
-                  </button>
-                </div>
-              </div>
-
-              {!selectedConnectionId || !selectedDatabase ? (
-                <div className="rounded-lg border border-dashed border-slate-200 dark:border-slate-800 px-3 py-5 text-center text-[11px] text-slate-500">
-                  Select a connection and database to browse all tables and views across every schema.
-                </div>
-              ) : (
-                <>
-                  <div className="flex items-center gap-1.5">
-                    <div className="relative flex-1">
-                      <Search className="w-3.5 h-3.5 text-slate-400 absolute start-2.5 top-1/2 -translate-y-1/2" />
-                      <input
-                        type="search"
-                        placeholder="Search tables, views, procedures..."
-                        value={objSearch}
-                        onChange={(e) => setObjSearch(e.target.value)}
-                        className="w-full ps-8 pe-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 focus:outline-none focus:ring-1 focus:ring-violet-600"
-                      />
-                    </div>
-                    <select
-                      aria-label="Filter object type"
-                      value={objTypeFilter}
-                      onChange={(e) =>
-                        setObjTypeFilter(e.target.value as 'all' | 'table' | 'view' | 'stored_procedure')
-                      }
-                      className="px-2 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
-                    >
-                      <option value="all">All</option>
-                      <option value="table">Tables</option>
-                      <option value="view">Views</option>
-                      <option value="stored_procedure">Procedures</option>
-                    </select>
-                  </div>
-
-                  {objLoading ? (
-                    <div className="flex items-center justify-center gap-2 py-6 text-[11px] text-slate-500">
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      Loading views and tables...
-                    </div>
-                  ) : objects.length > 0 ? (
-                    <div className="rounded-lg border border-slate-200 dark:border-slate-800 overflow-hidden">
-                      <div className="px-2.5 py-1.5 bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between text-[11px] text-slate-500">
-                        <span>{objects.length} object(s) across all schemas</span>
-                        <button
-                          type="button"
-                          onClick={selectAllVisibleObjects}
-                          className="text-violet-700 dark:text-violet-400 hover:underline cursor-pointer"
-                        >
-                          Select all
-                        </button>
-                      </div>
-                      <div className="max-h-64 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800/80">
-                        {objects.map((obj) => {
-                          const key = getObjectSelectionKey(obj);
-                          const checked = Boolean(selectedObjMap[key]);
-                          const typeLabel = formatObjectTypeLabel(obj.objectType);
-                          return (
-                            <label
-                              key={key}
-                              className={`flex items-center gap-2 px-2.5 py-2 cursor-pointer transition-colors ${
-                                checked
-                                  ? 'bg-violet-50/70 dark:bg-violet-950/30'
-                                  : 'hover:bg-slate-50 dark:hover:bg-slate-800/50'
-                              }`}
-                            >
-                              <input
-                                type="checkbox"
-                                checked={checked}
-                                onChange={() => toggleObjectSelection(obj)}
-                                className="rounded border-slate-300 text-violet-700 focus:ring-violet-600 shrink-0"
-                              />
-                              <ConnectorIcon
-                                type={selectedConnection?.type ?? def?.connectionType}
-                                className="w-4 h-4 rounded-md"
-                              />
-                              <ObjectTypeIcon objectType={obj.objectType} className="w-3.5 h-3.5" />
-                              <span className="flex-1 min-w-0 font-medium text-slate-900 dark:text-slate-100 truncate" title={key}>
-                                {obj.name}
-                              </span>
-                              <span className="text-[10px] text-slate-500 dark:text-slate-400 shrink-0">
-                                {typeLabel === 'Stored Procedure' ? 'SP' : typeLabel}
-                              </span>
-                              <span
-                                className="text-[10px] font-mono text-slate-400 dark:text-slate-500 shrink-0 max-w-[68px] truncate text-end"
-                                title={obj.schema || 'default'}
-                              >
-                                {obj.schema || '—'}
-                              </span>
-                            </label>
-                          );
-                        })}
-                      </div>
-                      {objSource === 'catalog' && (
-                        <div className="px-2.5 py-1.5 bg-slate-50 dark:bg-slate-950 border-t border-slate-200 dark:border-slate-800 text-[10px] text-slate-500">
-                          Loaded from synced metadata catalog (live worker not configured).
-                        </div>
-                      )}
-                    </div>
-                  ) : (
-                    <div className="space-y-2.5">
-                      {objNotice && (
-                        <p className="text-[11px] text-amber-700 dark:text-amber-400 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/60 rounded-md px-2.5 py-1.5">
-                          {objNotice}
-                        </p>
-                      )}
-                      <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-2.5 space-y-2">
-                        <p className="text-[11px] font-medium text-slate-700 dark:text-slate-300">
-                          Add object manually
-                        </p>
-                        <div className="grid grid-cols-[1fr_92px] gap-1.5">
-                          <input
-                            type="text"
-                            dir="ltr"
-                            placeholder="Table, view, or procedure"
-                            value={manualName}
-                            onChange={(e) => setManualName(e.target.value)}
-                            className="px-2 py-1.5 text-xs font-mono rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
-                          />
-                          <select
-                            aria-label="Manual object type"
-                            value={manualType}
-                            onChange={(e) =>
-                              setManualType(e.target.value as 'table' | 'view' | 'stored_procedure')
-                            }
-                            className="px-1.5 py-1.5 text-xs rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
-                          >
-                            <option value="table">Table</option>
-                            <option value="view">View</option>
-                            <option value="stored_procedure">Procedure</option>
-                          </select>
-                        </div>
-                        <div className="flex items-center gap-1.5">
-                          <input
-                            type="text"
-                            dir="ltr"
-                            placeholder="Schema (optional metadata)"
-                            value={manualSchema}
-                            onChange={(e) => setManualSchema(e.target.value)}
-                            className="flex-1 px-2 py-1.5 text-xs font-mono rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
-                          />
-                          <AddActionButton
-                            icon={Database}
-                            label="Queue object"
-                            disabled={!manualName.trim()}
-                            onClick={addManualObjectToSelection}
-                          />
-                        </div>
-                      </div>
-
-                      {selectedObjectsList.length > 0 && (
-                        <div className="rounded-lg border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800">
-                          {selectedObjectsList.map((obj) => {
-                            const key = getObjectSelectionKey(obj);
-                            return (
-                              <div key={key} className="flex items-center gap-2 px-2.5 py-1.5">
-                                <ConnectorIcon
-                                  type={selectedConnection?.type ?? def?.connectionType}
-                                  className="w-4 h-4 rounded-md"
-                                />
-                                <ObjectTypeIcon objectType={obj.objectType} className="w-3.5 h-3.5" />
-                                <span className="flex-1 font-medium text-slate-800 dark:text-slate-200 truncate">
-                                  {obj.name}
-                                </span>
-                                <span className="text-[10px] text-slate-500">
-                                  {formatObjectTypeLabel(obj.objectType)}
-                                </span>
-                                {obj.schema && (
-                                  <span className="text-[10px] font-mono text-slate-400">
-                                    {obj.schema}
-                                  </span>
-                                )}
-                                <button
-                                  type="button"
-                                  aria-label={`Remove ${obj.name}`}
-                                  onClick={() => toggleObjectSelection(obj)}
-                                  className="text-slate-400 hover:text-red-600 cursor-pointer"
-                                >
-                                  <X className="w-3 h-3" />
-                                </button>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </>
-              )}
-            </section>
+            {/* Section 2 & 3: Universal Engine-Adaptive Discovery Tree */}
+            <div className="pt-3 border-t border-slate-100 dark:border-slate-800">
+              <SourceDiscoveryTree
+                connectionId={selectedConnectionId}
+                connectorType={selectedConnection?.type ?? def?.connectionType}
+                database={selectedDatabase}
+                databases={databases}
+                dbSource={dbSource}
+                dbLoading={dbLoading}
+                dbNotice={dbNotice}
+                onSelectDatabase={(db) => {
+                  setSelectedObjMap({});
+                  setConfigKey('database', db);
+                }}
+                onRefreshDatabases={() => void loadDatabases()}
+                objects={objects}
+                objSource={objSource}
+                objLoading={objLoading}
+                objNotice={objNotice}
+                onRefreshObjects={() => void loadObjects()}
+                selectedObjects={selectedObjMap}
+                onToggleObject={toggleObjectSelection}
+                onSelectAllVisible={selectAllVisibleObjects}
+                onClearSelected={clearSelectedObjects}
+                onAddManual={addManualObjectToSelection}
+              />
+            </div>
           </div>
 
-          <div className="px-4 py-3 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
+          <div className="px-3 py-2.5 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
             <Button size="sm" variant="ghost" onClick={onClose}>
               Cancel
             </Button>
@@ -1673,56 +1432,152 @@ export function NodeConfigPanel({
                     onChangeBindings={(next) => setConfigKey('parameters', next)}
                   />
                 ) : (
-                <section className="space-y-2.5 pt-4 border-t border-slate-100 dark:border-slate-800">
-                  <h3 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                    Extraction Mode
+                <section className="space-y-2.5 pt-3 border-t border-slate-100 dark:border-slate-800">
+                  <h3 className="text-[11px] font-semibold uppercase tracking-wide text-slate-600 dark:text-slate-300">
+                    Load Strategy
                   </h3>
-                  <select
-                    aria-label="Extraction mode"
-                    className={inputClass}
-                    value={activeMode}
-                    onChange={(e) => setConfigKey('extractionMode', e.target.value)}
-                  >
-                    {compatibleModes.map((mode) => (
-                      <option key={mode.value} value={mode.value}>
-                        {mode.label}
-                      </option>
-                    ))}
-                  </select>
+                  <div className="grid grid-cols-3 gap-1">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onUpdateNode(node.id, {
+                          config: {
+                            ...node.data.config,
+                            extractionMode: 'full',
+                            loadWindow: '',
+                          },
+                        })
+                      }
+                      className={`px-2 py-1.5 text-[11px] font-medium rounded-md border transition-colors cursor-pointer ${
+                        activeMode === 'full'
+                          ? 'border-violet-600 bg-violet-600 text-white'
+                          : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      Full Load
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onUpdateNode(node.id, {
+                          config: {
+                            ...node.data.config,
+                            extractionMode: 'incremental',
+                            loadWindow: String(node.data.config.loadWindow || 'watermark'),
+                          },
+                        })
+                      }
+                      className={`px-2 py-1.5 text-[11px] font-medium rounded-md border transition-colors cursor-pointer ${
+                        activeMode === 'incremental' || activeMode === 'date_range'
+                          ? 'border-violet-600 bg-violet-600 text-white'
+                          : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      Incremental
+                    </button>
+                    {compatibleModes.some((m) => m.value === 'custom_sql') && (
+                      <button
+                        type="button"
+                        onClick={() => setConfigKey('extractionMode', 'custom_sql')}
+                        className={`px-2 py-1.5 text-[11px] font-medium rounded-md border transition-colors cursor-pointer ${
+                          activeMode === 'custom_sql'
+                            ? 'border-violet-600 bg-violet-600 text-white'
+                            : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        Custom SQL
+                      </button>
+                    )}
+                  </div>
 
                   {(activeMode === 'incremental' || activeMode === 'date_range') && (
-                    <Field label="Watermark / Date Column *" htmlFor="obj-wm-col">
-                      <input
-                        id="obj-wm-col"
-                        dir="ltr"
-                        className={`${inputClass} font-mono`}
-                        value={String(node.data.config.watermarkColumn ?? '')}
-                        onChange={(e) => setConfigKey('watermarkColumn', e.target.value)}
-                        placeholder="ModifiedAt"
-                      />
-                    </Field>
-                  )}
+                    <div className="space-y-2.5 rounded-lg border border-sky-200/80 dark:border-sky-900/60 bg-sky-50/40 dark:bg-sky-950/20 p-2.5">
+                      <Field label="Window / Filter Rule" htmlFor="obj-load-window">
+                        <select
+                          id="obj-load-window"
+                          className={`${inputClass} !h-8 !text-xs`}
+                          value={
+                            activeMode === 'date_range'
+                              ? 'custom_range'
+                              : String(node.data.config.loadWindow || 'watermark')
+                          }
+                          onChange={(e) => {
+                            const nextWin = e.target.value;
+                            onUpdateNode(node.id, {
+                              config: {
+                                ...node.data.config,
+                                extractionMode: nextWin === 'custom_range' ? 'date_range' : 'incremental',
+                                loadWindow: nextWin,
+                              },
+                            });
+                          }}
+                        >
+                          <option value="watermark">Incremental watermark</option>
+                          <option value="current_year">Current year</option>
+                          <option value="last_30_days">Last 30 days</option>
+                          <option value="last_3_months">Last 3 months</option>
+                          <option value="last_6_months">Last 6 months</option>
+                          <option value="custom_range">Custom date range</option>
+                        </select>
+                      </Field>
 
-                  {activeMode === 'date_range' && (
-                    <div className="grid grid-cols-2 gap-2">
-                      <Field label="Start Date" htmlFor="obj-date-from">
-                        <input
-                          id="obj-date-from"
-                          type="date"
-                          className={inputClass}
-                          value={String(node.data.config.dateFrom ?? '')}
-                          onChange={(e) => setConfigKey('dateFrom', e.target.value)}
-                        />
+                      <Field
+                        label="Watermark / Date Column *"
+                        htmlFor="obj-wm-col"
+                        hint={
+                          watermarkCandidateColumns.length > 0
+                            ? 'Select from discovered columns (date/time columns listed first).'
+                            : 'Enter a column name from this object to filter incremental loads.'
+                        }
+                      >
+                        {watermarkCandidateColumns.length > 0 ? (
+                          <select
+                            id="obj-wm-col"
+                            className={`${inputClass} !h-8 !text-xs font-mono`}
+                            value={String(node.data.config.watermarkColumn ?? '')}
+                            onChange={(e) => setConfigKey('watermarkColumn', e.target.value)}
+                          >
+                            <option value="">Select column...</option>
+                            {watermarkCandidateColumns.map((col) => (
+                              <option key={col.name} value={col.name}>
+                                {col.name} ({col.dataType})
+                              </option>
+                            ))}
+                          </select>
+                        ) : (
+                          <input
+                            id="obj-wm-col"
+                            dir="ltr"
+                            className={`${inputClass} !h-8 !text-xs font-mono`}
+                            value={String(node.data.config.watermarkColumn ?? '')}
+                            onChange={(e) => setConfigKey('watermarkColumn', e.target.value)}
+                            placeholder="e.g. updated_at, ModifiedDate"
+                          />
+                        )}
                       </Field>
-                      <Field label="End Date" htmlFor="obj-date-to">
-                        <input
-                          id="obj-date-to"
-                          type="date"
-                          className={inputClass}
-                          value={String(node.data.config.dateTo ?? '')}
-                          onChange={(e) => setConfigKey('dateTo', e.target.value)}
-                        />
-                      </Field>
+
+                      {(activeMode === 'date_range' || node.data.config.loadWindow === 'custom_range') && (
+                        <div className="grid grid-cols-2 gap-2">
+                          <Field label="Start Date" htmlFor="obj-date-from">
+                            <input
+                              id="obj-date-from"
+                              type="date"
+                              className={`${inputClass} !h-8 !text-xs`}
+                              value={String(node.data.config.dateFrom ?? '')}
+                              onChange={(e) => setConfigKey('dateFrom', e.target.value)}
+                            />
+                          </Field>
+                          <Field label="End Date" htmlFor="obj-date-to">
+                            <input
+                              id="obj-date-to"
+                              type="date"
+                              className={`${inputClass} !h-8 !text-xs`}
+                              value={String(node.data.config.dateTo ?? '')}
+                              onChange={(e) => setConfigKey('dateTo', e.target.value)}
+                            />
+                          </Field>
+                        </div>
+                      )}
                     </div>
                   )}
 
@@ -1739,11 +1594,11 @@ export function NodeConfigPanel({
                       />
                     </Field>
                   ) : (
-                    <Field label="WHERE Filter (optional)" htmlFor="obj-where-filter">
+                    <Field label="Additional WHERE Filter (optional)" htmlFor="obj-where-filter">
                       <input
                         id="obj-where-filter"
                         dir="ltr"
-                        className={`${inputClass} font-mono`}
+                        className={`${inputClass} !h-8 !text-xs font-mono`}
                         value={String(node.data.config.whereFilter ?? '')}
                         onChange={(e) => setConfigKey('whereFilter', e.target.value)}
                         placeholder="IsDeleted = 0"
@@ -2180,13 +2035,31 @@ export function NodeConfigPanel({
                 )}
 
                 {isDestination && (
-                  <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-3">
+                  <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-2.5">
+                    {def?.requiresConnection && selectedConnectionId && node.data.componentId !== 'dst_parquet' && (
+                      <DestinationDiscovery
+                        connectionId={selectedConnectionId}
+                        connectorType={selectedConnection?.type ?? def?.connectionType}
+                        database={selectedDatabase}
+                        schema={selectedSchema}
+                        table={selectedTable}
+                        createTableIfNotExists={node.data.config.createTableIfNotExists !== false}
+                        onChange={(patch) =>
+                          onUpdateNode(node.id, {
+                            config: {
+                              ...node.data.config,
+                              ...patch,
+                            },
+                          })
+                        }
+                      />
+                    )}
                     {(selectedConnection || selectedTable) && (
-                      <div className="rounded-lg border border-emerald-200/85 dark:border-emerald-500/35 bg-emerald-50/60 dark:bg-emerald-950/20 px-3 py-2.5 space-y-1.5">
+                      <div className="rounded-lg border border-emerald-200/85 dark:border-emerald-500/35 bg-emerald-50/60 dark:bg-emerald-950/20 px-2.5 py-2 space-y-1">
                         <div className="flex items-center justify-between gap-2">
                           <span className="inline-flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wide text-emerald-700 dark:text-emerald-300">
                             <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-                            Destination Target
+                            Target Summary
                           </span>
                           <span className="text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
                             {selectedConnection
@@ -2195,15 +2068,16 @@ export function NodeConfigPanel({
                           </span>
                         </div>
                         {selectedConnection && (
-                          <div className="flex items-center gap-2 text-xs text-ink">
-                            <ConnectorIcon type={selectedConnection.type} className="w-5 h-5" />
+                          <div className="flex items-center gap-1.5 text-[11px] text-ink">
+                            <ConnectorIcon type={selectedConnection.type} className="w-4 h-4" />
                             <span className="font-medium truncate">{selectedConnection.name}</span>
                           </div>
                         )}
                         {selectedTable && (
-                          <div className="flex items-center gap-1.5 text-[11px] font-mono text-ink-secondary">
-                            <ObjectTypeIcon objectType="table" className="w-3.5 h-3.5" />
+                          <div className="flex items-center gap-1.5 text-[10.5px] font-mono text-ink-secondary">
+                            <ObjectTypeIcon objectType="table" className="w-3 h-3" />
                             <span className="truncate">
+                              {selectedDatabase ? `${selectedDatabase}.` : ''}
                               {selectedSchema ? `${selectedSchema}.` : ''}
                               {selectedTable}
                             </span>

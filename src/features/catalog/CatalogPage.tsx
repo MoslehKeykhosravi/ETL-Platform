@@ -1,5 +1,17 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Check, FolderSearch, RefreshCw, ShieldBan } from 'lucide-react';
+import {
+  Building2,
+  Check,
+  Columns3,
+  Database,
+  FolderSearch,
+  Layers,
+  PlugZap,
+  Radar,
+  RefreshCw,
+  ShieldBan,
+  Table2,
+} from 'lucide-react';
 import { apiRequest } from '../../shared/api/client';
 import { DEMO_ASSETS, DEMO_SCHEMA_CHANGES } from '../../shared/api/demo-seed';
 import { downloadTableCsv } from '../../shared/lib/export-table';
@@ -25,9 +37,11 @@ import {
   TableToolbar,
 } from '../../shared/ui/DataTable';
 import { EmptyState } from '../../shared/ui/FormPrimitives';
+import { AnimatedWorkflow, type WorkflowStage } from '../../shared/ui/AnimatedWorkflow';
 import { Panel } from '../../shared/ui/Panel';
 import { SectionHero, visibleCountLabel } from '../../shared/ui/SectionHero';
 import { StatusLabel } from '../../shared/ui/StatusLabel';
+import { useTableFilters } from '../../shared/ui/TableFilter';
 import { SchemaEvolutionSection } from './SchemaEvolutionSection';
 
 interface DriftPollState {
@@ -151,8 +165,38 @@ export function CatalogPage() {
 
   type CatalogColumnRow = (MetadataAssetDTO['columnsJson'][number] & { ordinal: number });
 
+  const columnFilterDefs = useMemo(
+    () => [
+      { id: 'name', label: 'Column', type: 'text' as const, accessor: (col: CatalogColumnRow) => col.name },
+      { id: 'dataType', label: 'Data Type', accessor: (col: CatalogColumnRow) => col.dataType },
+      {
+        id: 'nullable',
+        label: 'Nullable',
+        type: 'select' as const,
+        options: [
+          { value: 'Yes', label: 'Yes' },
+          { value: 'No', label: 'No' },
+        ],
+        accessor: (col: CatalogColumnRow) => (col.nullable ? 'Yes' : 'No'),
+      },
+      {
+        id: 'constraint',
+        label: 'Constraint',
+        type: 'select' as const,
+        options: [
+          { value: 'Primary Key', label: 'Primary Key' },
+          { value: 'None', label: 'None' },
+        ],
+        accessor: (col: CatalogColumnRow) => (col.primaryKey ? 'Primary Key' : 'None'),
+      },
+    ],
+    [],
+  );
+
+  const columnFilters = useTableFilters(columnRows, columnFilterDefs);
+
   const columnsTable = useTableState<CatalogColumnRow, 'id' | 'name' | 'dataType' | 'nullable' | 'constraint'>({
-    rows: columnRows,
+    rows: columnFilters.filteredRows,
     searchText: (col) =>
       `${col.ordinal} ${col.name} ${col.dataType} ${col.nullable ? 'nullable' : 'required'} ${col.primaryKey ? 'primary key' : ''}`,
     sortValue: (col, key) => {
@@ -165,11 +209,29 @@ export function CatalogPage() {
     initialSort: 'id',
   });
 
+  const driftFilterDefs = useMemo(
+    () => [
+      {
+        id: 'object',
+        label: 'Object',
+        type: 'text' as const,
+        accessor: (ch: SchemaChangeDTO) => `${ch.schemaName}.${ch.tableName}${ch.columnName ? `.${ch.columnName}` : ''}`,
+      },
+      { id: 'changeType', label: 'Change Type', accessor: (ch: SchemaChangeDTO) => ch.changeType },
+      { id: 'severity', label: 'Severity', accessor: (ch: SchemaChangeDTO) => ch.severity },
+      { id: 'resolution', label: 'Resolution', accessor: (ch: SchemaChangeDTO) => ch.resolutionStatus },
+      { id: 'detectedAt', label: 'Detected', type: 'date' as const, accessor: (ch: SchemaChangeDTO) => ch.detectedAt },
+    ],
+    [],
+  );
+
+  const driftFilters = useTableFilters(changes, driftFilterDefs);
+
   const driftTable = useTableState<
     SchemaChangeDTO,
     'id' | 'object' | 'changeType' | 'diff' | 'severity' | 'resolution' | 'detectedAt'
   >({
-    rows: changes,
+    rows: driftFilters.filteredRows,
     searchText: (ch) =>
       `${ch.id} ${ch.schemaName} ${ch.tableName} ${ch.columnName ?? ''} ${ch.changeType} ${ch.previousDefinition ?? ''} ${ch.newDefinition ?? ''} ${ch.severity} ${ch.resolutionStatus}`,
     sortValue: (ch, key) => {
@@ -185,12 +247,31 @@ export function CatalogPage() {
     initialDir: 'desc',
   });
 
+  const catalogWorkflowStages = useMemo<WorkflowStage[]>(
+    () => [
+      { id: 'tenant', title: 'Tenant', icon: Building2, tone: 'violet', status: 'done' },
+      { id: 'connection', title: 'Connection', icon: PlugZap, tone: 'blue', status: 'done' },
+      { id: 'database', title: 'Database', icon: Database, tone: 'sky', status: assets.length > 0 ? 'done' : 'idle' },
+      { id: 'schema', title: 'Schema', icon: Layers, tone: 'cyan', status: assets.length > 0 ? 'done' : 'idle' },
+      { id: 'table', title: 'Table', icon: Table2, tone: 'indigo', status: assets.length > 0 ? 'done' : 'idle' },
+      { id: 'columns', title: 'Column Metadata', icon: Columns3, tone: 'teal', status: selected ? 'done' : 'idle' },
+      {
+        id: 'polling',
+        title: 'Schema Drift',
+        icon: Radar,
+        tone: 'green',
+        status: polling ? 'active' : openBreaking > 0 ? 'error' : 'done',
+      },
+    ],
+    [assets.length, selected, polling, openBreaking],
+  );
+
   return (
     <div className="space-y-5">
       <SectionHero
         eyebrow={locale === 'fa' ? 'کاتالوگ داده' : 'METADATA CATALOG'}
         title={t.nav.catalog}
-        description="Tenant → Connection → Database → Schema → Table → Column metadata catalog and automated schema drift polling."
+        description="Automated metadata lineage discovery and continuous schema drift monitoring."
         countLabel={visibleCountLabel([
           { count: assets.length, singular: 'asset' },
           { count: changes.length, singular: 'change' },
@@ -204,7 +285,13 @@ export function CatalogPage() {
             </Button>
           ) : undefined
         }
-      />
+      >
+        <AnimatedWorkflow
+          stages={catalogWorkflowStages}
+          onDark
+          ariaLabel="Data discovery and schema drift polling workflow"
+        />
+      </SectionHero>
 
       <div className="flex flex-wrap items-center justify-between gap-3">
         <SegmentedTabs
@@ -293,6 +380,14 @@ export function CatalogPage() {
                 searchValue={columnsTable.search}
                 onSearchChange={columnsTable.onSearchChange}
                 searchPlaceholder="Search columns..."
+                tableFilter={{
+                  columns: columnFilters.columns,
+                  rules: columnFilters.rules,
+                  onChange: (next) => {
+                    columnFilters.setRules(next);
+                    columnsTable.setPage(1);
+                  },
+                }}
                 viewMode={assetViewMode === 'grid' ? 'grid' : 'list'}
                 onViewModeChange={(mode) => setAssetViewMode(mode === 'grid' ? 'grid' : 'table')}
                 actions={selected ? <StatusLabel status={selected.qualityStatus} /> : undefined}
@@ -383,6 +478,14 @@ export function CatalogPage() {
               searchValue={driftTable.search}
               onSearchChange={driftTable.onSearchChange}
               searchPlaceholder="Search schema drift..."
+              tableFilter={{
+                columns: driftFilters.columns,
+                rules: driftFilters.rules,
+                onChange: (next) => {
+                  driftFilters.setRules(next);
+                  driftTable.setPage(1);
+                },
+              }}
               viewMode={driftViewMode === 'grid' ? 'grid' : 'list'}
               onViewModeChange={(mode) => setDriftViewMode(mode === 'grid' ? 'grid' : 'table')}
             />

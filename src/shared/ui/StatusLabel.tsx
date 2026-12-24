@@ -94,6 +94,8 @@ const STATUS_MAP: Record<
     icon: AlertTriangle,
     label: 'Worker not configured',
   },
+  read: { color: 'text-slate-500 dark:text-slate-400', icon: CheckCircle2, label: 'Read' },
+  unread: { color: 'text-violet-700 dark:text-violet-400', icon: Clock, label: 'Unread' },
 };
 
 export function StatusLabel({ status }: StatusLabelProps) {

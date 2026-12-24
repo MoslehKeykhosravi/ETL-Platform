@@ -180,9 +180,11 @@ export interface PipelineDTO {
   status: 'draft' | 'validated' | 'published' | 'scheduled' | 'paused' | 'archived';
   sourceConnectionId: number | null;
   sourceConnectionName?: string;
+  sourceConnectionType?: string | null;
   sourceTable: string;
   destinationConnectionId: number | null;
   destinationConnectionName?: string;
+  destinationConnectionType?: string | null;
   destinationTable: string;
   extractionStrategy: ExtractionStrategy;
   watermarkColumn: string | null;
@@ -265,8 +267,11 @@ export interface QualityRuleDTO {
   createdAt: string;
 }
 
+export type LogSource = 'application_logs' | 'execution_logs';
+
 export interface LogEntryDTO {
   id: number;
+  source?: LogSource;
   timestamp: string;
   tenantId: number | null;
   pipelineId?: number | null;
@@ -281,7 +286,19 @@ export interface LogEntryDTO {
   rowsProcessed?: number | null;
   durationMs?: number | null;
   correlationId?: string | null;
+  withinRetention?: boolean;
   metadata: Record<string, unknown>;
+}
+
+export interface LogStatsDTO {
+  total: number;
+  applicationCount: number;
+  executionCount: number;
+  withinRetentionCount: number;
+  eligibleDefaultCount: number;
+  retentionDays: number;
+  services: string[];
+  byLevel: Record<string, number>;
 }
 
 export interface AuditLogDTO {
@@ -293,6 +310,39 @@ export interface AuditLogDTO {
   resourceType: string;
   resourceId: string;
   summary: string;
+  isProtected?: boolean;
+  withinRetention?: boolean;
+  metadata: Record<string, unknown>;
+}
+
+export interface AuditLogStatsDTO {
+  total: number;
+  protectedCount: number;
+  withinRetentionCount: number;
+  eligibleDefaultCount: number;
+  eligibleWithOverrideCount: number;
+  retentionDays: number;
+}
+
+export interface ProtectedAuditEventDTO {
+  id: number;
+  timestamp: string;
+  actorUserId: number | null;
+  actorEmail: string;
+  actorRole: string;
+  action: string;
+  logCategory: 'audit_logs' | 'application_logs' | 'execution_logs' | 'mixed_logs';
+  scopeType: 'single' | 'bulk' | 'all_scoped';
+  tenantId: number | null;
+  serviceName: string | null;
+  affectedCount: number;
+  skippedProtectedCount: number;
+  skippedRetentionCount: number;
+  affectedIdsSample: number[];
+  filtersJson: Record<string, unknown>;
+  reason: string;
+  clientIp: string | null;
+  userAgent: string | null;
   metadata: Record<string, unknown>;
 }
 

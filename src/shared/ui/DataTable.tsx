@@ -15,6 +15,7 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import { SelectDropdown } from './SelectDropdown';
+import { TableFilterButton, type TableFilterButtonProps } from './TableFilter';
 
 /* -------------------------------------------------------------------------- */
 /* Segmented Tabs                                                             */
@@ -93,6 +94,7 @@ interface TableToolbarProps {
   searchPlaceholder?: string;
   viewMode?: 'grid' | 'list';
   onViewModeChange?: (mode: 'grid' | 'list') => void;
+  tableFilter?: TableFilterButtonProps;
   filters?: React.ReactNode;
   actions?: React.ReactNode;
   className?: string;
@@ -106,6 +108,7 @@ export function TableToolbar({
   searchPlaceholder = 'Search records...',
   viewMode,
   onViewModeChange,
+  tableFilter,
   filters,
   actions,
   className = '',
@@ -132,7 +135,7 @@ export function TableToolbar({
         </div>
       )}
 
-      {(onSearchChange || filters || onViewModeChange || (actions && (onSearchChange || filters || onViewModeChange))) && (
+      {(onSearchChange || filters || tableFilter || onViewModeChange || (actions && (onSearchChange || filters || tableFilter || onViewModeChange))) && (
         <div className="flex flex-wrap items-center justify-between gap-2.5">
           <div className="flex flex-1 flex-wrap items-center gap-2.5 min-w-[220px] lg:flex-nowrap">
             {onSearchChange && (
@@ -166,9 +169,10 @@ export function TableToolbar({
           </div>
 
           <div className="flex flex-wrap items-center justify-end gap-2 shrink-0 ms-auto">
-          {actions && (onSearchChange || filters || onViewModeChange) && (
+          {actions && (onSearchChange || filters || tableFilter || onViewModeChange) && (
             <div className="flex flex-wrap items-center gap-2">{actions}</div>
           )}
+          {tableFilter && <TableFilterButton {...tableFilter} />}
           {onViewModeChange && (
             <div className="inline-flex items-center gap-1 p-1 rounded-[var(--gradian-radius-control)] bg-surface-muted border border-line/80 shrink-0">
               <button
@@ -239,10 +243,10 @@ export function TableContainer({
 }) {
   return (
     <div
-      className={`w-full min-w-0 max-w-full bg-surface border border-line/85 rounded-[var(--gradian-radius-card)] soft-surface-card overflow-hidden isolate ${className}`}
+      className={`w-full min-w-0 max-w-full bg-surface border border-line/85 rounded-[var(--gradian-radius-card)] soft-surface-card isolate ${className}`}
     >
       {toolbar && (
-        <div className="w-full min-w-0 border-b border-line-subtle bg-surface px-4 sm:px-5 py-3.5">
+        <div className="relative z-20 w-full min-w-0 border-b border-line-subtle bg-surface rounded-t-[var(--gradian-radius-card)] px-4 sm:px-5 py-3.5">
           {toolbar}
         </div>
       )}
@@ -265,7 +269,7 @@ export function Table({
 }) {
   return (
     <table
-      className={`w-full min-w-0 text-[length:var(--gradian-fs-table-body)] border-separate border-spacing-0 ${className}`}
+      className={`meridian-data-table w-full min-w-0 text-[length:var(--gradian-fs-table-body)] border-separate border-spacing-0 ${className}`}
     >
       {children}
     </table>
@@ -326,25 +330,20 @@ interface TableHeaderCellProps {
 
 export function TableHeaderCell({
   children,
-  align = 'start',
+  align: _align = 'center',
   sortDir = null,
   onSort,
   className = '',
 }: TableHeaderCellProps) {
-  const alignClass =
-    align === 'end' ? 'text-end' : align === 'center' ? 'text-center' : 'text-start';
-  const flexAlign =
-    align === 'end' ? 'justify-end' : align === 'center' ? 'justify-center' : 'justify-start';
-
   return (
     <th
-      className={`h-[var(--gradian-table-head-h)] px-3 first:ps-4 last:pe-4 whitespace-nowrap select-none border-b border-line border-e border-line-subtle/70 last:border-e-0 ${alignClass} ${className}`}
+      className={`h-[var(--gradian-table-head-h)] px-3 first:ps-4 last:pe-4 whitespace-nowrap select-none border-b border-line border-e border-line-subtle/70 last:border-e-0 text-center ${className}`}
     >
       {onSort ? (
         <button
           type="button"
           onClick={onSort}
-          className={`w-full inline-flex items-center gap-1.5 ${flexAlign} hover:text-ink transition-colors cursor-pointer group`}
+          className="w-full inline-flex items-center justify-center gap-1.5 hover:text-ink transition-colors cursor-pointer group"
         >
           <span className="truncate">{children}</span>
           {sortDir === 'asc' ? (
@@ -391,7 +390,7 @@ export function TableRow({
 
 export function TableCell({
   children,
-  align = 'start',
+  align: _align = 'center',
   mono = false,
   className = '',
 }: {
@@ -400,11 +399,9 @@ export function TableCell({
   mono?: boolean;
   className?: string;
 }) {
-  const alignClass =
-    align === 'end' ? 'text-end' : align === 'center' ? 'text-center' : 'text-start';
   return (
     <td
-      className={`px-3 first:ps-4 last:pe-4 py-3 text-ink-secondary border-b border-line-subtle border-e border-line-subtle/50 last:border-e-0 align-middle ${alignClass} ${
+      className={`px-3 first:ps-4 last:pe-4 py-3 text-ink-secondary border-b border-line-subtle border-e border-line-subtle/50 last:border-e-0 align-middle text-center ${
         mono ? 'font-mono text-[length:var(--gradian-fs-meta)] tabular-nums' : ''
       } ${className}`}
     >
@@ -635,7 +632,11 @@ export function TableEditRow({
 }) {
   return (
     <tr className="bg-surface-subtle/70">
-      <td colSpan={colSpan} className="px-4 sm:px-5 py-4 border-b border-line-subtle">
+      <td
+        colSpan={colSpan}
+        data-table-edit-row="true"
+        className="px-4 sm:px-5 py-4 border-b border-line-subtle text-start"
+      >
         {children}
       </td>
     </tr>

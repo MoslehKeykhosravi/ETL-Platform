@@ -28,7 +28,9 @@ import {
   TableToolbar,
 } from '../../shared/ui/DataTable';
 import { Panel } from '../../shared/ui/Panel';
+import { SectionHero, visibleCountLabel } from '../../shared/ui/SectionHero';
 import { StatusLabel } from '../../shared/ui/StatusLabel';
+import { useTableFilters } from '../../shared/ui/TableFilter';
 import { DEMO_LINEAGE_RECORDS } from '../../shared/api/demo-seed-phase11';
 import type { LineageRecordDTO } from '../../shared/types/phase11';
 
@@ -107,8 +109,21 @@ export function LineageSection() {
     return traceColumnImpact(pool, selectedEdge.sourceTable, selectedEdge.sourceColumn);
   }, [edges, parsedEdges, selectedEdge]);
 
+  const edgeFilterDefs = useMemo(
+    () => [
+      { id: 'id', label: 'ID', type: 'text' as const, accessor: (edge: ColumnLineageEdge) => edge.id },
+      { id: 'sourceTable', label: 'Source Table', type: 'select' as const, accessor: (edge: ColumnLineageEdge) => edge.sourceTable },
+      { id: 'sourceColumn', label: 'Source Column', type: 'text' as const, accessor: (edge: ColumnLineageEdge) => edge.sourceColumn },
+      { id: 'transform', label: 'Transform', type: 'select' as const, accessor: (edge: ColumnLineageEdge) => edge.transformType },
+      { id: 'targetTable', label: 'Target Table', type: 'select' as const, accessor: (edge: ColumnLineageEdge) => edge.targetTable },
+      { id: 'targetColumn', label: 'Target Column', type: 'text' as const, accessor: (edge: ColumnLineageEdge) => edge.targetColumn },
+    ],
+    [],
+  );
+  const edgeFilters = useTableFilters(edges, edgeFilterDefs);
+
   const edgesTable = useTableState<ColumnLineageEdge, 'id' | 'source' | 'transform' | 'target'>({
-    rows: edges,
+    rows: edgeFilters.filteredRows,
     searchText: (edge) =>
       `${edge.id} ${edge.sourceTable} ${edge.sourceColumn} ${edge.targetTable} ${edge.targetColumn} ${edge.transformType} ${edge.expression}`,
     sortValue: (edge, key) => {
@@ -172,16 +187,28 @@ export function LineageSection() {
     }
   };
 
+  const filteredLineageRecords = lineageRecords.filter((r) => {
+    const q = reverseFilter.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      r.destinationTable.toLowerCase().includes(q) ||
+      r.sourceTable.toLowerCase().includes(q) ||
+      r.sourceConnectionName.toLowerCase().includes(q)
+    );
+  });
+
   return (
-    <div className="space-y-6">
-      <div>
-        <h1 className="text-xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">
-          {t.nav.lineage}
-        </h1>
-        <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
-          End-to-end dataset lineage, column-level SQL lineage parser, and downstream impact tracing.
-        </p>
-      </div>
+    <div className="space-y-5 min-w-0 max-w-full">
+      <SectionHero
+        eyebrow="Data Governance"
+        title={t.nav.lineage}
+        description="End-to-end dataset lineage, column-level SQL lineage parser, and downstream impact tracing."
+        countLabel={visibleCountLabel([
+          { count: edges.length, singular: 'edge' },
+          { count: lineageRecords.length, singular: 'flow' },
+        ])}
+        icon={GitFork}
+      />
 
       <Panel
         title="End-to-End Dataset Lineage Explorer"
@@ -196,52 +223,48 @@ export function LineageSection() {
           />
         }
       >
-        <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
-          {lineageRecords
-            .filter((r) => {
-              const q = reverseFilter.trim().toLowerCase();
-              if (!q) return true;
-              return (
-                r.destinationTable.toLowerCase().includes(q) ||
-                r.sourceTable.toLowerCase().includes(q) ||
-                r.sourceConnectionName.toLowerCase().includes(q)
-              );
-            })
-            .map((rec) => (
+        <div className="divide-y divide-line-subtle">
+          {filteredLineageRecords.length === 0 ? (
+            <div className="px-5 py-10 text-center text-xs text-ink-muted">
+              No lineage flows recorded yet.
+            </div>
+          ) : (
+            filteredLineageRecords.map((rec) => (
               <div key={rec.id} className="p-4 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="text-xs font-medium text-slate-900 dark:text-slate-100">
+                  <div className="text-xs font-medium text-ink">
                     {rec.pipelineName ?? `Pipeline #${rec.pipelineId}`}{' '}
-                    <span className="font-mono text-[11px] text-slate-500">
+                    <span className="font-mono text-[11px] text-ink-muted">
                       v{rec.pipelineVersion} · exec #{rec.executionId ?? '—'} · {rec.rowLineagePrefix || 'dataset-level'}
                     </span>
                   </div>
                   <StatusLabel status={rec.qualityStatus} />
                 </div>
                 <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono" dir="ltr">
-                  <span className="rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5">
+                  <span className="rounded border border-line bg-surface-subtle text-ink px-2.5 py-1.5">
                     {rec.sourceConnectionName} · {rec.sourceDatabase}.{rec.sourceTable}
                   </span>
                   {rec.transformNodes.map((tNode) => (
                     <span key={tNode} className="inline-flex items-center gap-2">
-                      <ArrowRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                      <span className="rounded border border-violet-200 dark:border-violet-800 bg-violet-50/70 dark:bg-violet-950/30 px-2.5 py-1.5 text-violet-800 dark:text-violet-300">
+                      <ArrowRight className="w-3.5 h-3.5 text-ink-subtle shrink-0" />
+                      <span className="rounded border border-violet-200 dark:border-violet-500/35 bg-violet-50/80 dark:bg-violet-500/15 px-2.5 py-1.5 text-violet-800 dark:text-violet-300">
                         {tNode}
                       </span>
                     </span>
                   ))}
                   <span className="inline-flex items-center gap-2">
-                    <ArrowRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                    <span className="rounded border border-emerald-200 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/30 px-2.5 py-1.5 text-emerald-800 dark:text-emerald-300 font-semibold">
+                    <ArrowRight className="w-3.5 h-3.5 text-ink-subtle shrink-0" />
+                    <span className="rounded border border-emerald-200 dark:border-emerald-500/35 bg-emerald-50/80 dark:bg-emerald-500/15 px-2.5 py-1.5 text-emerald-800 dark:text-emerald-300 font-semibold">
                       {rec.destinationConnectionName} · {rec.destinationTable}
                     </span>
                   </span>
                 </div>
-                <p className="text-[11px] text-slate-500 font-mono">
+                <p className="text-[11px] text-ink-muted font-mono">
                   Extraction: {JSON.stringify(rec.extractionConfig)}
                 </p>
               </div>
-            ))}
+            ))
+          )}
         </div>
       </Panel>
 
@@ -255,6 +278,14 @@ export function LineageSection() {
               searchValue={edgesTable.search}
               onSearchChange={edgesTable.onSearchChange}
               searchPlaceholder="Search lineage edges..."
+              tableFilter={{
+                columns: edgeFilters.columns,
+                rules: edgeFilters.rules,
+                onChange: (next) => {
+                  edgeFilters.setRules(next);
+                  edgesTable.setPage(1);
+                },
+              }}
               viewMode={viewMode === 'grid' ? 'grid' : 'list'}
               onViewModeChange={(mode) => setViewMode(mode === 'grid' ? 'grid' : 'table')}
             />
@@ -389,24 +420,24 @@ export function LineageSection() {
         >
           <div className="p-5 space-y-4 text-xs">
             {!selectedEdge || !impact ? (
-              <p className="text-slate-500">Click a row in the lineage table to inspect downstream impact.</p>
+              <p className="text-ink-muted">Click a row in the lineage table to inspect downstream impact.</p>
             ) : (
               <>
-                <div className="flex items-center gap-2 text-slate-700 dark:text-slate-300 font-medium">
+                <div className="flex items-center gap-2 text-ink font-medium">
                   <GitFork className="w-4 h-4 text-violet-600 dark:text-violet-400" />
                   <span>{impact.downstream.length} downstream column(s) affected</span>
                 </div>
                 <div className="space-y-2">
-                  <p className="text-[11px] uppercase tracking-wide text-slate-500 font-medium">
+                  <p className="text-[11px] uppercase tracking-wide text-ink-muted font-medium">
                     Downstream Targets
                   </p>
                   {impact.downstream.length === 0 ? (
-                    <p className="text-slate-500">Terminal leaf column — no downstream targets mapped.</p>
+                    <p className="text-ink-muted">Terminal leaf column — no downstream targets mapped.</p>
                   ) : (
                     impact.downstream.map((d) => (
                       <div
                         key={d.id}
-                        className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 px-3 py-2 font-mono text-[11px] text-slate-800 dark:text-slate-200 break-all"
+                        className="rounded-lg border border-line bg-surface-subtle px-3 py-2 font-mono text-[11px] text-ink break-all"
                       >
                         {d.targetTable}.{d.targetColumn}
                       </div>
@@ -414,11 +445,11 @@ export function LineageSection() {
                   )}
                 </div>
                 {impact.affectedTables.length > 0 && (
-                  <div className="space-y-1.5 pt-2 border-t border-slate-100 dark:border-slate-800">
-                    <p className="text-[11px] uppercase tracking-wide text-slate-500 font-medium">
+                  <div className="space-y-1.5 pt-2 border-t border-line-subtle">
+                    <p className="text-[11px] uppercase tracking-wide text-ink-muted font-medium">
                       Affected Tables
                     </p>
-                    <p className="font-mono text-[11px] text-slate-600 dark:text-slate-400 break-words">
+                    <p className="font-mono text-[11px] text-ink-secondary break-words">
                       {impact.affectedTables.join(', ')}
                     </p>
                   </div>
@@ -580,10 +611,10 @@ export function LineageSection() {
             <div className="p-5 flex flex-wrap items-center gap-3" dir="ltr">
               {flow.hops.map((hop, idx) => (
                 <div key={hop} className="flex items-center gap-3">
-                  <span className="px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 font-mono text-xs text-slate-800 dark:text-slate-200">
+                  <span className="px-3.5 py-2 rounded-lg border border-line bg-surface-subtle font-mono text-xs text-ink">
                     {hop}
                   </span>
-                  {idx < flow.hops.length - 1 && <ArrowRight className="w-4 h-4 text-slate-400 shrink-0" />}
+                  {idx < flow.hops.length - 1 && <ArrowRight className="w-4 h-4 text-ink-subtle shrink-0" />}
                 </div>
               ))}
             </div>

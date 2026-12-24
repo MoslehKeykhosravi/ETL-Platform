@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Building2, Database, GitBranch, Pencil, Trash2, Users } from 'lucide-react';
 import { apiRequest } from '../../shared/api/client';
 import { useApp } from '../../shared/lib/app-context';
@@ -13,7 +13,6 @@ import {
   AddActionButton,
   EditSessionActions,
   RefreshIconButton,
-  SegmentedTabs,
   Table,
   TableBody,
   TableCell,
@@ -30,9 +29,10 @@ import {
 } from '../../shared/ui/DataTable';
 import { Dialog } from '../../shared/ui/Dialog';
 import { EmptyState, Field, inputClass } from '../../shared/ui/FormPrimitives';
-import { IconBadge } from '../../shared/ui/IconBadge';
+import { TenantTag } from '../../shared/ui/EntityTags';
 import { SectionHero, visibleCountLabel } from '../../shared/ui/SectionHero';
 import { StatusLabel } from '../../shared/ui/StatusLabel';
+import { useTableFilters } from '../../shared/ui/TableFilter';
 import { TagFilterBar } from '../../shared/ui/TagManager';
 
 interface TenantFormState {
@@ -87,7 +87,6 @@ export function TenantsPage() {
   const { locale, globalSearch, notify, refreshProfile, t } = useApp();
   const [tenants, setTenants] = useState<TenantDTO[]>([]);
   const [loading, setLoading] = useState(true);
-  const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'inactive'>('all');
   const [viewMode, setViewMode] = useState<'table' | 'grid'>('table');
   const [localSearch, setLocalSearch] = useState('');
   const [sortKey, setSortKey] = useState<TenantSortKey>('id');
@@ -134,10 +133,23 @@ export function TenantsPage() {
     tenants.map((item) => item.id),
   );
 
+  const filterDefs = useMemo(
+    () => [
+      { id: 'id', label: 'ID', type: 'number' as const, accessor: (item: TenantDTO) => item.id },
+      { id: 'code', label: 'Code', type: 'text' as const, accessor: (item: TenantDTO) => item.code },
+      { id: 'name', label: 'Tenant Name', type: 'text' as const, accessor: (item: TenantDTO) => item.name },
+      { id: 'status', label: 'Status', accessor: (item: TenantDTO) => item.status },
+      { id: 'environment', label: 'Environment', accessor: (item: TenantDTO) => item.environment },
+      { id: 'createdAt', label: 'Created', type: 'date' as const, accessor: (item: TenantDTO) => item.createdAt },
+    ],
+    [],
+  );
+
+  const tableFilters = useTableFilters(tenants, filterDefs);
+
   const q = (localSearch || globalSearch).trim().toLowerCase();
-  const filtered = tenants
+  const filtered = tableFilters.filteredRows
     .filter((item) => {
-      if (statusFilter !== 'all' && item.status !== statusFilter) return false;
       if (!tagState.matchesTagFilter(item.id)) return false;
       if (!q) return true;
       return (
@@ -316,23 +328,18 @@ export function TenantsPage() {
           setPage(1);
         }}
         searchPlaceholder="Search tenants by ID, name, or code..."
+        tableFilter={{
+          columns: tableFilters.columns,
+          rules: tableFilters.rules,
+          onChange: (next) => {
+            tableFilters.setRules(next);
+            setPage(1);
+          },
+        }}
         viewMode={viewMode === 'grid' ? 'grid' : 'list'}
         onViewModeChange={(mode) => setViewMode(mode === 'grid' ? 'grid' : 'table')}
         filters={
-          <div className="flex flex-wrap items-center gap-2.5">
-            <SegmentedTabs
-              ariaLabel="Filter tenants by status"
-              value={statusFilter}
-              onChange={(val) => {
-                setStatusFilter(val);
-                setPage(1);
-              }}
-              options={[
-                { id: 'all', label: 'All', count: tenants.length },
-                { id: 'active', label: 'Active', count: tenants.filter((x) => x.status === 'active').length },
-                { id: 'inactive', label: 'Inactive', count: tenants.filter((x) => x.status === 'inactive').length },
-              ]}
-            />
+          tagState.availableTags.length > 0 ? (
             <TagFilterBar
               tags={tagState.availableTags}
               selectedTagId={tagState.selectedTagId}
@@ -341,7 +348,7 @@ export function TenantsPage() {
                 setPage(1);
               }}
             />
-          </div>
+          ) : undefined
         }
         actions={
           <>
@@ -389,10 +396,13 @@ export function TenantsPage() {
                 subtitle={`#${item.id} · ${item.code}`}
                 status={<StatusLabel status={item.status} />}
                 meta={
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <CountBadge icon={Users} count={item.userCount ?? 0} tone="blue" label="Users" />
-                    <CountBadge icon={Database} count={item.connectionCount ?? 0} tone="cyan" label="Connections" />
-                    <CountBadge icon={GitBranch} count={item.pipelineCount ?? 0} tone="violet" label="Pipelines" />
+                  <div className="space-y-2">
+                    <TenantTag name={item.name} tenantId={item.id} maxWidthClass="max-w-full" />
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <CountBadge icon={Users} count={item.userCount ?? 0} tone="blue" label="Users" />
+                      <CountBadge icon={Database} count={item.connectionCount ?? 0} tone="cyan" label="Connections" />
+                      <CountBadge icon={GitBranch} count={item.pipelineCount ?? 0} tone="violet" label="Pipelines" />
+                    </div>
                   </div>
                 }
                 actions={
@@ -477,18 +487,13 @@ export function TenantsPage() {
                     {item.code}
                   </TableCell>
                   <TableCell>
-                    <div className="flex items-center gap-2 min-w-0">
-                      <IconBadge icon={Building2} tone="violet" size="xs" title="Tenant" />
-                      <div className="min-w-0">
-                        <p className="font-medium text-ink truncate max-w-[220px]" title={item.name}>
-                          {item.name}
+                    <div className="min-w-0 space-y-0.5">
+                      <TenantTag name={item.name} tenantId={item.id} maxWidthClass="max-w-[240px]" />
+                      {item.description ? (
+                        <p className="text-xs text-ink-muted truncate max-w-xs" title={item.description}>
+                          {item.description}
                         </p>
-                        {item.description ? (
-                          <p className="text-xs text-ink-muted truncate max-w-xs" title={item.description}>
-                            {item.description}
-                          </p>
-                        ) : null}
-                      </div>
+                      ) : null}
                     </div>
                   </TableCell>
                   <TableCell>

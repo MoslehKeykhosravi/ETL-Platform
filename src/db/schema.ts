@@ -388,6 +388,39 @@ export const auditLogs = pgTable(
   (table) => [index('audit_logs_tenant_ts_idx').on(table.tenantId, table.timestamp)],
 );
 
+// Separate append-only audit trail for destructive log-management actions.
+// Never exposed to UPDATE/DELETE endpoints so administrators cannot erase their own deletion history.
+export const protectedAuditEvents = pgTable(
+  'protected_audit_events',
+  {
+    id: serial('id').primaryKey(),
+    timestamp: timestamp('timestamp', { withTimezone: true }).defaultNow().notNull(),
+    actorUserId: integer('actor_user_id').references(() => users.id, { onDelete: 'set null' }),
+    actorEmail: text('actor_email').notNull(),
+    actorRole: text('actor_role').notNull(),
+    action: text('action').notNull(),
+    logCategory: text('log_category').notNull(),
+    scopeType: text('scope_type').notNull(),
+    tenantId: integer('tenant_id').references(() => tenants.id, { onDelete: 'set null' }),
+    serviceName: text('service_name'),
+    affectedCount: integer('affected_count').notNull().default(0),
+    skippedProtectedCount: integer('skipped_protected_count').notNull().default(0),
+    skippedRetentionCount: integer('skipped_retention_count').notNull().default(0),
+    affectedIdsSample: jsonb('affected_ids_sample').$type<number[]>().notNull().default([]),
+    filtersJson: jsonb('filters_json').$type<Record<string, unknown>>().notNull().default({}),
+    reason: text('reason').notNull(),
+    clientIp: text('client_ip'),
+    userAgent: text('user_agent'),
+    metadata: jsonb('metadata').$type<Record<string, unknown>>().notNull().default({}),
+  },
+  (table) => [
+    index('protected_audit_events_ts_idx').on(table.timestamp),
+    index('protected_audit_events_category_idx').on(table.logCategory, table.timestamp),
+    index('protected_audit_events_tenant_idx').on(table.tenantId, table.timestamp),
+  ],
+);
+
+
 // 7. System Settings
 export const platformSettings = pgTable('platform_settings', {
   id: serial('id').primaryKey(),

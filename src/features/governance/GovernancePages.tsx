@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Bell, GitBranch, Send, Trash2 } from 'lucide-react';
+import { Fragment, useCallback, useEffect, useMemo, useState } from 'react';
+import { Bell, Check, CheckCheck, ExternalLink, GitBranch, Send, Trash2 } from 'lucide-react';
 import { apiRequest } from '../../shared/api/client';
 import { DEMO_ALERT_CHANNELS, DEMO_PIPELINES, DEMO_VERSIONS } from '../../shared/api/demo-seed';
 import { useApp } from '../../shared/lib/app-context';
@@ -17,7 +17,14 @@ import {
   type AlertEventType,
 } from '../../shared/lib/phase4-ops';
 import type { NotificationFeedItemDTO, PipelineDTO, PipelineVersionDTO } from '../../shared/types/platform';
-import { notifyNotificationsChanged } from '../../shared/lib/notification-events';
+import {
+  NOTIFICATIONS_CHANGED_EVENT,
+  getCachedNotificationFeed,
+  getNotificationCacheKey,
+  notifyNotificationsChanged,
+  setCachedNotificationFeed,
+  type NotificationsChangedDetail,
+} from '../../shared/lib/notification-events';
 import { useTableState } from '../../shared/lib/use-table-state';
 import { Button } from '../../shared/ui/Button';
 import {
@@ -40,10 +47,12 @@ import {
   TableToolbar,
 } from '../../shared/ui/DataTable';
 import { Dialog } from '../../shared/ui/Dialog';
+import { NotificationTypeTag, getNotificationTypeLabel } from '../../shared/ui/EntityTags';
 import { EmptyState, Field, inputClass } from '../../shared/ui/FormPrimitives';
 import { Panel } from '../../shared/ui/Panel';
 import { SectionHero, visibleCountLabel } from '../../shared/ui/SectionHero';
 import { StatusLabel } from '../../shared/ui/StatusLabel';
+import { useTableFilters } from '../../shared/ui/TableFilter';
 import { VersionDiffViewer } from '../pipelines/VersionDiffViewer';
 
 const ALERT_EVENT_OPTIONS: Array<{ value: AlertEventType; label: string }> = [
@@ -57,12 +66,16 @@ const ALERT_EVENT_OPTIONS: Array<{ value: AlertEventType; label: string }> = [
 export function NotificationsPage() {
   const { isLiveMode, locale, notify, t, can, navigate, activeTenantId } = useApp();
   const canManageAlerts = can('alerts:manage');
-  const [feed, setFeed] = useState<NotificationFeedItemDTO[]>([]);
-  const [inboxLoading, setInboxLoading] = useState(true);
+  const cachedFeed = isLiveMode ? getCachedNotificationFeed(activeTenantId) : null;
+  const [feed, setFeed] = useState<NotificationFeedItemDTO[]>(() => cachedFeed?.items ?? []);
+  const [inboxLoading, setInboxLoading] = useState(() => isLiveMode && !cachedFeed);
+  const [expandedNotifId, setExpandedNotifId] = useState<string | null>(null);
+  const [syncingNotifId, setSyncingNotifId] = useState<string | null>(null);
   const [channels, setChannels] = useState<AlertChannelDTO[]>(() =>
     isLiveMode ? [] : DEMO_ALERT_CHANNELS,
   );
   const [dialogOpen, setDialogOpen] = useState(false);
+  const [notifViewMode, setNotifViewMode] = useState<'table' | 'grid'>('table');
   const [viewMode, setViewMode] = useState<'table' | 'grid'>('table');
   const [saving, setSaving] = useState(false);
   const [testingId, setTestingId] = useState<string | null>(null);
@@ -198,31 +211,113 @@ export function NotificationsPage() {
     }
   };
 
-  const loadInbox = useCallback(async () => {
+  const loadInbox = useCallback(async (opts?: { silent?: boolean }) => {
     if (!isLiveMode) {
       setFeed([]);
       setInboxLoading(false);
       return;
     }
-    setInboxLoading(true);
+    if (!opts?.silent) {
+      setInboxLoading(true);
+    }
     try {
       const qs = typeof activeTenantId === 'number' ? `?tenantId=${encodeURIComponent(String(activeTenantId))}` : '';
-      const feedRes = await apiRequest<{ items: NotificationFeedItemDTO[] }>(`/notifications/feed${qs}`);
-      setFeed(feedRes.items ?? []);
+      const feedRes = await apiRequest<{ items: NotificationFeedItemDTO[]; unreadCount?: number }>(`/notifications/feed${qs}`);
+      const nextItems = feedRes.items ?? [];
+      setFeed(nextItems);
+      setCachedNotificationFeed(activeTenantId, nextItems, feedRes.unreadCount);
     } catch {
-      setFeed([]);
+      if (!opts?.silent) setFeed([]);
     } finally {
-      setInboxLoading(false);
+      if (!opts?.silent) setInboxLoading(false);
     }
   }, [activeTenantId, isLiveMode]);
 
   useEffect(() => {
-    void loadInbox();
-  }, [loadInbox]);
+    void loadInbox({ silent: Boolean(getCachedNotificationFeed(activeTenantId)) });
+    const onChanged = (event: Event) => {
+      const detail = (event as CustomEvent<NotificationsChangedDetail>).detail;
+      const myKey = getNotificationCacheKey(activeTenantId);
+      if (detail?.cacheKey && detail.cacheKey !== myKey) return;
+      const cached = getCachedNotificationFeed(activeTenantId);
+      if (cached) {
+        setFeed(cached.items);
+      }
+      if (!detail?.skipFetch) {
+        void loadInbox({ silent: true });
+      }
+    };
+    window.addEventListener(NOTIFICATIONS_CHANGED_EVENT, onChanged);
+    return () => window.removeEventListener(NOTIFICATIONS_CHANGED_EVENT, onChanged);
+  }, [activeTenantId, loadInbox]);
 
   const unreadCount = feed.filter((item) => !item.read).length;
+
+  const notifFilterDefs = useMemo(
+    () => [
+      {
+        id: 'type',
+        label: 'Type',
+        accessor: (item: NotificationFeedItemDTO) => getNotificationTypeLabel(item.category, locale),
+      },
+      { id: 'title', label: 'Title', type: 'text' as const, accessor: (item: NotificationFeedItemDTO) => item.title },
+      { id: 'details', label: 'Details', type: 'text' as const, accessor: (item: NotificationFeedItemDTO) => item.message },
+      {
+        id: 'related',
+        label: 'Related Item',
+        type: 'text' as const,
+        accessor: (item: NotificationFeedItemDTO) =>
+          item.resourceType ? `${item.resourceType}${item.resourceId != null ? ` #${item.resourceId}` : ''}` : '',
+      },
+      {
+        id: 'status',
+        label: 'Status',
+        type: 'select' as const,
+        options: [
+          { value: 'Unread', label: 'Unread' },
+          { value: 'Read', label: 'Read' },
+        ],
+        accessor: (item: NotificationFeedItemDTO) => (item.read ? 'Read' : 'Unread'),
+      },
+      { id: 'created', label: 'Created', type: 'date' as const, accessor: (item: NotificationFeedItemDTO) => item.timestamp },
+    ],
+    [locale],
+  );
+
+  const notifFilters = useTableFilters(feed, notifFilterDefs);
+
+  const notifTable = useTableState<
+    NotificationFeedItemDTO,
+    'type' | 'title' | 'details' | 'related' | 'created' | 'status'
+  >({
+    rows: notifFilters.filteredRows,
+    searchText: (item) =>
+      `${item.category} ${getNotificationTypeLabel(item.category, locale)} ${item.title} ${item.message} ${item.resourceType ?? ''} ${item.resourceId ?? ''}`,
+    sortValue: (item, key) => {
+      if (key === 'type') return item.category;
+      if (key === 'title') return item.title;
+      if (key === 'details') return item.message;
+      if (key === 'related') return `${item.resourceType ?? ''}${item.resourceId ?? ''}`;
+      if (key === 'status') return item.read ? 'read' : 'unread';
+      return item.timestamp;
+    },
+    initialSort: 'created',
+    initialDir: 'desc',
+  });
+
+  const channelFilterDefs = useMemo(
+    () => [
+      { id: 'name', label: 'Channel', type: 'text' as const, accessor: (row: AlertChannelDTO) => row.name },
+      { id: 'type', label: 'Type', accessor: (row: AlertChannelDTO) => row.channelType },
+      { id: 'status', label: 'Status', accessor: (row: AlertChannelDTO) => row.lastStatus },
+    ],
+    [],
+  );
+
+  const channelFilters = useTableFilters(channels, channelFilterDefs);
+
   const channelTable = useTableState({
-    rows: channels,
+    rows: channelFilters.filteredRows,
     searchText: (row) => `${row.id} ${row.name} ${row.channelType} ${row.targetMasked} ${row.events.join(' ')}`,
     sortValue: (row, key) => {
       if (key === 'id') return row.id;
@@ -234,6 +329,68 @@ export function NotificationsPage() {
     },
     initialSort: 'name',
   });
+
+  const markNotificationRead = (item: NotificationFeedItemDTO, navigateToRoute = false) => {
+    if (!item.read) {
+      const prevFeed = feed;
+      const nextFeed = feed.map((it) => (it.id === item.id ? { ...it, read: true } : it));
+      setFeed(nextFeed);
+      setCachedNotificationFeed(activeTenantId, nextFeed);
+      notifyNotificationsChanged({ cacheKey: getNotificationCacheKey(activeTenantId), skipFetch: true });
+      setSyncingNotifId(item.id);
+      const qs = typeof activeTenantId === 'number' ? `?tenantId=${encodeURIComponent(String(activeTenantId))}` : '';
+      void apiRequest(`/notifications/feed/${encodeURIComponent(item.id)}/read${qs}`, { method: 'PATCH' })
+        .then(() => {
+          notifyNotificationsChanged({ cacheKey: getNotificationCacheKey(activeTenantId), skipFetch: true });
+        })
+        .catch((err) => {
+          setFeed(prevFeed);
+          setCachedNotificationFeed(activeTenantId, prevFeed);
+          notifyNotificationsChanged({ cacheKey: getNotificationCacheKey(activeTenantId), skipFetch: true });
+          notify(err instanceof Error ? err.message : 'Failed to mark notification as read.', 'error');
+        })
+        .finally(() => {
+          setSyncingNotifId((curr) => (curr === item.id ? null : curr));
+        });
+    }
+    if (navigateToRoute && item.route) {
+      navigate(item.route as Parameters<typeof navigate>[0]);
+    }
+  };
+
+  const handleReadAll = async () => {
+    const unreadIds = feed.filter((it) => !it.read).map((it) => it.id);
+    if (unreadIds.length === 0) return;
+    const prevFeed = feed;
+    const nextFeed = feed.map((it) => ({ ...it, read: true }));
+    setFeed(nextFeed);
+    setCachedNotificationFeed(activeTenantId, nextFeed, 0);
+    notifyNotificationsChanged({ cacheKey: getNotificationCacheKey(activeTenantId), skipFetch: true });
+    try {
+      const payload: { ids: string[]; tenantId?: number } = { ids: unreadIds };
+      if (typeof activeTenantId === 'number') payload.tenantId = activeTenantId;
+      const res = await apiRequest<{ ok: boolean; markedReadCount?: number; unreadCount?: number }>(
+        '/notifications/feed/mark-all-read',
+        {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        },
+      );
+      const remaining = typeof res.unreadCount === 'number' ? res.unreadCount : 0;
+      setCachedNotificationFeed(activeTenantId, nextFeed, remaining);
+      notifyNotificationsChanged({ cacheKey: getNotificationCacheKey(activeTenantId), skipFetch: true });
+      const count = typeof res.markedReadCount === 'number' && res.markedReadCount > 0
+        ? res.markedReadCount
+        : unreadIds.length;
+      notify(`Marked ${count} notification${count === 1 ? '' : 's'} as read.`, 'success');
+      if (remaining > 0) void loadInbox({ silent: true });
+    } catch (err) {
+      setFeed(prevFeed);
+      setCachedNotificationFeed(activeTenantId, prevFeed);
+      notifyNotificationsChanged({ cacheKey: getNotificationCacheKey(activeTenantId), skipFetch: true });
+      notify(err instanceof Error ? err.message : 'Failed to mark notifications as read.', 'error');
+    }
+  };
 
   return (
     <div className="space-y-5 min-w-0 max-w-full">
@@ -251,46 +408,275 @@ export function NotificationsPage() {
             className="!border-0 !rounded-none !shadow-none !bg-transparent !p-0"
             title="Notification History"
             subtitle="Execution, connection, schedule, and runtime alerts for this workspace."
-            actions={<RefreshIconButton label="Refresh notifications" onClick={() => void loadInbox()} />}
+            searchValue={notifTable.search}
+            onSearchChange={notifTable.onSearchChange}
+            searchPlaceholder="Search notifications..."
+            tableFilter={{
+              columns: notifFilters.columns,
+              rules: notifFilters.rules,
+              onChange: (next) => {
+                notifFilters.setRules(next);
+                notifTable.setPage(1);
+              },
+            }}
+            viewMode={notifViewMode === 'grid' ? 'grid' : 'list'}
+            onViewModeChange={(mode) => setNotifViewMode(mode === 'grid' ? 'grid' : 'table')}
+            actions={
+              <div className="flex items-center gap-2">
+                {unreadCount > 0 && (
+                  <Button size="sm" variant="outlineAccent" onClick={() => void handleReadAll()}>
+                    <CheckCheck className="w-3.5 h-3.5" strokeWidth={1.8} />
+                    {locale === 'fa' ? 'خواندن همه' : 'Read All'}
+                  </Button>
+                )}
+                <RefreshIconButton label="Refresh notifications" onClick={() => void loadInbox()} spinning={inboxLoading} />
+              </div>
+            }
           />
         }
+        footer={
+          feed.length > 0 ? (
+            <TablePagination
+              page={notifTable.page}
+              pageSize={notifTable.pageSize}
+              totalItems={notifTable.filtered.length}
+              onPageChange={notifTable.setPage}
+              onPageSizeChange={notifTable.setPageSize}
+              exportLabel="Export displayed notifications"
+              onExport={() =>
+                downloadTableCsv(
+                  'notifications',
+                  ['Type', 'Title', 'Details', 'Related Item', 'Created', 'Status'],
+                  notifTable.pageRows.map((item) => [
+                    getNotificationTypeLabel(item.category, locale),
+                    item.title,
+                    item.message,
+                    item.resourceType ? `${item.resourceType}${item.resourceId != null ? ` #${item.resourceId}` : ''}` : '—',
+                    item.timestamp,
+                    item.read ? 'Read' : 'Unread',
+                  ]),
+                )
+              }
+            />
+          ) : undefined
+        }
       >
-        {inboxLoading ? (
-          <p className="px-4 py-8 text-center text-xs text-ink-muted">Loading notification history…</p>
-        ) : feed.length === 0 ? (
-          <EmptyState title="No notifications" description="New alerts will appear here as the workspace runs." icon={Bell} />
-        ) : (
-          <div className="divide-y divide-line-subtle">
-            {feed.map((item) => (
-              <div key={item.id} className={`px-4 py-3 flex flex-wrap items-start justify-between gap-3 ${item.read ? '' : 'bg-accent-soft/40'}`}>
-                <button
-                  type="button"
-                  onClick={() => {
-                    void apiRequest(`/notifications/feed/${encodeURIComponent(item.id)}/read`, { method: 'PATCH' }).then(() => {
-                      void loadInbox();
-                      notifyNotificationsChanged();
-                    });
-                    if (item.route) navigate(item.route as Parameters<typeof navigate>[0]);
-                  }}
-                  className="min-w-0 flex-1 text-start hover:bg-surface-hover cursor-pointer"
-                >
-                  <p className="text-sm font-medium text-ink">{item.title}</p>
-                  <p className="text-xs text-ink-muted mt-0.5">{item.message}</p>
-                  <p className="text-[10px] font-mono text-ink-subtle mt-1">{formatDateTime(item.timestamp, locale)}</p>
-                </button>
-                {item.resourceType === 'runtime_update' && !item.read && can('settings:manage') && item.resourceId != null && (
-                  <div className="flex items-center gap-1">
-                    <Button size="sm" variant="secondary" onClick={() => void apiRequest(`/runtime/notifications/${item.resourceId}`, { method: 'PATCH', body: JSON.stringify({ status: 'reviewed' }) }).then(() => { void loadInbox(); notifyNotificationsChanged(); })}>
-                      Review
-                    </Button>
-                    <Button size="sm" variant="ghost" onClick={() => void apiRequest(`/runtime/notifications/${item.resourceId}`, { method: 'PATCH', body: JSON.stringify({ status: 'dismissed' }) }).then(() => { void loadInbox(); notifyNotificationsChanged(); })}>
-                      Dismiss
-                    </Button>
-                  </div>
-                )}
+        {inboxLoading && feed.length === 0 ? (
+          <div className="divide-y divide-line-subtle" aria-busy="true" aria-label="Loading notification history">
+            {[0, 1, 2, 3].map((idx) => (
+              <div key={idx} className="px-4 py-3.5 flex items-center gap-4 animate-pulse">
+                <div className="h-5 w-20 rounded-full bg-surface-muted shrink-0" />
+                <div className="h-3.5 w-40 rounded bg-surface-muted shrink-0" />
+                <div className="h-3 flex-1 rounded bg-surface-subtle" />
+                <div className="h-3 w-24 rounded bg-surface-subtle shrink-0" />
+                <div className="h-4 w-14 rounded bg-surface-muted shrink-0" />
               </div>
             ))}
           </div>
+        ) : feed.length === 0 ? (
+          <EmptyState title="No notifications" description="New alerts will appear here as the workspace runs." icon={Bell} />
+        ) : notifViewMode === 'grid' ? (
+          <TableEntityGrid>
+            {notifTable.pageRows.map((item) => {
+              const isExpanded = expandedNotifId === item.id;
+              return (
+                <div key={item.id} className="space-y-1.5">
+                  <TableEntityGridCard
+                    title={item.title}
+                    subtitle={formatDateTime(item.timestamp, locale)}
+                    status={<StatusLabel status={item.read ? 'read' : 'unread'} />}
+                    meta={
+                      <div className="space-y-1.5">
+                        <NotificationTypeTag category={item.category} locale={locale} />
+                        <p className={`text-xs text-ink-muted ${isExpanded ? '' : 'line-clamp-2'}`}>{item.message}</p>
+                      </div>
+                    }
+                    onClick={() => {
+                      setExpandedNotifId((prev) => (prev === item.id ? null : item.id));
+                      markNotificationRead(item, false);
+                    }}
+                  />
+                  {isExpanded && (
+                    <div className="rounded-[var(--gradian-radius-sm)] border border-line bg-surface-subtle/70 px-3 py-2.5 text-xs text-ink-secondary space-y-2">
+                      <p className="leading-relaxed whitespace-pre-wrap break-words">{item.message}</p>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-[11px] font-mono text-ink-muted tabular-nums">
+                          {formatDateTime(item.timestamp, locale)}
+                        </span>
+                        {item.route && (
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            onClick={() => markNotificationRead(item, true)}
+                          >
+                            <ExternalLink className="w-3.5 h-3.5" strokeWidth={1.75} />
+                            Open related page
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </TableEntityGrid>
+        ) : (
+          <Table>
+            <TableHead>
+              <tr>
+                <TableHeaderCell sortDir={notifTable.sortKey === 'type' ? notifTable.sortDir : null} onSort={() => notifTable.toggleSort('type')}>Type</TableHeaderCell>
+                <TableHeaderCell sortDir={notifTable.sortKey === 'title' ? notifTable.sortDir : null} onSort={() => notifTable.toggleSort('title')}>Title</TableHeaderCell>
+                <TableHeaderCell className="min-w-[260px]" sortDir={notifTable.sortKey === 'details' ? notifTable.sortDir : null} onSort={() => notifTable.toggleSort('details')}>Details</TableHeaderCell>
+                <TableHeaderCell sortDir={notifTable.sortKey === 'related' ? notifTable.sortDir : null} onSort={() => notifTable.toggleSort('related')}>Related Item</TableHeaderCell>
+                <TableHeaderCell sortDir={notifTable.sortKey === 'created' ? notifTable.sortDir : null} onSort={() => notifTable.toggleSort('created')}>Created</TableHeaderCell>
+                <TableHeaderCell sortDir={notifTable.sortKey === 'status' ? notifTable.sortDir : null} onSort={() => notifTable.toggleSort('status')}>Status</TableHeaderCell>
+                <TableHeaderCell align="end">Actions</TableHeaderCell>
+              </tr>
+            </TableHead>
+            <TableBody>
+              {notifTable.pageRows.length === 0 ? (
+                <TableState colSpan={7}>No notifications match the current search or filters.</TableState>
+              ) : notifTable.pageRows.map((item) => {
+                const relatedLabel = item.resourceType
+                  ? `${item.resourceType.replace(/_/g, ' ')}${item.resourceId != null ? ` #${item.resourceId}` : ''}`
+                  : '—';
+                const isExpanded = expandedNotifId === item.id;
+                const isSyncing = syncingNotifId === item.id;
+                return (
+                  <Fragment key={item.id}>
+                    <TableRow
+                      interactive
+                      onClick={() => {
+                        setExpandedNotifId((prev) => (prev === item.id ? null : item.id));
+                        markNotificationRead(item, false);
+                      }}
+                      className={item.read ? '' : 'bg-accent-soft/25 dark:bg-violet-950/20'}
+                    >
+                      <TableCell className="whitespace-nowrap">
+                        <NotificationTypeTag category={item.category} locale={locale} />
+                      </TableCell>
+                      <TableCell className="min-w-[160px] max-w-[240px]">
+                        <p className={`text-[13px] truncate ${item.read ? 'font-medium text-ink-secondary' : 'font-semibold text-ink'}`} title={item.title}>
+                          {item.title}
+                        </p>
+                      </TableCell>
+                      <TableCell className="min-w-[260px] max-w-[440px]">
+                        <p className="text-xs text-ink-muted leading-relaxed line-clamp-2" title={item.message}>
+                          {item.message}
+                        </p>
+                      </TableCell>
+                      <TableCell className="whitespace-nowrap">
+                        {item.resourceType ? (
+                          <span className="inline-flex items-center px-2 py-0.5 rounded-full border border-line bg-surface-subtle text-[11px] font-mono text-ink-secondary capitalize">
+                            {relatedLabel}
+                          </span>
+                        ) : (
+                          <span className="text-xs text-ink-subtle">—</span>
+                        )}
+                      </TableCell>
+                      <TableCell className="whitespace-nowrap">
+                        <span className="font-mono tabular-nums text-[11px] text-ink-muted">
+                          {formatDateTime(item.timestamp, locale)}
+                        </span>
+                      </TableCell>
+                      <TableCell className="whitespace-nowrap">
+                        <StatusLabel status={item.read ? 'read' : 'unread'} />
+                      </TableCell>
+                      <TableCell align="end" className="whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
+                          {!item.read && (
+                            <ActionIconButton
+                              label="Mark as read"
+                              onClick={() => markNotificationRead(item, false)}
+                            >
+                              <Check className="w-3.5 h-3.5" strokeWidth={1.85} />
+                            </ActionIconButton>
+                          )}
+                          {item.route && (
+                            <ActionIconButton
+                              tone="accent"
+                              label="Open related page"
+                              onClick={() => markNotificationRead(item, true)}
+                            >
+                              <ExternalLink className="w-3.5 h-3.5" strokeWidth={1.75} />
+                            </ActionIconButton>
+                          )}
+                          {item.resourceType === 'runtime_update' && !item.read && can('settings:manage') && item.resourceId != null && (
+                            <>
+                              <Button
+                                size="sm"
+                                variant="secondary"
+                                onClick={() =>
+                                  void apiRequest(`/runtime/notifications/${item.resourceId}`, {
+                                    method: 'PATCH',
+                                    body: JSON.stringify({ status: 'reviewed' }),
+                                  }).then(() => {
+                                    void loadInbox({ silent: true });
+                                    notifyNotificationsChanged();
+                                  })
+                                }
+                              >
+                                Review
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                onClick={() =>
+                                  void apiRequest(`/runtime/notifications/${item.resourceId}`, {
+                                    method: 'PATCH',
+                                    body: JSON.stringify({ status: 'dismissed' }),
+                                  }).then(() => {
+                                    void loadInbox({ silent: true });
+                                    notifyNotificationsChanged();
+                                  })
+                                }
+                              >
+                                Dismiss
+                              </Button>
+                            </>
+                          )}
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                    {isExpanded && (
+                      <tr className="bg-surface-subtle/60">
+                        <td colSpan={7} className="px-4 py-3 border-b border-line-subtle">
+                          <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3 text-xs">
+                            <div className="space-y-1.5 min-w-0 flex-1">
+                              <p className="font-semibold text-ink">{item.title}</p>
+                              <p className="text-ink-secondary leading-relaxed whitespace-pre-wrap break-words">
+                                {item.message}
+                              </p>
+                              <div className="flex flex-wrap items-center gap-2 pt-0.5 text-[11px] text-ink-muted">
+                                <span className="font-mono tabular-nums">{formatDateTime(item.timestamp, locale)}</span>
+                                {item.resourceType && (
+                                  <span className="inline-flex items-center px-2 py-0.5 rounded-full border border-line bg-surface font-mono capitalize">
+                                    {relatedLabel}
+                                  </span>
+                                )}
+                                {isSyncing && <span className="text-ink-subtle">Syncing…</span>}
+                              </div>
+                            </div>
+                            {item.route && (
+                              <Button
+                                size="sm"
+                                variant="secondary"
+                                className="shrink-0"
+                                onClick={() => markNotificationRead(item, true)}
+                              >
+                                <ExternalLink className="w-3.5 h-3.5" strokeWidth={1.75} />
+                                Open related page
+                              </Button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    )}
+                  </Fragment>
+                );
+              })}
+            </TableBody>
+          </Table>
         )}
       </TableContainer>
 
@@ -312,6 +698,14 @@ export function NotificationsPage() {
             searchValue={channelTable.search}
             onSearchChange={channelTable.onSearchChange}
             searchPlaceholder="Search channels..."
+            tableFilter={{
+              columns: channelFilters.columns,
+              rules: channelFilters.rules,
+              onChange: (next) => {
+                channelFilters.setRules(next);
+                channelTable.setPage(1);
+              },
+            }}
             viewMode={viewMode === 'grid' ? 'grid' : 'list'}
             onViewModeChange={(mode) => setViewMode(mode === 'grid' ? 'grid' : 'table')}
             actions={
@@ -594,8 +988,26 @@ export function VersionControlPage() {
   }, [isLiveMode]);
 
   const pipelineMap = useMemo(() => new Map(pipelines.map((p) => [p.id, p])), [pipelines]);
+  const versionFilterDefs = useMemo(
+    () => [
+      { id: 'id', label: 'ID', type: 'number' as const, accessor: (row: PipelineVersionDTO) => row.id },
+      {
+        id: 'pipeline',
+        label: 'Pipeline',
+        type: 'select' as const,
+        accessor: (row: PipelineVersionDTO) => pipelineMap.get(row.pipelineId)?.code ?? `Pipeline #${row.pipelineId}`,
+      },
+      { id: 'version', label: 'Version', type: 'number' as const, accessor: (row: PipelineVersionDTO) => row.versionNumber },
+      { id: 'lifecycle', label: 'Lifecycle', type: 'select' as const, accessor: (row: PipelineVersionDTO) => row.lifecycleState },
+      { id: 'summary', label: 'Summary', type: 'text' as const, accessor: (row: PipelineVersionDTO) => row.changeSummary },
+      { id: 'date', label: 'Published', type: 'date' as const, accessor: (row: PipelineVersionDTO) => row.publishedAt ?? row.createdAt },
+    ],
+    [pipelineMap],
+  );
+  const versionFilters = useTableFilters(versions, versionFilterDefs);
+
   const versionTable = useTableState({
-    rows: versions,
+    rows: versionFilters.filteredRows,
     searchText: (row) => {
       const pipe = pipelineMap.get(row.pipelineId);
       return `${row.id} ${pipe?.code ?? ''} ${row.versionNumber} ${row.lifecycleState} ${row.changeSummary}`;
@@ -719,6 +1131,14 @@ export function VersionControlPage() {
                 searchValue={versionTable.search}
                 onSearchChange={versionTable.onSearchChange}
                 searchPlaceholder="Search versions..."
+                tableFilter={{
+                  columns: versionFilters.columns,
+                  rules: versionFilters.rules,
+                  onChange: (next) => {
+                    versionFilters.setRules(next);
+                    versionTable.setPage(1);
+                  },
+                }}
                 viewMode={viewMode === 'grid' ? 'grid' : 'list'}
                 onViewModeChange={(mode) => setViewMode(mode === 'grid' ? 'grid' : 'table')}
               />

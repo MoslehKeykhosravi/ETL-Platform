@@ -46,6 +46,7 @@ import {
   TableState,
   TableToolbar,
 } from '../../shared/ui/DataTable';
+import { UserTag } from '../../shared/ui/EntityTags';
 import { IconBadge } from '../../shared/ui/IconBadge';
 import { KpiCard } from '../../shared/ui/KpiCard';
 import { Panel } from '../../shared/ui/Panel';
@@ -195,15 +196,6 @@ export function DashboardPage() {
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-center">
           <div className="lg:col-span-7 xl:col-span-8 space-y-5 min-w-0">
             <div className="space-y-2">
-              <p className="text-[11px] font-medium uppercase tracking-[0.2em] text-white/55 tabular-nums">
-                {locale === 'fa' ? 'فضای کاری شما' : 'YOUR WORKSPACE'}
-                {kpis.totalPipelines > 0
-                  ? ` · ${formatNumber(kpis.totalPipelines, locale)} ${locale === 'fa' ? 'پایپ‌لاین' : 'pipelines'}`
-                  : ''}
-                {kpis.totalConnections > 0
-                  ? ` · ${formatNumber(kpis.totalConnections, locale)} ${locale === 'fa' ? 'اتصال' : 'connections'}`
-                  : ''}
-              </p>
               <h2 className="text-2xl sm:text-3xl font-semibold tracking-tight text-white leading-tight">
                 {locale === 'fa' ? `خوش آمدید، ${firstName}` : `Welcome back, ${firstName}`}
               </h2>
@@ -824,9 +816,10 @@ export function DashboardPage() {
                       {formatDateTime(evt.timestamp, locale)}
                     </span>
                   </div>
-                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                    {evt.actorEmail} · {evt.summary}
-                  </p>
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400 mt-1">
+                    <UserTag username={evt.actorEmail} />
+                    <span className="truncate">{evt.summary}</span>
+                  </div>
                 </li>
               ))
             )}

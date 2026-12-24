@@ -22,7 +22,6 @@ import {
   ActionIconButton,
   EditSessionActions,
   RefreshIconButton,
-  SegmentedTabs,
   type SortDirection,
   Table,
   TableBody,
@@ -42,6 +41,7 @@ import { EmptyState, inputClass } from '../../shared/ui/FormPrimitives';
 import { IconBadge } from '../../shared/ui/IconBadge';
 import { SectionHero, visibleCountLabel } from '../../shared/ui/SectionHero';
 import { StatusLabel } from '../../shared/ui/StatusLabel';
+import { useTableFilters } from '../../shared/ui/TableFilter';
 import { TagFilterBar } from '../../shared/ui/TagManager';
 
 interface AirflowDagsResponse {
@@ -67,7 +67,6 @@ export function SchedulesPage() {
   const [syncing, setSyncing] = useState(false);
   const [togglingId, setTogglingId] = useState<number | null>(null);
   const [triggeringDagId, setTriggeringDagId] = useState<string | null>(null);
-  const [statusFilter, setStatusFilter] = useState<'all' | 'enabled' | 'disabled' | 'unscheduled'>('all');
   const [localSearch, setLocalSearch] = useState('');
   const [viewMode, setViewMode] = useState<'table' | 'grid'>('table');
   const [page, setPage] = useState(1);
@@ -207,18 +206,88 @@ export function SchedulesPage() {
     }
   };
 
+  const latestExecutionByPipeline = useMemo(() => {
+    const map = new Map<number, ExecutionDTO>();
+    for (const exe of executions) {
+      const prev = map.get(exe.pipelineId);
+      if (!prev || exe.startedAt.localeCompare(prev.startedAt) > 0) {
+        map.set(exe.pipelineId, exe);
+      }
+    }
+    return map;
+  }, [executions]);
+
+  const getRuntimeLabel = useCallback(
+    (pipelineId: number, schedule: PipelineScheduleDTO | null) => {
+      const latestExe = latestExecutionByPipeline.get(pipelineId) ?? null;
+      if (!schedule || schedule.mode === 'manual' || latestExe?.triggerType === 'manual') {
+        return 'On demand';
+      }
+      return formatScheduleRuntime(schedule);
+    },
+    [latestExecutionByPipeline],
+  );
+
+  const combinedEntries = useMemo(() => {
+    const map = new Map<number, { pipeline: SchedulePipeline; schedule: PipelineScheduleDTO | null; dag: AirflowDagSyncRow | null }>();
+    for (const p of pipelines) {
+      const sch = schedules.find((s) => s.pipelineId === p.id) ?? null;
+      const dag = dags.find((d) => d.pipelineId === p.id) ?? null;
+      map.set(p.id, { pipeline: p, schedule: sch, dag });
+    }
+    // Ensure saved schedule rows always appear even if the pipeline directory is missing an entry.
+    for (const sch of schedules) {
+      if (!map.has(sch.pipelineId)) {
+        const dag = dags.find((d) => d.pipelineId === sch.pipelineId) ?? null;
+        map.set(sch.pipelineId, {
+          pipeline: {
+            id: sch.pipelineId,
+            name: sch.pipelineName ?? `Pipeline #${sch.pipelineId}`,
+            code: sch.pipelineCode ?? `#${sch.pipelineId}`,
+            lastExecutedAt: sch.lastRunAt ?? null,
+            lastExecutionStatus: sch.lastRunStatus ?? null,
+          },
+          schedule: sch,
+          dag,
+        });
+      }
+    }
+    return Array.from(map.values());
+  }, [pipelines, schedules, dags]);
+
+  const scheduleFilterDefs = useMemo(
+    () => [
+      { id: 'id', label: 'ID', type: 'number' as const, accessor: (e: (typeof combinedEntries)[number]) => e.schedule?.id ?? e.pipeline.id },
+      { id: 'code', label: 'Code', type: 'text' as const, accessor: (e: (typeof combinedEntries)[number]) => e.pipeline.code },
+      { id: 'name', label: 'Pipeline', type: 'text' as const, accessor: (e: (typeof combinedEntries)[number]) => e.pipeline.name },
+      {
+        id: 'type',
+        label: 'Type',
+        type: 'select' as const,
+        accessor: (e: (typeof combinedEntries)[number]) => (e.schedule ? formatScheduleType(e.schedule) : 'Manual Only'),
+      },
+      {
+        id: 'runtime',
+        label: 'Runtime',
+        type: 'text' as const,
+        accessor: (e: (typeof combinedEntries)[number]) => getRuntimeLabel(e.pipeline.id, e.schedule),
+      },
+      {
+        id: 'status',
+        label: 'Status',
+        type: 'select' as const,
+        accessor: (e: (typeof combinedEntries)[number]) =>
+          e.schedule ? (e.schedule.enabled ? 'enabled' : 'disabled') : 'unscheduled',
+      },
+    ],
+    [getRuntimeLabel],
+  );
+  const scheduleFilters = useTableFilters(combinedEntries, scheduleFilterDefs);
+
   const rows = useMemo(() => {
     const q = (localSearch || globalSearch).trim().toLowerCase();
-    return pipelines
-      .map((p) => {
-        const sch = schedules.find((s) => s.pipelineId === p.id) ?? null;
-        const dag = dags.find((d) => d.pipelineId === p.id) ?? null;
-        return { pipeline: p, schedule: sch, dag };
-      })
+    return scheduleFilters.filteredRows
       .filter(({ pipeline, schedule }) => {
-        if (statusFilter === 'enabled' && (!schedule || !schedule.enabled)) return false;
-        if (statusFilter === 'disabled' && (!schedule || schedule.enabled)) return false;
-        if (statusFilter === 'unscheduled' && schedule !== null) return false;
         if (selectedTagId !== null && (!schedule || !matchesTagFilter(schedule.id))) return false;
         if (!q) return true;
         return (
@@ -238,8 +307,8 @@ export function SchedulesPage() {
           return left.localeCompare(right) * dir;
         }
         if (sortKey === 'runtime') {
-          const left = a.schedule ? formatScheduleRuntime(a.schedule) : 'On demand';
-          const right = b.schedule ? formatScheduleRuntime(b.schedule) : 'On demand';
+          const left = getRuntimeLabel(a.pipeline.id, a.schedule);
+          const right = getRuntimeLabel(b.pipeline.id, b.schedule);
           return left.localeCompare(right) * dir;
         }
         if (sortKey === 'status') {
@@ -254,7 +323,7 @@ export function SchedulesPage() {
         const rightNext = b.schedule ? estimateNextRunAt(b.schedule) ?? '' : '';
         return leftNext.localeCompare(rightNext) * dir;
       });
-  }, [pipelines, schedules, dags, statusFilter, localSearch, globalSearch, selectedTagId, matchesTagFilter, sortKey, sortDir]);
+  }, [scheduleFilters.filteredRows, localSearch, globalSearch, selectedTagId, matchesTagFilter, sortKey, sortDir, getRuntimeLabel]);
 
   const toggleSort = (key: typeof sortKey) => {
     if (sortKey !== key) {
@@ -387,9 +456,7 @@ export function SchedulesPage() {
 
   const paged = rows.slice((page - 1) * pageSize, page * pageSize);
 
-  const enabledCount = pipelines.filter((p) => schedules.some((s) => s.pipelineId === p.id && s.enabled)).length;
-  const disabledCount = pipelines.filter((p) => schedules.some((s) => s.pipelineId === p.id && !s.enabled)).length;
-  const unscheduledCount = pipelines.filter((p) => !schedules.some((s) => s.pipelineId === p.id)).length;
+  const allScheduledCount = combinedEntries.filter((e) => e.schedule !== null).length;
 
   return (
     <div className="space-y-5 min-w-0 max-w-full">
@@ -397,7 +464,7 @@ export function SchedulesPage() {
         eyebrow="ORCHESTRATION"
         title={t.nav.schedules}
         description="Readable pipeline execution policies with inline status toggles synced to PostgreSQL and Airflow."
-        countLabel={visibleCountLabel([{ count: pipelines.length, singular: 'policy', plural: 'policies' }])}
+        countLabel={visibleCountLabel([{ count: allScheduledCount, singular: 'policy', plural: 'policies' }])}
         icon={CalendarClock}
       />
 
@@ -426,7 +493,7 @@ export function SchedulesPage() {
                     {exe.pipelineName ?? exe.pipelineCode ?? `Pipeline #${exe.pipelineId}`}
                   </p>
                   <p className="text-[11px] font-mono text-ink-muted truncate">
-                    {exe.executionCode} · {exe.triggerType} · {exe.currentStage.replace(/_/g, ' ')}
+                    {exe.executionCode} · {exe.triggerType === 'manual' ? 'On demand' : exe.triggerType} · {exe.currentStage.replace(/_/g, ' ')}
                   </p>
                 </div>
                 <div className="flex items-center gap-2">
@@ -457,33 +524,27 @@ export function SchedulesPage() {
                 setPage(1);
               }}
               searchPlaceholder="Search schedules by ID, pipeline name, or code..."
+              tableFilter={{
+                columns: scheduleFilters.columns,
+                rules: scheduleFilters.rules,
+                onChange: (next) => {
+                  scheduleFilters.setRules(next);
+                  setPage(1);
+                },
+              }}
               viewMode={viewMode === 'grid' ? 'grid' : 'list'}
               onViewModeChange={(mode) => setViewMode(mode === 'grid' ? 'grid' : 'table')}
               filters={
-                <div className="flex flex-wrap items-center gap-2.5">
-                <SegmentedTabs
-                  ariaLabel="Filter schedules by status"
-                  value={statusFilter}
-                  onChange={(val) => {
-                    setStatusFilter(val);
-                    setPage(1);
-                  }}
-                  options={[
-                    { id: 'all', label: 'All', count: pipelines.length },
-                    { id: 'enabled', label: 'Enabled', count: enabledCount },
-                    { id: 'disabled', label: 'Disabled', count: disabledCount },
-                    { id: 'unscheduled', label: 'Unscheduled', count: unscheduledCount },
-                  ]}
-                />
-                <TagFilterBar
-                  tags={availableTags}
-                  selectedTagId={selectedTagId}
-                  onSelect={(id) => {
-                    setSelectedTagId(id);
-                    setPage(1);
-                  }}
-                />
-                </div>
+                availableTags.length > 0 ? (
+                  <TagFilterBar
+                    tags={availableTags}
+                    selectedTagId={selectedTagId}
+                    onSelect={(id) => {
+                      setSelectedTagId(id);
+                      setPage(1);
+                    }}
+                  />
+                ) : undefined
               }
               actions={
                 <>
@@ -518,7 +579,7 @@ export function SchedulesPage() {
                     p.code,
                     p.name,
                     sch ? formatScheduleType(sch) : 'Manual Only',
-                    sch ? formatScheduleRuntime(sch) : 'On demand',
+                    getRuntimeLabel(p.id, sch),
                     sch ? (sch.enabled ? 'enabled' : 'disabled') : 'unscheduled',
                     sch ? estimateNextRunAt(sch) ?? '' : '',
                   ]),
@@ -531,7 +592,7 @@ export function SchedulesPage() {
       >
         {rows.length === 0 ? (
           <EmptyState
-            title="No schedule policies found"
+            title={combinedEntries.length === 0 ? 'No schedule policies yet' : 'No schedule policies found'}
             description="No pipelines matched your current search or filter criteria."
             icon={CalendarClock}
           />
@@ -548,7 +609,7 @@ export function SchedulesPage() {
                 meta={
                   <>
                     <p className="text-ink-secondary">{sch ? formatScheduleType(sch) : 'Manual Only'}</p>
-                    <p className="text-ink-muted">{sch ? formatScheduleRuntime(sch) : 'On demand'}</p>
+                    <p className="text-ink-muted">{getRuntimeLabel(p.id, sch)}</p>
                   </>
                 }
                 actions={canWrite &&
@@ -582,15 +643,15 @@ export function SchedulesPage() {
                 <TableHeaderCell sortDir={sortKey === 'status' ? sortDir : null} onSort={() => toggleSort('status')}>Status</TableHeaderCell>
                 <TableHeaderCell sortDir={sortKey === 'lastRun' ? sortDir : null} onSort={() => toggleSort('lastRun')}>Last Run</TableHeaderCell>
                 <TableHeaderCell sortDir={sortKey === 'nextRun' ? sortDir : null} onSort={() => toggleSort('nextRun')}>Next Run</TableHeaderCell>
-                {(canWrite || canRemoveQueued) && (
-                  <TableHeaderCell align="end" className="sticky end-0 bg-surface-muted z-[1]">Actions</TableHeaderCell>
+                {canWrite && (
+                  <TableHeaderCell className="sticky end-0 bg-surface-muted z-[1]">Actions</TableHeaderCell>
                 )}
               </tr>
             </TableHead>
             <TableBody>
               {paged.map(({ pipeline: p, schedule: sch, dag }) => {
                 const typeLabel = sch ? formatScheduleType(sch) : 'Manual Only';
-                const runtimeLabel = sch ? formatScheduleRuntime(sch) : 'On demand';
+                const runtimeLabel = getRuntimeLabel(p.id, sch);
                 const nextRunIso = sch ? estimateNextRunAt(sch) : null;
                 const lastRunAt = sch?.lastRunAt ?? p.lastExecutedAt ?? null;
                 const lastRunStatus = sch?.lastRunStatus ?? p.lastExecutionStatus ?? null;
@@ -661,39 +722,27 @@ export function SchedulesPage() {
                     <TableCell mono className="text-ink-muted whitespace-nowrap">
                       {nextRunIso ? formatDateTime(nextRunIso, locale) : '—'}
                     </TableCell>
-                    {(canWrite || canRemoveQueued) && <TableCell align="end" className="whitespace-nowrap sticky end-0 bg-surface z-[1]">
-                      <div className="inline-flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
-                        {canWrite && (
+                    {canWrite && (
+                      <TableCell className="whitespace-nowrap sticky end-0 bg-surface z-[1]">
+                        <div className="inline-flex items-center justify-center gap-1" onClick={(e) => e.stopPropagation()}>
                           <ActionIconButton
-                            label={`Edit ${p.name}`}
+                            label={sch ? `Edit ${p.name}` : `Configure schedule for ${p.name}`}
                             onClick={() => openScheduleEdit(p, sch, dag)}
                           >
                             <Pencil className="w-4 h-4" strokeWidth={1.7} />
                           </ActionIconButton>
-                        )}
-                        {canWrite && sch && (
-                          <ActionIconButton
-                            tone="danger"
-                            label={`Remove schedule for ${p.name}`}
-                            onClick={() => setDeleteScheduleTarget(sch)}
-                          >
-                            <Trash2 className="w-4 h-4" strokeWidth={1.7} />
-                          </ActionIconButton>
-                        )}
-                        {canRemoveQueued && lastRunStatus === 'queued' && (() => {
-                          const queued = queuedExecutions.find((exe) => exe.pipelineId === p.id);
-                          return queued ? (
+                          {sch && (
                             <ActionIconButton
                               tone="danger"
-                              label={`Remove queued run for ${p.name}`}
-                              onClick={() => setDeleteExecutionTarget(queued)}
+                              label={`Remove schedule for ${p.name}`}
+                              onClick={() => setDeleteScheduleTarget(sch)}
                             >
                               <Trash2 className="w-4 h-4" strokeWidth={1.7} />
                             </ActionIconButton>
-                          ) : null;
-                        })()}
-                      </div>
-                    </TableCell>}
+                          )}
+                        </div>
+                      </TableCell>
+                    )}
                   </TableRow>
                 );
               })}
@@ -809,7 +858,7 @@ export function SchedulesPage() {
                   )
                 ) : (
                   <p className="mt-1 font-medium text-ink">
-                    {detailTarget.schedule ? formatScheduleRuntime(detailTarget.schedule) : 'On demand'}
+                    {getRuntimeLabel(detailTarget.pipeline.id, detailTarget.schedule)}
                   </p>
                 )}
               </div>

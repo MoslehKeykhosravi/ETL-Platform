@@ -913,8 +913,10 @@ export async function listPipelines(tenantId?: number, scope?: TenantScopeFilter
         : undefined;
     const tenantRows = await db.select({ id: tenants.id, name: tenants.name }).from(tenants);
     const tenantMap = new Map(tenantRows.map((t) => [t.id, t.name]));
-    const connRows = await db.select({ id: connections.id, name: connections.name }).from(connections);
-    const connMap = new Map(connRows.map((c) => [c.id, c.name]));
+    const connRows = await db
+      .select({ id: connections.id, name: connections.name, type: connections.type })
+      .from(connections);
+    const connMap = new Map(connRows.map((c) => [c.id, c]));
 
     const rows = await db
       .select()
@@ -922,17 +924,21 @@ export async function listPipelines(tenantId?: number, scope?: TenantScopeFilter
       .where(scopeClause)
       .orderBy(desc(pipelines.updatedAt));
 
-    return rows.map((row) => ({
-      ...row,
-      tenantName: tenantMap.get(row.tenantId),
-      sourceConnectionName: row.sourceConnectionId ? connMap.get(row.sourceConnectionId) : undefined,
-      destinationConnectionName: row.destinationConnectionId
-        ? connMap.get(row.destinationConnectionId)
-        : undefined,
-      lastExecutedAt: row.lastExecutedAt ? row.lastExecutedAt.toISOString() : null,
-      createdAt: row.createdAt.toISOString(),
-      updatedAt: row.updatedAt.toISOString(),
-    }));
+    return rows.map((row) => {
+      const srcConn = row.sourceConnectionId ? connMap.get(row.sourceConnectionId) : undefined;
+      const dstConn = row.destinationConnectionId ? connMap.get(row.destinationConnectionId) : undefined;
+      return {
+        ...row,
+        tenantName: tenantMap.get(row.tenantId),
+        sourceConnectionName: srcConn?.name,
+        sourceConnectionType: srcConn?.type ?? null,
+        destinationConnectionName: dstConn?.name,
+        destinationConnectionType: dstConn?.type ?? null,
+        lastExecutedAt: row.lastExecutedAt ? row.lastExecutedAt.toISOString() : null,
+        createdAt: row.createdAt.toISOString(),
+        updatedAt: row.updatedAt.toISOString(),
+      };
+    });
   } catch (error) {
     throw sanitizeDbError('listPipelines', error);
   }

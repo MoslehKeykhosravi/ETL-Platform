@@ -41,6 +41,7 @@ import {
   TableToolbar,
 } from '../../shared/ui/DataTable';
 import { Dialog } from '../../shared/ui/Dialog';
+import { UserTag } from '../../shared/ui/EntityTags';
 import { Field, inputClass } from '../../shared/ui/FormPrimitives';
 import { DEMO_PLUGINS } from '../../shared/api/demo-seed-phase11';
 import type { PluginDescriptorDTO } from '../../shared/types/phase11';
@@ -452,7 +453,7 @@ export function RuntimeComponentsPage() {
                 title={runtimeComponentDisplayName(h.packageName)}
                 subtitle={`#${h.id} · ${h.action.replace(/_/g, ' ')}`}
                 status={<StatusLabel status={h.status} />}
-                meta={<p className="text-ink-muted truncate">{h.actorEmail}</p>}
+                meta={<UserTag username={h.actorEmail} />}
               />
             ))}
           </TableEntityGrid>
@@ -484,7 +485,7 @@ export function RuntimeComponentsPage() {
                 <TableCell className="whitespace-nowrap">
                   <StatusLabel status={h.status} />
                 </TableCell>
-                <TableCell className="text-xs text-ink-muted whitespace-nowrap">{h.actorEmail}</TableCell>
+                <TableCell className="whitespace-nowrap"><UserTag username={h.actorEmail} /></TableCell>
                 <TableCell className="text-xs text-ink-muted whitespace-nowrap">{formatDateTime(h.createdAt)}</TableCell>
               </TableRow>
             ))}

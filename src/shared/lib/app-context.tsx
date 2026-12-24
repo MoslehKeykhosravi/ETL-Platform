@@ -376,8 +376,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       : memberships.length
         ? Array.from(new Set(memberships.flatMap((membership) => membership.permissions ?? [])))
         : (user?.permissions ?? []);
-  const can = (permission: string) => permission === 'workspace:read' || permissions.includes(permission);
+  const can = (permission: string) =>
+    isPlatformAdmin || permission === 'workspace:read' || permissions.includes(permission);
   const canAccessRoute = (route: RouteId) => {
+    if (isPlatformAdmin) return true;
     const required = ROUTE_PERMISSIONS[route];
     if (!required) return true;
     return (Array.isArray(required) ? required : [required]).some((permission) => can(permission));
