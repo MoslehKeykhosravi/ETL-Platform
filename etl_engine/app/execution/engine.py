@@ -551,9 +551,27 @@ class ExecutionEngine:
                 conn = self._source_factory(spec)
                 conn.connect()
                 try:
-                    table = str(node.config.get("table") or spec.source_table)
+                    table = str(node.config.get("table") or spec.source_table).strip()
+                    schema = str(node.config.get("schema") or "").strip()
+                    database = str(node.config.get("database") or "").strip()
+                    if schema and table and "." not in table:
+                        table = f"{schema}.{table}"
+                    if database and table.count(".") == 1:
+                        table = f"{database}.{table}"
+                    raw_columns = node.config.get("columns") or node.config.get("selectedColumns")
+                    columns: list[str] | None
+                    if isinstance(raw_columns, str):
+                        columns = [part.strip() for part in raw_columns.split(",") if part.strip()]
+                    elif isinstance(raw_columns, list):
+                        columns = [str(part).strip() for part in raw_columns if str(part).strip()]
+                    else:
+                        columns = None
                     plan = build_extraction_plan(
-                        strategy=str(node.config.get("extractionStrategy") or spec.extraction_strategy),
+                        strategy=str(
+                            node.config.get("extractionStrategy")
+                            or node.config.get("extractionMode")
+                            or spec.extraction_strategy
+                        ),
                         source_table=table,
                         watermark_column=node.config.get("watermarkColumn") or spec.watermark_column,
                         primary_key_column=node.config.get("primaryKeyColumn") or spec.primary_key_column,
@@ -561,6 +579,7 @@ class ExecutionEngine:
                         watermark_before=spec.watermark_before,
                         watermark_end=spec.watermark_end,
                         custom_query=node.config.get("customQuery") or spec.custom_query,
+                        columns=columns,
                     )
                     batches: list[Any] = []
                     total_rows = 0
@@ -618,6 +637,69 @@ class ExecutionEngine:
                         pass
 
             if node.category in ("destination", "load", "sink", "output"):
+                if node.component_id in ("dst_parquet", "parquet") or node.component_id.endswith("parquet"):
+                    combined_rows: list[Any] = []
+                    staged_writer = next(
+                        (
+                            out.get("staged_writer")
+                            for out in upstream_outputs.values()
+                            if out.get("staged_writer") is not None
+                        ),
+                        None,
+                    )
+                    staged_layer = next(
+                        (
+                            out.get("staged_layer")
+                            for out in upstream_outputs.values()
+                            if out.get("staged_layer")
+                        ),
+                        None,
+                    )
+                    if staged_writer is not None and staged_layer:
+                        input_count = sum(int(out.get("output_rows", 0)) for out in upstream_outputs.values())
+                        writer = ParquetBatchWriter(
+                            storage_root=self._settings.parquet_storage_root,
+                            tenant_id=spec.tenant_id,
+                            pipeline_id=spec.pipeline_id,
+                            execution_code=spec.execution_code,
+                            compression=str(node.config.get("compression") or self._settings.parquet_compression),
+                            max_file_mb=int(node.config.get("maxFileSizeMb") or self._settings.parquet_max_file_mb),
+                            require_pyarrow=self._require_pyarrow,
+                        )
+                        for staged_batch in staged_writer.iter_layer_batches(staged_layer):
+                            self._check_cancelled(spec.execution_code)
+                            writer.write_batch("transformed", staged_batch)
+                        return {
+                            "status": "succeeded",
+                            "input_rows": input_count,
+                            "output_rows": input_count,
+                            "rejected_rows": 0,
+                            "staged_writer": staged_writer,
+                            "staged_layer": staged_layer,
+                        }
+                    for out in upstream_outputs.values():
+                        parent_rows = out.get("rows")
+                        if isinstance(parent_rows, list):
+                            combined_rows.extend(parent_rows)
+                    writer = ParquetBatchWriter(
+                        storage_root=self._settings.parquet_storage_root,
+                        tenant_id=spec.tenant_id,
+                        pipeline_id=spec.pipeline_id,
+                        execution_code=spec.execution_code,
+                        compression=str(node.config.get("compression") or self._settings.parquet_compression),
+                        max_file_mb=int(node.config.get("maxFileSizeMb") or self._settings.parquet_max_file_mb),
+                        require_pyarrow=self._require_pyarrow,
+                    )
+                    if combined_rows:
+                        writer.write_batch("transformed", combined_rows)
+                    return {
+                        "status": "succeeded",
+                        "input_rows": len(combined_rows),
+                        "output_rows": len(combined_rows),
+                        "rejected_rows": 0,
+                        "rows": combined_rows,
+                    }
+
                 if self._dest_factory is None:
                     raise DependencyUnavailableError(
                         f"Destination node '{node.id}' ({node.component_id}) cannot execute: destination loader factory not configured."

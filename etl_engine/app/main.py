@@ -210,6 +210,33 @@ def _verify_worker_token(authorization: Optional[str] = Header(default=None)) ->
         raise HTTPException(status_code=status_code, detail=detail)
 
 
+def _overlay_credentials_from_dag(
+    dag: dict[str, Any] | None,
+    source_credentials: dict[str, Any] | None,
+    destination_credentials: dict[str, Any] | None,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    if not dag:
+        return source_credentials, destination_credentials
+    source = dict(source_credentials) if source_credentials else None
+    dest = dict(destination_credentials) if destination_credentials else None
+    for raw in dag.get("nodes") or []:
+        if not isinstance(raw, dict):
+            continue
+        config = raw.get("config") if isinstance(raw.get("config"), dict) else {}
+        component_id = str(raw.get("componentId") or "").strip().lower()
+        database = str(config.get("database") or "").strip()
+        if not database:
+            continue
+        if source is not None and (component_id.startswith("src_") or str(raw.get("category") or "").lower() in {"source", "sources"}):
+            if not str(source.get("databaseName") or source.get("database") or "").strip():
+                source["databaseName"] = database
+                source["database"] = database
+        if dest is not None and component_id in {"dst_clickhouse", "clickhouse"}:
+            dest["databaseName"] = database
+            dest["database"] = database
+    return source, dest
+
+
 def _to_spec(
     req: ExecutionSubmitRequest,
     *,
@@ -217,6 +244,9 @@ def _to_spec(
     source_credentials: dict[str, Any] | None = None,
     destination_credentials: dict[str, Any] | None = None,
 ) -> ExecutionSpec:
+    source_credentials, destination_credentials = _overlay_credentials_from_dag(
+        dag, source_credentials, destination_credentials
+    )
     return ExecutionSpec(
         execution_code=req.executionCode,
         tenant_id=req.tenantId,

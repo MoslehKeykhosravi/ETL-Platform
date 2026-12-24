@@ -398,11 +398,6 @@ export function ExecutionsPage() {
                     >
                       Duration
                     </TableHeaderCell>
-                    {canCancel && (
-                      <TableHeaderCell align="end" className="sticky end-0 bg-surface-muted z-[1]">
-                        Actions
-                      </TableHeaderCell>
-                    )}
                   </tr>
                 </TableHead>
                 <TableBody>
@@ -448,30 +443,6 @@ export function ExecutionsPage() {
                         <TableCell align="end" mono className="text-ink-muted whitespace-nowrap">
                           {formatDuration(exe.durationMs)}
                         </TableCell>
-                        {canCancel && (
-                          <TableCell align="end" className="whitespace-nowrap sticky end-0 bg-surface z-[1]">
-                            <div className="inline-flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
-                              {isQueued(exe.status) && (
-                                <ActionIconButton
-                                  tone="danger"
-                                  label={`Remove queued execution ${exe.executionCode}`}
-                                  onClick={() => setRemoveTarget(exe)}
-                                >
-                                  <Trash2 className="w-4 h-4" strokeWidth={1.7} />
-                                </ActionIconButton>
-                              )}
-                              {isCancellable(exe.status) && !isQueued(exe.status) && (
-                                <ActionIconButton
-                                  tone="danger"
-                                  label={`Cancel execution ${exe.executionCode}`}
-                                  onClick={() => setCancelTarget(exe)}
-                                >
-                                  <Ban className="w-4 h-4" strokeWidth={1.7} />
-                                </ActionIconButton>
-                              )}
-                            </div>
-                          </TableCell>
-                        )}
                       </TableRow>
                     );
                   })}

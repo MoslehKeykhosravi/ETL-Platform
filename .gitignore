@@ -15,3 +15,5 @@ __pycache__/
 etl_engine/.local-data/
 .next/
 .playwright-cli/
+data/
+docker-compose.override.yml

@@ -28,6 +28,36 @@ class DagEdge:
     condition: str | None = None
 
 
+def normalize_dag_category(category: str, component_id: str = "") -> str:
+    """Map designer categories (`sources`, `destinations`) onto worker execution categories."""
+    raw = (category or "").strip().lower()
+    aliases = {
+        "source": "source",
+        "sources": "source",
+        "extract": "source",
+        "ingestion": "source",
+        "destination": "destination",
+        "destinations": "destination",
+        "load": "destination",
+        "sink": "destination",
+        "output": "destination",
+        "transform": "transform",
+        "transforms": "transform",
+        "transformations": "transform",
+        "data_quality": "transform",
+        "custom_code": "transform",
+        "utilities": "transform",
+    }
+    if raw in aliases:
+        return aliases[raw]
+    component = (component_id or "").strip().lower()
+    if component.startswith("src_"):
+        return "source"
+    if component.startswith("dst_"):
+        return "destination"
+    return raw or "transform"
+
+
 def parse_dag_dict(dag: dict[str, Any]) -> tuple[list[DagNode], list[DagEdge]]:
     """Parse raw JSON DAG snapshot (nodes/edges) into strongly typed DagNode & DagEdge lists."""
     raw_nodes = dag.get("nodes") or []
@@ -42,7 +72,10 @@ def parse_dag_dict(dag: dict[str, Any]) -> tuple[list[DagNode], list[DagEdge]]:
             raw.get("componentId") or data.get("componentId") or raw.get("type") or "generic"
         ).strip()
         label = str(raw.get("label") or data.get("label") or node_id).strip()
-        category = str(raw.get("category") or data.get("category") or "transform").strip().lower()
+        category = normalize_dag_category(
+            str(raw.get("category") or data.get("category") or "transform"),
+            component_id,
+        )
         config = raw.get("config") if isinstance(raw.get("config"), dict) else (
             data.get("config") if isinstance(data.get("config"), dict) else {}
         )

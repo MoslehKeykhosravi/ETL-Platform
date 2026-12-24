@@ -3,7 +3,7 @@ from pathlib import Path
 import tempfile
 
 from app.connectors.registry import build_default_registry
-from app.execution.dag_executor import DagEdge, DagNode, compile_dag_stages, execute_dag
+from app.execution.dag_executor import DagEdge, DagNode, compile_dag_stages, execute_dag, normalize_dag_category, parse_dag_dict
 from app.quality.quarantine import (
     FieldExpectation,
     plan_targeted_reprocessing,
@@ -15,6 +15,20 @@ from app.transformation.duckdb_runner import validate_duckdb_sql
 
 
 class TestEnterpriseModules(unittest.TestCase):
+    def test_designer_categories_normalize_for_worker_execution(self):
+        self.assertEqual(normalize_dag_category("sources", "src_sqlserver"), "source")
+        self.assertEqual(normalize_dag_category("destinations", "dst_clickhouse"), "destination")
+        nodes, _edges = parse_dag_dict(
+            {
+                "nodes": [
+                    {"id": "src", "componentId": "src_sqlserver", "label": "Src", "category": "sources", "config": {}},
+                    {"id": "dst", "componentId": "dst_parquet", "label": "Parquet", "category": "destinations", "config": {}},
+                ],
+                "edges": [{"source": "src", "target": "dst"}],
+            }
+        )
+        self.assertEqual([node.category for node in nodes], ["source", "destination"])
+
     def test_connector_registry_supports_core_types(self):
         reg = build_default_registry()
         types = reg.list_types()

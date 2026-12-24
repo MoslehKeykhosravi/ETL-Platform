@@ -57,6 +57,13 @@
       "when": 1797780481000,
       "tag": "0007_worker_identity_expiration",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1797780482000,
+      "tag": "0008_protected_audit_events",
+      "breakpoints": true
     }
   ]
 }

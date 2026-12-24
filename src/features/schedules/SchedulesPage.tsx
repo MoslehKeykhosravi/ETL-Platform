@@ -53,6 +53,10 @@ interface AirflowDagsResponse {
 
 type SchedulePipeline = Pick<PipelineDTO, 'id' | 'name' | 'code' | 'lastExecutedAt' | 'lastExecutionStatus'>;
 
+function isScheduledPolicy(schedule: PipelineScheduleDTO | null | undefined): schedule is PipelineScheduleDTO {
+  return Boolean(schedule && schedule.mode !== 'manual');
+}
+
 export function SchedulesPage() {
   const { infrastructure, locale, notify, activeTenantId, globalSearch, t, can } = useApp();
   const canReadPipelines = can('pipeline:read');
@@ -206,26 +210,14 @@ export function SchedulesPage() {
     }
   };
 
-  const latestExecutionByPipeline = useMemo(() => {
-    const map = new Map<number, ExecutionDTO>();
-    for (const exe of executions) {
-      const prev = map.get(exe.pipelineId);
-      if (!prev || exe.startedAt.localeCompare(prev.startedAt) > 0) {
-        map.set(exe.pipelineId, exe);
-      }
-    }
-    return map;
-  }, [executions]);
-
   const getRuntimeLabel = useCallback(
-    (pipelineId: number, schedule: PipelineScheduleDTO | null) => {
-      const latestExe = latestExecutionByPipeline.get(pipelineId) ?? null;
-      if (!schedule || schedule.mode === 'manual' || latestExe?.triggerType === 'manual') {
+    (_pipelineId: number, schedule: PipelineScheduleDTO | null) => {
+      if (!isScheduledPolicy(schedule)) {
         return 'On demand';
       }
       return formatScheduleRuntime(schedule);
     },
-    [latestExecutionByPipeline],
+    [],
   );
 
   const combinedEntries = useMemo(() => {
@@ -252,7 +244,7 @@ export function SchedulesPage() {
         });
       }
     }
-    return Array.from(map.values());
+    return Array.from(map.values()).filter((entry) => isScheduledPolicy(entry.schedule));
   }, [pipelines, schedules, dags]);
 
   const scheduleFilterDefs = useMemo(
@@ -264,7 +256,7 @@ export function SchedulesPage() {
         id: 'type',
         label: 'Type',
         type: 'select' as const,
-        accessor: (e: (typeof combinedEntries)[number]) => (e.schedule ? formatScheduleType(e.schedule) : 'Manual Only'),
+        accessor: (e: (typeof combinedEntries)[number]) => (e.schedule ? formatScheduleType(e.schedule) : ''),
       },
       {
         id: 'runtime',
@@ -277,7 +269,7 @@ export function SchedulesPage() {
         label: 'Status',
         type: 'select' as const,
         accessor: (e: (typeof combinedEntries)[number]) =>
-          e.schedule ? (e.schedule.enabled ? 'enabled' : 'disabled') : 'unscheduled',
+          e.schedule ? (e.schedule.enabled ? 'enabled' : 'disabled') : 'disabled',
       },
     ],
     [getRuntimeLabel],
@@ -302,8 +294,8 @@ export function SchedulesPage() {
         if (sortKey === 'code') return a.pipeline.code.localeCompare(b.pipeline.code) * dir;
         if (sortKey === 'name') return a.pipeline.name.localeCompare(b.pipeline.name) * dir;
         if (sortKey === 'type') {
-          const left = a.schedule ? formatScheduleType(a.schedule) : 'Manual Only';
-          const right = b.schedule ? formatScheduleType(b.schedule) : 'Manual Only';
+          const left = a.schedule ? formatScheduleType(a.schedule) : '';
+          const right = b.schedule ? formatScheduleType(b.schedule) : '';
           return left.localeCompare(right) * dir;
         }
         if (sortKey === 'runtime') {
@@ -312,8 +304,8 @@ export function SchedulesPage() {
           return left.localeCompare(right) * dir;
         }
         if (sortKey === 'status') {
-          const left = a.schedule ? (a.schedule.enabled ? 'enabled' : 'disabled') : 'unscheduled';
-          const right = b.schedule ? (b.schedule.enabled ? 'enabled' : 'disabled') : 'unscheduled';
+          const left = a.schedule ? (a.schedule.enabled ? 'enabled' : 'disabled') : 'disabled';
+          const right = b.schedule ? (b.schedule.enabled ? 'enabled' : 'disabled') : 'disabled';
           return left.localeCompare(right) * dir;
         }
         if (sortKey === 'lastRun') {
@@ -578,7 +570,7 @@ export function SchedulesPage() {
                     sch?.id ?? '',
                     p.code,
                     p.name,
-                    sch ? formatScheduleType(sch) : 'Manual Only',
+                    sch ? formatScheduleType(sch) : '',
                     getRuntimeLabel(p.id, sch),
                     sch ? (sch.enabled ? 'enabled' : 'disabled') : 'unscheduled',
                     sch ? estimateNextRunAt(sch) ?? '' : '',
@@ -593,7 +585,7 @@ export function SchedulesPage() {
         {rows.length === 0 ? (
           <EmptyState
             title={combinedEntries.length === 0 ? 'No schedule policies yet' : 'No schedule policies found'}
-            description="No pipelines matched your current search or filter criteria."
+            description="Only pipelines with an active schedule policy appear here. Manual runs stay on the Pipelines page."
             icon={CalendarClock}
           />
         ) : viewMode === 'grid' ? (
@@ -608,7 +600,7 @@ export function SchedulesPage() {
                 status={<StatusLabel status={sch ? (sch.enabled ? 'enabled' : 'disabled') : 'unscheduled'} />}
                 meta={
                   <>
-                    <p className="text-ink-secondary">{sch ? formatScheduleType(sch) : 'Manual Only'}</p>
+                    <p className="text-ink-secondary">{sch ? formatScheduleType(sch) : ''}</p>
                     <p className="text-ink-muted">{getRuntimeLabel(p.id, sch)}</p>
                   </>
                 }
@@ -650,7 +642,7 @@ export function SchedulesPage() {
             </TableHead>
             <TableBody>
               {paged.map(({ pipeline: p, schedule: sch, dag }) => {
-                const typeLabel = sch ? formatScheduleType(sch) : 'Manual Only';
+                const typeLabel = sch ? formatScheduleType(sch) : '';
                 const runtimeLabel = getRuntimeLabel(p.id, sch);
                 const nextRunIso = sch ? estimateNextRunAt(sch) : null;
                 const lastRunAt = sch?.lastRunAt ?? p.lastExecutedAt ?? null;
@@ -824,7 +816,7 @@ export function SchedulesPage() {
                   </select>
                 ) : (
                   <p className="mt-1 font-medium text-ink">
-                    {detailTarget.schedule ? formatScheduleType(detailTarget.schedule) : 'Manual Only'}
+                    {detailTarget.schedule ? formatScheduleType(detailTarget.schedule) : ''}
                   </p>
                 )}
               </div>

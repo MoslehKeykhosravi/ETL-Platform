@@ -163,6 +163,7 @@ import {
   submitExecutionToWorker,
   validateCustomSqlReadOnly,
 } from '../infrastructure/worker-client.ts';
+import { createCredentialEnvelope } from '../../../apps/web/src/server/security/credential-envelope.ts';
 import {
   fetchAirflowDags,
   getAirflowIntegrationStatus,
@@ -292,6 +293,49 @@ function resolveControlPlaneCallbackUrl(executionCode: string): string | null {
   const base = (process.env['APP_URL'] ?? process.env['ETL_CONTROL_PLANE_URL'])?.trim();
   if (!base) return null;
   return `${base.replace(/\/+$/, '')}/api/internal/v1/executions/${encodeURIComponent(executionCode)}/events`;
+}
+
+async function buildWorkerCredentialEnvelope(params: {
+  tenantId: number;
+  executionCode: string;
+  connectionId?: number | null;
+}): Promise<Record<string, unknown> | null> {
+  if (!params.connectionId) return null;
+  const conn = await getConnectionById(params.connectionId);
+  if (!conn || conn.tenantId !== params.tenantId) return null;
+  const password = await getConnectionSecretForWorker(conn.secretRefKey);
+  return createCredentialEnvelope({
+    tenantId: params.tenantId,
+    purpose: 'execution',
+    subject: params.executionCode,
+    payload: {
+      connectionId: conn.id,
+      type: conn.type,
+      host: conn.host,
+      port: conn.port,
+      databaseName: conn.databaseName,
+      defaultSchema: conn.defaultSchema,
+      username: conn.username,
+      password,
+      sslEnabled: conn.sslEnabled,
+      timeoutSeconds: conn.timeoutSeconds,
+    },
+  }) as unknown as Record<string, unknown>;
+}
+
+function resolveGraphConnectionId(
+  nodes: unknown,
+  category: 'sources' | 'destinations',
+): number | null {
+  if (!Array.isArray(nodes)) return null;
+  for (const node of nodes) {
+    if (!node || typeof node !== 'object') continue;
+    const record = node as { category?: unknown; config?: { connectionId?: unknown } };
+    if (String(record.category ?? '').toLowerCase() !== category) continue;
+    const raw = Number(record.config?.connectionId);
+    if (Number.isInteger(raw) && raw > 0) return raw;
+  }
+  return null;
 }
 
 async function syncExecutionFromWorker(executionId: number) {
@@ -2410,6 +2454,12 @@ v1Router.post('/pipelines/:id/backfill', async (req: AuthRequest, res) => {
         sendError(res, 404, 'Pipeline not found.');
         return;
       }
+      const graphRecord = await getPipelineGraph(id);
+      const sourceConnectionId =
+        queued.pipeline.sourceConnectionId ?? resolveGraphConnectionId(graphRecord?.nodes, 'sources');
+      const destinationConnectionId =
+        queued.pipeline.destinationConnectionId ??
+        resolveGraphConnectionId(graphRecord?.nodes, 'destinations');
       const dispatch = await submitExecutionToWorker({
         executionCode: queued.execution.executionCode,
         tenantId: queued.pipeline.tenantId,
@@ -2423,7 +2473,28 @@ v1Router.post('/pipelines/:id/backfill', async (req: AuthRequest, res) => {
         parallelism: queued.pipeline.parallelism,
         windowStart: chunk.windowStart,
         windowEnd: chunk.windowEnd,
+        watermarkColumn: queued.pipeline.watermarkColumn,
+        primaryKeyColumn: queued.pipeline.primaryKeyColumn,
         callbackUrl: resolveControlPlaneCallbackUrl(queued.execution.executionCode),
+        sourceCredentialEnvelope: await buildWorkerCredentialEnvelope({
+          tenantId: queued.pipeline.tenantId,
+          executionCode: queued.execution.executionCode,
+          connectionId: sourceConnectionId,
+        }),
+        destinationCredentialEnvelope: await buildWorkerCredentialEnvelope({
+          tenantId: queued.pipeline.tenantId,
+          executionCode: queued.execution.executionCode,
+          connectionId: destinationConnectionId,
+        }),
+        ...(graphRecord && Array.isArray(graphRecord.nodes) && graphRecord.nodes.length > 0
+          ? {
+              dag: {
+                nodes: graphRecord.nodes as Array<Record<string, unknown>>,
+                edges: (graphRecord.edges ?? []) as Array<Record<string, unknown>>,
+                executionPlan: (graphRecord.executionPlan ?? {}) as Record<string, unknown>,
+              },
+            }
+          : {}),
       });
       queuedExecutions.push(queued.execution);
       dispatchResults.push(dispatch);
@@ -2566,6 +2637,11 @@ v1Router.post('/pipelines/:id/execute', async (req: AuthRequest, res) => {
         .map((s) => (s.schema ? `${s.schema}.${s.table}` : s.table))
         .join(', ');
 
+    const sourceConnectionId =
+      created.pipeline.sourceConnectionId ?? resolveGraphConnectionId(graphRecord?.nodes, 'sources');
+    const destinationConnectionId =
+      created.pipeline.destinationConnectionId ??
+      resolveGraphConnectionId(graphRecord?.nodes, 'destinations');
     const dispatch = await submitExecutionToWorker({
       executionCode: created.execution.executionCode,
       tenantId: created.pipeline.tenantId,
@@ -2580,13 +2656,39 @@ v1Router.post('/pipelines/:id/execute', async (req: AuthRequest, res) => {
       parallelism: created.pipeline.parallelism,
       windowStart: parsed.success ? parsed.data.windowStart : undefined,
       windowEnd: parsed.success ? parsed.data.windowEnd : undefined,
+      watermarkColumn: created.pipeline.watermarkColumn,
+      primaryKeyColumn: created.pipeline.primaryKeyColumn,
       callbackUrl: resolveControlPlaneCallbackUrl(created.execution.executionCode),
+      sourceCredentialEnvelope: await buildWorkerCredentialEnvelope({
+        tenantId: created.pipeline.tenantId,
+        executionCode: created.execution.executionCode,
+        connectionId: sourceConnectionId,
+      }),
+      destinationCredentialEnvelope: await buildWorkerCredentialEnvelope({
+        tenantId: created.pipeline.tenantId,
+        executionCode: created.execution.executionCode,
+        connectionId: destinationConnectionId,
+      }),
       ...(compiledGraph
         ? {
             sourceObjects: compiledGraph.sourceObjects,
             executionPlan: {
               stages: compiledGraph.validation.stages,
               steps: compiledGraph.steps as unknown as Array<Record<string, unknown>>,
+            },
+          }
+        : {}),
+      ...(graphRecord && Array.isArray(graphRecord.nodes) && graphRecord.nodes.length > 0
+        ? {
+            dag: {
+              nodes: graphRecord.nodes as Array<Record<string, unknown>>,
+              edges: (graphRecord.edges ?? []) as Array<Record<string, unknown>>,
+              executionPlan: compiledGraph
+                ? {
+                    stages: compiledGraph.validation.stages,
+                    steps: compiledGraph.steps as unknown as Array<Record<string, unknown>>,
+                  }
+                : ((graphRecord.executionPlan ?? {}) as Record<string, unknown>),
             },
           }
         : {}),

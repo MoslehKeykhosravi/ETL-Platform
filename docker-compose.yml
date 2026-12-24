@@ -1,7 +1,34 @@
-# Full-stack Meridian local / staging orchestration.
+# Full-stack Meridian local orchestration.
 # Configure secrets via a local .env file (never commit real secrets).
 # All infrastructure ports bind to 127.0.0.1 by default to avoid public exposure.
-# Usage: docker compose up --build
+# Usage:
+#   docker compose up --build
+#   docker compose --profile airflow up -d
+#
+# Optional Apache Airflow is included behind the `airflow` profile.
+# Airflow does not execute ETL. The Meridian Python worker remains the execution engine.
+# Staging validation lives in docker-compose.staging.yml.
+# Machine-specific port remaps belong in docker-compose.override.yml.
+
+x-airflow-common: &airflow-common
+  image: apache/airflow:2.10.5
+  profiles: ["airflow"]
+  environment:
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@airflow-postgres:5432/airflow
+    AIRFLOW__WEBSERVER__EXPOSE_CONFIG: "false"
+    AIRFLOW__API__AUTH_BACKENDS: airflow.api.auth.backend.basic_auth,airflow.api.auth.backend.session
+    MERIDIAN_CONTROL_PLANE_URL: http://host.docker.internal:3000
+    MERIDIAN_WORKER_URL: http://host.docker.internal:8090
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+  volumes:
+    - ./infra/airflow/dags:/opt/airflow/dags:ro
+  depends_on:
+    airflow-postgres:
+      condition: service_healthy
 
 services:
   postgres:
@@ -178,8 +205,58 @@ services:
       timeout: 5s
       retries: 5
 
+  airflow-postgres:
+    image: postgres:16.6-alpine
+    profiles: ["airflow"]
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: airflow
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U airflow -d airflow"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    volumes:
+      - airflow_postgres_data:/var/lib/postgresql/data
+
+  airflow-init:
+    <<: *airflow-common
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        airflow db migrate
+        airflow users create --username admin --password admin --firstname Meridian --lastname Admin --role Admin --email admin@localhost || true
+    restart: "no"
+
+  airflow-webserver:
+    <<: *airflow-common
+    command: webserver
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8088:8080"
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://127.0.0.1:8080/health"]
+      interval: 20s
+      timeout: 10s
+      retries: 8
+
+  airflow-scheduler:
+    <<: *airflow-common
+    command: scheduler
+    restart: unless-stopped
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+
 volumes:
   postgres_data:
   clickhouse_data:
   redis_data:
   etl_data:
+  airflow_postgres_data:

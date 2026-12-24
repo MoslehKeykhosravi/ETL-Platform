@@ -32,6 +32,31 @@ _TRANSIENT_CH_MARKERS = (
 )
 
 
+def _ch_type_for_value(value: Any) -> str:
+    if isinstance(value, bool):
+        return "Nullable(UInt8)"
+    if isinstance(value, int) and not isinstance(value, bool):
+        return "Nullable(Int64)"
+    if isinstance(value, float):
+        return "Nullable(Float64)"
+    return "Nullable(String)"
+
+
+def _infer_schema_spec(batch: Any) -> dict[str, str]:
+    rows: list[dict[str, Any]] = []
+    if hasattr(batch, "to_pylist"):
+        rows = list(batch.to_pylist())
+    elif isinstance(batch, list):
+        rows = [row for row in batch if isinstance(row, dict)]
+    if not rows:
+        raise PermanentConfigurationError("Cannot create ClickHouse destination table from an empty batch.")
+    schema: dict[str, str] = {}
+    for column in rows[0].keys():
+        sample = next((row.get(column) for row in rows if row.get(column) is not None), None)
+        schema[str(column)] = _ch_type_for_value(sample)
+    return schema
+
+
 def _classify_ch_error(exc: Exception) -> Exception:
     if isinstance(
         exc,
@@ -72,13 +97,20 @@ class ClickHouseConfig:
                 raise PermanentConfigurationError(
                     f"Invalid ClickHouse port in tenant credentials: '{self.override_params.get('port')}'."
                 ) from exc
+            secure = bool(self.override_params.get("sslEnabled", self.override_params.get("secure", False)))
+            # Port 8123 is ClickHouse HTTP; 8443 is the TLS HTTP port. A generic SSL default
+            # must not force HTTPS against a plaintext 8123 listener.
+            if port == 8123:
+                secure = False
+            elif port == 8443:
+                secure = True
             return {
                 "host": host,
                 "port": port,
                 "username": str(self.override_params.get("username") or "default").strip(),
                 "password": str(self.override_params.get("password") or ""),
                 "database": str(self.override_params.get("databaseName") or self.override_params.get("database") or "default").strip(),
-                "secure": bool(self.override_params.get("sslEnabled", self.override_params.get("secure", False))),
+                "secure": secure,
                 "connect_timeout": self.connect_timeout_seconds,
                 "send_receive_timeout": self.send_receive_timeout_seconds,
             }
@@ -341,6 +373,15 @@ class ClickHouseLoader:
         except Exception as exc:
             return False, str(exc)
 
+    def _table_exists(self, qualified_table: str) -> bool:
+        table_quoted = quote_clickhouse_identifier(qualified_table)
+        try:
+            result = self._require_client().query(f"EXISTS TABLE {table_quoted}")
+            rows = getattr(result, "result_rows", [])
+            return bool(rows and int(rows[0][0]) == 1)
+        except Exception as exc:
+            raise _classify_ch_error(exc) from exc
+
     def ensure_destination_table(
         self,
         qualified_table: str,
@@ -453,12 +494,28 @@ class ClickHouseLoader:
         client = self._require_client()
         inserted = 0
         dedup_tokens: list[str] = []
+        pending_first_batch: Any | None = None
+        batches_iter = iter(batches)
         try:
+            if not self._table_exists(qualified_table):
+                try:
+                    pending_first_batch = next(batches_iter)
+                except StopIteration:
+                    pending_first_batch = None
+                if pending_first_batch is not None:
+                    self.ensure_destination_table(
+                        qualified_table,
+                        _infer_schema_spec(pending_first_batch),
+                    )
             for stmt in plan.pre_statements:
                 if cancel_check:
                     cancel_check()
                 client.command(stmt)
-            for batch_idx, batch in enumerate(batches):
+            def _batches_with_pending() -> Iterator[Any]:
+                if pending_first_batch is not None:
+                    yield pending_first_batch
+                yield from batches_iter
+            for batch_idx, batch in enumerate(_batches_with_pending()):
                 if cancel_check:
                     cancel_check()
                 token = compute_destination_idempotency_key(

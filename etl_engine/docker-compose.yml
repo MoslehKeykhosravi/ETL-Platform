@@ -1,3 +1,5 @@
+# Standalone Python worker + ClickHouse stack for engine-only runs.
+# Full platform orchestration lives in the repository root `docker-compose.yml`.
 services:
   etl-worker:
     build:

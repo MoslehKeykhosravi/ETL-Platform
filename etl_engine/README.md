@@ -70,7 +70,7 @@ Then configure `ETL_WORKER_API_URL` and `ETL_WORKER_API_TOKEN` on the Control Pl
 Meridian keeps pipeline execution on the Python Data Plane worker. Apache Airflow is an optional external scheduler for DAG sync, trigger, and pause/resume. It does not run a second ETL engine.
 
 ```bash
-docker compose -f docker-compose.yml -f docker-compose.airflow.yml --profile airflow up -d
+docker compose --profile airflow up -d
 ```
 
 Then set `AIRFLOW_API_URL=http://127.0.0.1:8088` and Airflow basic-auth credentials on the Control Plane. The bridge DAG `meridian_runtime_bridge` only checks control-plane and worker health.

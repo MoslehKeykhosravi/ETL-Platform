@@ -36,6 +36,15 @@ export interface WorkerExecutionSubmitPayload {
     stages: string[][];
     steps: Array<Record<string, unknown>>;
   };
+  dag?: {
+    nodes: Array<Record<string, unknown>>;
+    edges: Array<Record<string, unknown>>;
+    executionPlan?: Record<string, unknown>;
+  } | null;
+  watermarkColumn?: string | null;
+  primaryKeyColumn?: string | null;
+  sourceCredentialEnvelope?: Record<string, unknown> | null;
+  destinationCredentialEnvelope?: Record<string, unknown> | null;
   callbackUrl?: string | null;
   traceId?: string;
 }
@@ -110,20 +119,24 @@ export async function submitExecutionToWorker(
   }
 
   try {
-    const res = await fetch(`${baseUrl.replace(/\/$/, '')}/v1/executions`, {
+    const res = await fetch(`${baseUrl.replace(/\/$/, '')}/v2/executions`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${token}`,
       },
-      body: JSON.stringify(payload),
+      body: JSON.stringify({
+        schemaVersion: '2.0',
+        ...payload,
+      }),
     });
     if (!res.ok) {
+      const errorText = (await res.text().catch(() => '')).slice(0, 240);
       return {
         dispatched: false,
         status: 'error',
         workerId: null,
-        message: `Worker API rejected submission with HTTP ${res.status}.`,
+        message: `Worker API rejected submission with HTTP ${res.status}${errorText ? `: ${errorText}` : '.'}`,
       };
     }
     const data = (await res.json()) as { worker_id?: string };

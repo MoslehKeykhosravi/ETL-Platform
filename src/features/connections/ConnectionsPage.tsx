@@ -62,7 +62,7 @@ const CONNECTOR_TYPES: ConnectorOption[] = [
   { value: 'postgresql', label: 'PostgreSQL', port: 5432, supportsSsl: true, supportsAuth: true, supportsPool: true, endpointLabel: 'Host / Server', endpointPlaceholder: 'pg.corp.example.com' },
   { value: 'mysql', label: 'MySQL', port: 3306, supportsSsl: true, supportsAuth: true, supportsPool: true, endpointLabel: 'Host / Server', endpointPlaceholder: 'mysql.corp.example.com' },
   { value: 'mariadb', label: 'MariaDB', port: 3306, supportsSsl: true, supportsAuth: true, supportsPool: true, endpointLabel: 'Host / Server', endpointPlaceholder: 'maria.corp.example.com' },
-  { value: 'clickhouse', label: 'ClickHouse', port: 8443, supportsSsl: true, supportsAuth: true, supportsPool: true, endpointLabel: 'Host / Endpoint', endpointPlaceholder: 'ch.analytics.example.com' },
+  { value: 'clickhouse', label: 'ClickHouse', port: 8123, supportsSsl: true, supportsAuth: true, supportsPool: true, endpointLabel: 'Host / Endpoint', endpointPlaceholder: 'ch.analytics.example.com' },
   { value: 'oracle', label: 'Oracle', port: 1521, supportsSsl: true, supportsAuth: true, supportsPool: true, endpointLabel: 'Host / Listener', endpointPlaceholder: 'ora.corp.example.com' },
   { value: 'sqlite', label: 'SQLite (File)', port: 0, isFileOrEmbedded: true, endpointLabel: 'SQLite Database Path', endpointPlaceholder: '/data/sqlite/app.db' },
   { value: 'duckdb', label: 'DuckDB (Embedded / File)', port: 0, isFileOrEmbedded: true, endpointLabel: 'Database File Path (or :memory:)', endpointPlaceholder: '/data/duckdb/analytics.duckdb' },
@@ -572,6 +572,7 @@ export function ConnectionsPage() {
               ...form,
               type: nextType,
               port: found.port,
+              sslEnabled: nextType === 'clickhouse' ? found.port === 8443 : form.sslEnabled,
               authType: found.isFileOrEmbedded ? 'none' : form.authType === 'none' ? 'read_only' : form.authType,
             });
           }}
