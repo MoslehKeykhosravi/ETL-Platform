@@ -635,13 +635,21 @@ export function LoginPage() {
                             <circle
                               r={isLit ? 3.2 : 2.3}
                               fill={theme === 'dark' ? '#C4B5FD' : '#7C3AED'}
-                              opacity={activeStage && !isLit ? 0.25 : 0.85}
+                              opacity={0}
                             >
                               <animateMotion
                                 dur={fp.dur}
                                 begin={fp.delay}
                                 repeatCount="indefinite"
                                 path={fp.d}
+                              />
+                              <animate
+                                attributeName="opacity"
+                                values={`0;${activeStage && !isLit ? 0.25 : 0.85};${activeStage && !isLit ? 0.25 : 0.85};0`}
+                                keyTimes="0;0.08;0.92;1"
+                                dur={fp.dur}
+                                begin={fp.delay}
+                                repeatCount="indefinite"
                               />
                             </circle>
                           )}
